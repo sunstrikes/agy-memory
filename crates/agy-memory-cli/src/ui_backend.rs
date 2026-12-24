@@ -2652,7 +2652,9 @@ mod tests {
              );
              CREATE VIRTUAL TABLE observations_fts USING fts5(
                 title, content, tool_name, type, project, topic_key,
-                tokenize='trigram remove_diacritics 1',
+                -- Omit `remove_diacritics 1` (SQLite 3.45+) so mock-engram's system Python sqlite3
+                -- works on older runners such as Ubuntu 22.04 (SQLite 3.37).
+                tokenize='trigram',
                 content='observations',
                 content_rowid='id'
              );
