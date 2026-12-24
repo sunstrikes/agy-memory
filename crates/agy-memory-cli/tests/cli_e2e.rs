@@ -854,8 +854,11 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
     assert!(!resps[2]["result"]["contents"][0]["text"].as_str().unwrap().is_empty());
 
     let tools = resps[3]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 17);
     assert!(tools.iter().any(|t| t["name"] == "ui_fetch_gateway_models"));
+    assert!(tools.iter().any(|t| t["name"] == "ui_get_ops_status"));
+    assert!(tools.iter().any(|t| t["name"] == "ui_trigger_consolidate"));
+    assert!(tools.iter().any(|t| t["name"] == "ui_release_lease"));
     let open_tool = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
     assert_eq!(open_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"], json!([{"type":"global","title":"记忆"}]));
 
