@@ -34,7 +34,7 @@ const GLOBAL_SIGNAL_TRUNCATION_NOTICE: &str = "\n[... truncated ...]\n";
 pub const DEFAULT_GLOBAL_SIGNAL_MAX_BYTES: usize = 2_048;
 
 static CITED_ROLLOUT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"rollout_summaries/([^\s/\\`'"()\[\]{}<>,:;#]+)"#)
+    Regex::new(r#"rollout_summaries/([^\s/\\`'"()\[\]{}<>,:;#!?。，、（）【】；：！？「」『』《》“”‘’]+)"#)
         .expect("valid cited rollout filename regex")
 });
 
@@ -776,6 +776,8 @@ mod tests {
 See (rollout_summaries/2026-05-10_a-Ab12.md), `rollout_summaries/2026-05-10_b-Cd34.md`,
 [link](projects/demo/rollout_summaries/2026-05-10_c.md):12-20,
 and [ref rollout_summaries/2026-05-10_d.md]. Trailing dot rollout_summaries/2026-05-10_e.md.
+Exclaim rollout_summaries/2026-05-10_f.md! Question rollout_summaries/2026-05-10_g.md?
+参见 rollout_summaries/2026-05-10_h.md。以及（rollout_summaries/2026-05-10_i.md，rollout_summaries/2026-05-10_j.md）、【rollout_summaries/2026-05-10_k.md】；注：rollout_summaries/2026-05-10_l.md
 Ignore rollout_summaries/*.md and rollout_summaries/<file>.md and rollout_summaries/../bad.md.
 ";
         let cited = extract_cited_rollout_filenames(md);
@@ -785,6 +787,13 @@ Ignore rollout_summaries/*.md and rollout_summaries/<file>.md and rollout_summar
             "2026-05-10_c.md",
             "2026-05-10_d.md",
             "2026-05-10_e.md",
+            "2026-05-10_f.md",
+            "2026-05-10_g.md",
+            "2026-05-10_h.md",
+            "2026-05-10_i.md",
+            "2026-05-10_j.md",
+            "2026-05-10_k.md",
+            "2026-05-10_l.md",
         ]
         .into_iter()
         .map(ToString::to_string)

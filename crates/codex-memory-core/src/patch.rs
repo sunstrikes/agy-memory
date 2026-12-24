@@ -57,7 +57,18 @@ impl ScopedPhase2Output {
         }
 
         let parsed: Self = if trimmed.starts_with('{') {
-            parse_scoped_json_str(trimmed)?
+            match parse_scoped_json_str(trimmed) {
+                Ok(parsed) => parsed,
+                Err(direct_err) => {
+                    if let Some(parsed) = try_parse_from_code_fences(trimmed)? {
+                        parsed
+                    } else if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
+                        parsed
+                    } else {
+                        return Err(direct_err);
+                    }
+                }
+            }
         } else if let Some(parsed) = try_parse_from_code_fences(trimmed)? {
             parsed
         } else if let Some(parsed) = try_parse_balanced_object_from_prose(trimmed) {
@@ -382,21 +393,39 @@ fn try_parse_from_code_fences(text: &str) -> Result<Option<ScopedPhase2Output>, 
     while let Some(rel_open) = text[pos..].find("```") {
         let open_idx = pos + rel_open;
         let after_ticks = open_idx + 3;
-        let body_start = match text[after_ticks..].find('\n') {
-            Some(nl) => after_ticks + nl + 1,
+        let (lang, body_start) = match text[after_ticks..].find('\n') {
+            Some(nl) => (text[after_ticks..after_ticks + nl].trim(), after_ticks + nl + 1),
             None => break,
         };
+        let is_json_fence = lang.is_empty() || lang.eq_ignore_ascii_case("json");
+        let after_ws = body_start
+            + text[body_start..]
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(text.len() - body_start);
+
+        if is_json_fence && text[after_ws..].starts_with('{') {
+            let Some(obj_end) = find_balanced_object_end(text, after_ws) else {
+                return Err(CoreError::Validation(
+                    "unclosed JSON object in markdown code fence".to_string(),
+                ));
+            };
+            let candidate = &text[after_ws..=obj_end];
+            return Ok(Some(parse_scoped_json_str(candidate)?));
+        }
+
         let Some(rel_close) = text[body_start..].find("```") else {
             break;
         };
-        let close_idx = body_start + rel_close;
-        let body = text[body_start..close_idx].trim();
-        if body.starts_with('{') {
-            return Ok(Some(parse_scoped_json_str(body)?));
-        }
-        pos = close_idx + 3;
+        pos = body_start + rel_close + 3;
     }
     Ok(None)
+}
+
+fn starts_with_known_json_key(slice: &str) -> bool {
+    let after_brace = slice.strip_prefix('{').unwrap_or(slice).trim_start();
+    KNOWN_OUTPUT_KEYS
+        .iter()
+        .any(|k| after_brace.starts_with(&format!("\"{k}\"")))
 }
 
 fn try_parse_balanced_object_from_prose(text: &str) -> Option<ScopedPhase2Output> {
@@ -420,8 +449,12 @@ fn try_parse_balanced_object_from_prose(text: &str) -> Option<ScopedPhase2Output
                 idx = end + 1;
             }
             None => {
-                // Unclosed `{` in leading prose (e.g. "Note: avoid {broken");
-                // keep scanning past it for a real JSON object.
+                // Stop if this looks like a truncated ScopedPhase2Output payload so we never
+                // accidentally match an inner object inside it.
+                if starts_with_known_json_key(&text[idx..]) {
+                    return None;
+                }
+                // Otherwise skip an unclosed `{` in leading prose (e.g. "Note: avoid {broken").
                 idx += 1;
             }
         }
@@ -644,6 +677,35 @@ Done {trailing}."#;
         );
         assert!(ScopedPhase2Output::parse_lenient("plain prose {not json}").is_err());
         assert!(ScopedPhase2Output::parse_lenient(r#"{"unrelated": true}"#).is_err());
+        assert!(
+            ScopedPhase2Output::parse_lenient(
+                r#"{"memory_summary":"v1","extra":{"no_changes":false}"#
+            )
+            .is_err()
+        );
+        assert!(
+            ScopedPhase2Output::parse_lenient("```json\n{\"memory_summary\":\"v1\"\n```").is_err()
+        );
+    }
+
+    #[test]
+    fn parse_lenient_handles_nested_fences_and_leading_or_trailing_prose_braces() {
+        let nested_fence = "Intro.\n```json\n{\"memory_summary\":\"v1\",\"memory_patches\":[{\"op\":\"upsert_group\",\"heading\":\"Cmd\",\"body\":\"Run:\\n```bash\\ncargo test\\n```\"}],\"memory_full_replacement\":null,\"no_changes\":false}\n```\nTrailing {note}.";
+        let parsed = ScopedPhase2Output::parse_lenient(nested_fence).unwrap();
+        assert_eq!(parsed.memory_patches.len(), 1);
+        match &parsed.memory_patches[0] {
+            MemoryPatchOp::UpsertGroup { body, .. } => {
+                assert!(body.contains("```bash\ncargo test\n```"), "{body}");
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+
+        let leading_brace =
+            "{placeholder} then {\"memory_summary\":\"v1\",\"memory_patches\":[],\"memory_full_replacement\":null,\"no_changes\":true}";
+        assert!(ScopedPhase2Output::parse_lenient(leading_brace).unwrap().no_changes);
+
+        let trailing_prose = "{\"memory_summary\":\"v1\",\"memory_patches\":[],\"memory_full_replacement\":null,\"no_changes\":true}\nDone!";
+        assert!(ScopedPhase2Output::parse_lenient(trailing_prose).unwrap().no_changes);
     }
 
     #[test]
