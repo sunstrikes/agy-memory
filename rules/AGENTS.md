@@ -28,12 +28,13 @@ Two different names identify the current repository:
    - `scope: "personal"` for user preferences that apply in every repo. Omit `scope` for repo facts.
    - `topic_key` (e.g. `architecture/auth-model`, `convention/test-runner`) for a decision that evolves, so a later save updates the same observation instead of adding a duplicate.
 3. **Save only durable facts**: technical findings and user preferences that will still matter in a later session. Keep secrets, credentials, API keys, `<private>` content, git status, and one-off command output out of Engram.
+4. **Ad-hoc control**: `agy-memory note add --slug <slug>` records an authoritative note (`[ad-hoc note]`); `agy-memory forget (--session|--topic|--query)` and `agy-memory reset --scope <global|<repo_id>|all> --yes` remove matching data across handbooks, `state.db`, and Engram.
 
 ## Background consolidation
 
-When `<agy-memory-context>` contains an `<auto-consolidate-due>` block — and you are **not** a subagent and the user did **not** explicitly invoke `/consolidate-memory`:
+In Gateway mode, `SessionStart` spawns headless `agy-memory consolidate auto` automatically with no subagent needed. Only when `<agy-memory-context>` contains an `<auto-consolidate-due>` block (Native mode), and you are **not** a subagent and the user did **not** explicitly invoke `/consolidate-memory`:
 
-1. Launch **one** background `invoke_subagent` with `TypeName="self"`, `Role="Memory Consolidator"`, and `Model` set to the `Model` value declared in `<auto-consolidate-due>` (fallback: `"Gemini Helium (Low)"`) in parallel with handling the user's request. Instruct it to read and follow the `consolidate-memory` skill in **background auto mode** for the `Workspace` and `Conversation ID` given in `<auto-consolidate-due>` and return only its 1-line summary.
+1. Launch **one** background `invoke_subagent` with `TypeName="self"`, `Role="Memory Consolidator"`, and `Model` set to the `Model` value declared in `<auto-consolidate-due>` (fallback: `"Gemini Helium (Low)"`) in parallel with handling the user's request. Instruct it to read and follow the `consolidate-memory` skill in **native background auto mode** for the `Workspace` and `Conversation ID` given in `<auto-consolidate-due>` and return only its 1-line summary.
 2. **Never block or wait** on that subagent before answering the user's request.
 3. When it finishes later, do not interrupt the user or announce routine completion unless it reports an error.
 
