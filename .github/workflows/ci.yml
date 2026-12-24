@@ -22,7 +22,7 @@ jobs:
       matrix:
         os:
           - ubuntu-22.04
-          - xcode-27
+          - macos-15
 
     steps:
       - name: Checkout
