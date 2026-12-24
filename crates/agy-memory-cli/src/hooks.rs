@@ -304,13 +304,12 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
         msg.push_str(&format!("Repo ID: {id} | Engram project: {project}\n"));
     }
     if global.is_some() || project.is_some() {
-        msg.push_str(&format!("Handbook drill-down: {}", ctx.global_dir().join("MEMORY.md").display()));
+        msg.push_str(&format!(
+            "Rollout drill-down: {}",
+            ctx.global_dir().join("rollout_summaries").display()
+        ));
         if let Some(dir) = &project_dir {
-            msg.push_str(&format!(
-                ", {}, {}",
-                dir.join("MEMORY.md").display(),
-                dir.join("rollout_summaries").display()
-            ));
+            msg.push_str(&format!(", {}", dir.join("rollout_summaries").display()));
         }
         msg.push_str("; cold history: Engram mem_search -> mem_timeline -> mem_get_observation.\n");
     }
@@ -779,9 +778,9 @@ mod tests {
         let c = ctx(&tmp);
         let home = tmp.path().display().to_string();
         let payloads = [
-            json!({"toolCall": {"name": "read_file", "args": {"Path": format!("{home}/.agy-memory/projects/p__12345678/MEMORY.md")}}}),
-            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/projects/p__12345678/MEMORY.md"}}}),
-            json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "cat ~/.agy-memory/global/MEMORY.md && head -5 \"$HOME/.agy-memory/projects/p__12345678/rollout_summaries/a.md\""}}}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": format!("{home}/.agy-memory/projects/p__12345678/memory_summary.md")}}}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/projects/p__12345678/memory_summary.md"}}}),
+            json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "cat ~/.agy-memory/global/memory_summary.md && head -5 \"$HOME/.agy-memory/projects/p__12345678/rollout_summaries/a.md\""}}}),
             json!({"toolCall": {"name": "mcp_engram_mem_get_observation", "args": {"id": 42}}}),
             json!({"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "engram", "ToolName": "mem_search", "Arguments": {"query": "q", "project": "p__12345678"}}}}),
         ];
@@ -790,10 +789,10 @@ mod tests {
         }
         let db = StateDb::open(&c.state_db_path()).unwrap();
         let usage = db.all_usage().unwrap();
-        let mem = &usage["file:projects/p__12345678/MEMORY.md"];
+        let mem = &usage["file:projects/p__12345678/memory_summary.md"];
         assert_eq!(mem.usage_count, 2);
         assert_eq!(mem.repo_id.as_deref(), Some("p__12345678"));
-        assert_eq!(usage["file:global/MEMORY.md"].repo_id.as_deref(), Some("global"));
+        assert_eq!(usage["file:global/memory_summary.md"].repo_id.as_deref(), Some("global"));
         assert_eq!(usage["file:projects/p__12345678/rollout_summaries/a.md"].usage_count, 1);
         assert_eq!(usage["engram:42"].kind.as_deref(), Some("engram"));
         assert_eq!(usage["engram:mem_search:p__12345678"].usage_count, 1);
@@ -814,11 +813,11 @@ mod tests {
             json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/phase2_workspace_diff.md"}}}),
             json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/global"}}}),
             json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/projects/p__12345678/rollout_summaries"}}}),
-            json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "rm ~/.agy-memory/global/MEMORY.md && stat ~/.agy-memory/projects/p__12345678/MEMORY.md"}}}),
-            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/global/MEMORY.md"}}, "conversationId": "sub-1", "rootConversationId": "root-1"}),
+            json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "rm ~/.agy-memory/global/memory_summary.md && stat ~/.agy-memory/projects/p__12345678/memory_summary.md"}}}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/global/memory_summary.md"}}, "conversationId": "sub-1", "rootConversationId": "root-1"}),
             json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/../.ssh/id_rsa"}}}),
             json!({"toolCall": {"name": "mem_save", "args": {"title": "x"}}}),
-            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/global/MEMORY.md"}}, "error": "not found"}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/global/memory_summary.md"}}, "error": "not found"}),
         ];
         for p in &ignored {
             assert_eq!(run_hook_on_input(HookKind::PostToolUse, &p.to_string(), &c), "{}");

@@ -508,22 +508,19 @@ fn full_consolidation_pipeline() {
     );
     let valid_project_summary = "v1\n\n## User Profile\nDemo repo.\n\n## User preferences\n- Bundled sqlite.\n\n## General Tips\n- Install build-essential.\n\n## What's in Memory\n- build\n";
 
-    // Write invalid over-budget summary -> validate reports invalid; keep valid test in second run too.
+    // Write invalid over-budget summary with broken citation -> validate reports invalid.
     fs::write(env.memory_root().join("global/memory_summary.md"), &valid_global_summary).unwrap();
-    fs::write(env.memory_root().join("global/MEMORY.md"), format!("# Global\npassword = hunter2hunter2\n{SECRET_OPENAI}\n")).unwrap();
-    let long = format!("v1\n\n## User Profile\nX\n\n## User preferences\n- Y\n\n## General Tips\n- Z\n\n## What's in Memory\n{}", "- bundled sqlite decision and linker fix details\n".repeat(300));
+    let long = format!("v1\n\n## User Profile\nX\n\n## User preferences\n- Y\n\n## General Tips\n- Z\n\n## What's in Memory\n- rollout_summaries/nonexistent.md — missing\n{}", "- bundled sqlite decision and linker fix details\n".repeat(300));
     fs::write(project_dir.join("memory_summary.md"), &long).unwrap();
-    fs::write(project_dir.join("MEMORY.md"), "# Task Group: build\n- see rollout_summaries/nonexistent.md\n").unwrap();
 
     let invalid_val = env.json(&["consolidate", "validate", "--run-id", run_id.as_str()], None);
     assert_eq!(invalid_val["valid"], json!(false), "{invalid_val}");
     let err_str = invalid_val["errors"][0].as_str().unwrap();
-    assert!(err_str.contains("exceeds budget"), "{invalid_val}");
+    assert!(err_str.contains("exceeds budget") || err_str.contains("Codex V2 byte cap"), "{invalid_val}");
     assert!(err_str.contains("nonexistent.md"), "strict citation check must reject missing rollout: {invalid_val}");
 
-    // Fix summary and MEMORY.md to strictly valid versions -> validate passes.
+    // Fix summary to strictly valid V2 version -> validate passes (no MEMORY.md needed).
     fs::write(project_dir.join("memory_summary.md"), valid_project_summary).unwrap();
-    fs::write(project_dir.join("MEMORY.md"), "# Task Group: build\n- rusqlite bundled\n").unwrap();
     let ok_val = env.json(&["consolidate", "validate", "--run-id", run_id.as_str()], None);
     assert_eq!(ok_val["valid"], json!(true), "{ok_val}");
 
@@ -1134,14 +1131,14 @@ fn gateway_run_phase2_scoped_patch_retry_truncation_and_auto_e2e() {
     env.transcript("s-gw", &[user("Use offline cargo"), planner("Always run cargo --offline")], Duration::from_secs(3600));
     env.index(&[("s-gw", repo, "")]);
 
-    // Pre-seed existing MEMORY.md/memory_summary.md so Scoped Patch updates them incrementally.
+    // Pre-seed legacy V1 MEMORY.md + valid memory_summary.md so Codex V2 cleans up MEMORY.md and updates summaries.
     let proj_dir = env.memory_root().join("projects").join(&repo_id);
     fs::create_dir_all(proj_dir.join("rollout_summaries")).unwrap();
     let global_dir = env.memory_root().join("global");
     fs::create_dir_all(global_dir.join("rollout_summaries")).unwrap();
-    fs::write(global_dir.join("MEMORY.md"), "# Task Group: old\n- obsolete fact\n\n# Task Group: style\n- concise replies\n").unwrap();
+    fs::write(global_dir.join("MEMORY.md"), "# Legacy V1\n- obsolete\n").unwrap();
     fs::write(global_dir.join("memory_summary.md"), "v1\n\n## User Profile\nDev\n\n## User preferences\n- concise\n\n## General Tips\n- check logs\n\n## What's in Memory\n- style\n").unwrap();
-    fs::write(proj_dir.join("MEMORY.md"), "# Task Group: build\n- old build command\n\n# Task Group: stale\n- remove me\n").unwrap();
+    fs::write(proj_dir.join("MEMORY.md"), "# Legacy V1\n- remove me\n").unwrap();
     fs::write(proj_dir.join("memory_summary.md"), "v1\n\n## User Profile\nRepo\n\n## User preferences\n- rust\n\n## General Tips\n- test\n\n## What's in Memory\n- build\n").unwrap();
     for args in [
         &["init", "-q", "-b", "main"][..],
@@ -1192,9 +1189,8 @@ fn gateway_run_phase2_scoped_patch_retry_truncation_and_auto_e2e() {
                         json!({
                             "choices": [{"finish_reason": "stop", "message": {"content": json!({
                                 "memory_summary": "",
-                                "memory_patches": [],
-                                "memory_full_replacement": null,
-                                "no_changes": true
+                                "no_changes": true,
+                                "superseded_topics": []
                             }).to_string()}}],
                             "usage": {"prompt_tokens": 20, "completion_tokens": 10}
                         })
@@ -1208,22 +1204,14 @@ fn gateway_run_phase2_scoped_patch_retry_truncation_and_auto_e2e() {
                 let out = if is_global {
                     json!({
                         "memory_summary": "v1\n\n## User Profile\nDev\n\n## User preferences\n- Always offline cargo\n\n## General Tips\n- concise\n\n## What's in Memory\n- style\n",
-                        "memory_patches": [
-                            {"op": "remove_group", "heading": "old"},
-                            {"op": "upsert_group", "heading": "cargo", "body": "- Prefer `cargo --offline`"}
-                        ],
-                        "memory_full_replacement": null,
-                        "no_changes": false
+                        "no_changes": false,
+                        "superseded_topics": []
                     })
                 } else {
                     json!({
-                        "memory_summary": "v1\n\n## User Profile\nRepo\n\n## User preferences\n- Offline cargo\n\n## General Tips\n- Run tests offline\n\n## What's in Memory\n- build\n",
-                        "memory_patches": [
-                            {"op": "remove_group", "heading": "stale"},
-                            {"op": "replace_block", "target": "old build command", "replacement": "new cargo --offline command"}
-                        ],
-                        "memory_full_replacement": null,
-                        "no_changes": false
+                        "memory_summary": "v1\n\n## User Profile\nRepo\n\n## User preferences\n- Offline cargo\n\n## General Tips\n- Run tests offline (`cargo --offline`)\n\n## What's in Memory\n- build\n",
+                        "no_changes": false,
+                        "superseded_topics": []
                     })
                 };
                 return (
@@ -1264,12 +1252,12 @@ fn gateway_run_phase2_scoped_patch_retry_truncation_and_auto_e2e() {
     assert_eq!(auto["status"], json!("finished"), "{auto}");
     assert_eq!(auto["phase2"]["retries_used"], json!(1), "{auto}");
     assert!(*saw_retry_feedback.lock().unwrap(), "retry must include RETRY FEEDBACK");
-    let g_mem = fs::read_to_string(global_dir.join("MEMORY.md")).unwrap();
-    assert!(!g_mem.contains("obsolete fact"), "{g_mem}");
-    assert!(g_mem.contains("cargo --offline"), "{g_mem}");
-    let p_mem = fs::read_to_string(proj_dir.join("MEMORY.md")).unwrap();
-    assert!(!p_mem.contains("remove me"), "{p_mem}");
-    assert!(p_mem.contains("new cargo --offline command"), "{p_mem}");
+    assert!(!global_dir.join("MEMORY.md").exists(), "legacy global/MEMORY.md must be removed in Codex V2");
+    assert!(!proj_dir.join("MEMORY.md").exists(), "legacy project MEMORY.md must be removed in Codex V2");
+    let g_sum = fs::read_to_string(global_dir.join("memory_summary.md")).unwrap();
+    assert!(g_sum.contains("Always offline cargo"), "{g_sum}");
+    let p_sum = fs::read_to_string(proj_dir.join("memory_summary.md")).unwrap();
+    assert!(p_sum.contains("cargo --offline"), "{p_sum}");
 
     // Test truncation rejection leaves run cleanly failed with no lingering lease.
     *truncate_mode.lock().unwrap() = true;
@@ -1333,9 +1321,7 @@ fn note_forget_reset_and_fail_rollback_e2e() {
     .unwrap();
     env.json(&["consolidate", "apply-phase1", "--run-id", &run_id, "--input", res_path.to_str().unwrap()], None);
     let proj_dir = env.memory_root().join("projects").join(&repo_id);
-    fs::write(env.memory_root().join("global/MEMORY.md"), "# Global\n- zzz\n").unwrap();
     fs::write(env.memory_root().join("global/memory_summary.md"), "v1\n\n## User Profile\nDev\n\n## User preferences\n- p\n\n## General Tips\n- t\n\n## What's in Memory\n- z\n").unwrap();
-    fs::write(proj_dir.join("MEMORY.md"), "# Project\n- zzz\n").unwrap();
     fs::write(proj_dir.join("memory_summary.md"), "v1\n\n## User Profile\nRepo\n\n## User preferences\n- p\n\n## General Tips\n- t\n\n## What's in Memory\n- z\n").unwrap();
     let mut fin_args = vec!["consolidate", "finalize", "--run-id", &run_id];
     if env.engram_bin.is_none() {
@@ -1384,7 +1370,7 @@ fn note_forget_reset_and_fail_rollback_e2e() {
     assert!(!no_yes.status.success(), "reset without --yes must fail");
     let rst = env.json(&["reset", "--scope", "all", "--yes"], None);
     assert_eq!(rst["ok"], json!(true), "{rst}");
-    assert!(!env.memory_root().join("global/MEMORY.md").exists());
+    assert!(!env.memory_root().join("global/memory_summary.md").exists());
     assert!(!proj_dir.exists());
     let commits = String::from_utf8_lossy(
         &Command::new("git").arg("-C").arg(env.memory_root()).args(["rev-list", "--count", "HEAD"]).output().unwrap().stdout,
@@ -1443,7 +1429,6 @@ fn gateway_default_openai_responses_phase1_retry_and_phase2_auto_e2e() {
                 let p1_json = json!({
                     "rollout_slug": "pyflux3-wait-dataset",
                     "rollout_summary": "# pyflux3 wait dataset\nCommit `9aeab62`, 167 passed.",
-                    "raw_memory": "- pyflux3 commit 9aeab62, 167 passed",
                     "global_raw_memory": ""
                 })
                 .to_string();
@@ -1466,16 +1451,12 @@ fn gateway_default_openai_responses_phase1_retry_and_phase2_auto_e2e() {
                 let out = if is_global {
                     json!({
                         "memory_summary": "v1\n\n## User Profile\nDev\n\n## User preferences\n- concise\n\n## General Tips\n- test\n\n## What's in Memory\n- global\n",
-                        "memory_patches": [],
-                        "memory_full_replacement": "# Task Group: General\n- Concise replies\n",
                         "no_changes": false,
                         "superseded_topics": []
                     })
                 } else {
                     json!({
                         "memory_summary": "v1\n\n## User Profile\nRepo\n\n## User preferences\n- tests\n\n## General Tips\n- check pyflux3\n\n## What's in Memory\n- feed-model (pyflux3): 9aeab62\n",
-                        "memory_patches": [],
-                        "memory_full_replacement": "# Task Group: pyflux3 wait dataset\n- Commit `9aeab62`, 167 passed.\n",
                         "no_changes": false,
                         "superseded_topics": []
                     })
@@ -1507,6 +1488,141 @@ fn gateway_default_openai_responses_phase1_retry_and_phase2_auto_e2e() {
     assert_eq!(auto["phase1"]["retries_used"], json!(1), "{auto}");
     assert_eq!(auto["phase2"]["protocol"], json!("openai_responses"), "{auto}");
     assert!(*saw_retry_tokens.lock().unwrap(), "Phase 1 truncation retry must raise max_output_tokens to 12288");
+
+    shutdown_mock_gateway(&gw_url, handle);
+}
+
+#[test]
+fn phase2_graduated_truncation_retry_and_dormant_v1_cleanup_e2e() {
+    let env = Env::new();
+    let repo = env.repo.to_str().unwrap();
+    env.transcript(
+        "s-v2",
+        &[user("Keep Codex V2 summary concise"), planner("Aligned to Codex V2 without MEMORY.md")],
+        Duration::from_secs(3600),
+    );
+    env.index(&[("s-v2", repo, "")]);
+
+    // Seed a dormant repo with obsolete V1 files (`raw_memories.md` + `MEMORY.md`) and no summary.
+    let dormant = env.memory_root().join("projects/dormant__11112222");
+    fs::create_dir_all(&dormant).unwrap();
+    fs::write(dormant.join("raw_memories.md"), "legacy raw\n").unwrap();
+    fs::write(dormant.join("MEMORY.md"), "# Legacy V1\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "agy-memory"][..],
+        &["config", "user.email", "agy-memory@local"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "legacy v1 baseline"][..],
+    ] {
+        assert!(Command::new("git").arg("-C").arg(env.memory_root()).args(args).status().unwrap().success());
+    }
+
+    type Phase2Attempt = (String, Option<u64>, Option<String>);
+    let p2_attempts: Arc<Mutex<Vec<Phase2Attempt>>> = Arc::new(Mutex::new(Vec::new()));
+    let p2_attempts_srv = Arc::clone(&p2_attempts);
+    let proj_trunc_count = Arc::new(Mutex::new(0usize));
+    let proj_trunc_srv = Arc::clone(&proj_trunc_count);
+
+    let (gw_url, handle) = start_mock_gateway(move |method, path, body| {
+        if method == "GET" && path == "/healthz" {
+            return (200, "{}".into());
+        }
+        if method == "GET" && path == "/v1/models" {
+            return (200, r#"{"data":[{"id":"mock-v2","protocol":"openai_responses"}]}"#.into());
+        }
+        if method == "POST" && path == "/v1/responses" {
+            let req: Value = serde_json::from_str(body).unwrap_or_default();
+            let schema_name = req["text"]["format"]["name"].as_str().unwrap_or("");
+            if schema_name == "phase1_output" {
+                let out = json!({
+                    "rollout_slug": "codex-v2-align",
+                    "rollout_summary": "# Codex V2 Alignment\nDropped MEMORY.md; kept memory_summary.md.",
+                    "global_raw_memory": ""
+                })
+                .to_string();
+                return (
+                    200,
+                    json!({
+                        "status": "completed",
+                        "output_text": out,
+                        "usage": {"input_tokens": 40, "output_tokens": 25}
+                    })
+                    .to_string(),
+                );
+            }
+            if schema_name == "scoped_phase2_output" {
+                let instr = req["instructions"].as_str().unwrap_or("");
+                assert!(!instr.contains("dormant__11112222"), "dormant V1 cleanup must not invoke Phase 2: {instr}");
+                let max_out = req["max_output_tokens"].as_u64();
+                let effort = req.pointer("/reasoning/effort").and_then(Value::as_str).map(str::to_string);
+                let scope_tag = if instr.contains("scope `global`") { "global" } else { "project" };
+                p2_attempts_srv.lock().unwrap().push((scope_tag.to_string(), max_out, effort));
+
+                if scope_tag == "project" {
+                    let mut n = proj_trunc_srv.lock().unwrap();
+                    *n += 1;
+                    if *n <= 2 {
+                        // First two attempts truncate -> attempt 1 retries with effort=low & 65536,
+                        // attempt 2 disables thinking (omits `reasoning`) & 65536.
+                        return (
+                            200,
+                            json!({
+                                "status": "incomplete",
+                                "incomplete_details": {"reason": "max_output_tokens"},
+                                "output": [],
+                                "usage": {"input_tokens": 80, "output_tokens": 32768}
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+                let out = json!({
+                    "memory_summary": "v1\n\n## User Profile\nDev\n\n## User preferences\n- Codex V2\n\n## General Tips\n- Concise summary\n\n## What's in Memory\n- codex-v2\n",
+                    "no_changes": false,
+                    "superseded_topics": []
+                })
+                .to_string();
+                return (
+                    200,
+                    json!({
+                        "status": "completed",
+                        "output_text": out,
+                        "usage": {"input_tokens": 80, "output_tokens": 40}
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        (404, format!("unexpected {method} {path}"))
+    });
+
+    let gw_env = [
+        ("AGY_MEMORY_PHASE1_BACKEND", "gateway"),
+        ("AGY_MEMORY_PHASE1_GATEWAY_URL", gw_url.as_str()),
+        ("AGY_MEMORY_PHASE1_GATEWAY_MODEL", "mock-v2"),
+        ("AGY_MEMORY_PHASE1_GATEWAY_PROTOCOL", "openai_responses"),
+    ];
+    let auto = env.json_with_env(&["consolidate", "auto", "--cwd", repo], None, &gw_env);
+    assert_eq!(auto["status"], json!("finished"), "{auto}");
+    assert!(!dormant.join("raw_memories.md").exists(), "dormant legacy raw_memories.md cleaned");
+    assert!(!dormant.join("MEMORY.md").exists(), "dormant legacy MEMORY.md cleaned");
+    assert!(!dormant.join("memory_summary.md").exists(), "dormant repo must not be forced into Phase 2 INIT");
+
+    let proj_attempts: Vec<_> = p2_attempts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(s, _, _)| s == "project")
+        .cloned()
+        .collect();
+    assert_eq!(proj_attempts.len(), 3, "{proj_attempts:?}");
+    assert_eq!(proj_attempts[0].1, Some(32_768));
+    assert_eq!(proj_attempts[0].2.as_deref(), Some("medium"));
+    assert_eq!(proj_attempts[1].1, Some(65_536));
+    assert_eq!(proj_attempts[1].2.as_deref(), Some("low"));
+    assert_eq!(proj_attempts[2].1, Some(65_536));
+    assert_eq!(proj_attempts[2].2, None, "final truncation retry must disable thinking by omitting reasoning");
 
     shutdown_mock_gateway(&gw_url, handle);
 }

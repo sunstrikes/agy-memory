@@ -34,8 +34,10 @@ const EXTRACT_MAX_OUTPUT_TOKENS: u64 = 8_192;
 pub const EXTRACT_RETRY_MAX_OUTPUT_TOKENS: u64 = 12_288;
 pub const PHASE2_TIMEOUT_SECS: u64 = 180;
 /// OpenAI `/v1/responses` counts reasoning tokens inside `max_output_tokens`; 32k leaves
-/// comfortable headroom for `reasoning.effort = medium` plus structured JSON patches.
+/// comfortable headroom for `reasoning.effort = medium` plus Codex V2 `memory_summary.md` JSON.
 pub const PHASE2_MAX_OUTPUT_TOKENS: u64 = 32_768;
+/// Expanded output ceiling used on Phase 2 truncation retries.
+pub const PHASE2_RETRY_MAX_OUTPUT_TOKENS: u64 = 65_536;
 pub const MAX_GATEWAY_RETRIES: usize = 3;
 const MAX_RETRY_AFTER_SECS: u64 = 10;
 const BASE_RETRY_BACKOFF_MS: u64 = 500;
@@ -347,13 +349,12 @@ pub fn extract_phase1_unit(req: &GatewayExtractRequest<'_>) -> Result<GatewayExt
             json!({
                 "rollout_summary": { "type": "string" },
                 "rollout_slug": { "type": "string" },
-                "raw_memory": { "type": "string" },
                 "global_raw_memory": { "type": "string" }
             }),
         );
         obj.insert(
             "required".to_string(),
-            json!(["rollout_summary", "rollout_slug", "raw_memory", "global_raw_memory"]),
+            json!(["rollout_summary", "rollout_slug", "global_raw_memory"]),
         );
         obj.insert("additionalProperties".to_string(), json!(false));
     }
@@ -520,12 +521,11 @@ fn build_openai_responses_body(
             }
         }
     });
-    if let Some(obj) = body.as_object_mut() {
-        if req.disable_thinking {
-            obj.insert("reasoning".to_string(), json!({ "effort": "low" }));
-        } else if let Some(effort) = req.reasoning_effort.and_then(normalize_reasoning_effort) {
-            obj.insert("reasoning".to_string(), json!({ "effort": effort }));
-        }
+    if let Some(obj) = body.as_object_mut()
+        && !req.disable_thinking
+        && let Some(effort) = req.reasoning_effort.and_then(normalize_reasoning_effort)
+    {
+        obj.insert("reasoning".to_string(), json!({ "effort": effort }));
     }
     body
 }
@@ -1059,7 +1059,7 @@ mod tests {
             user_input: "usr",
         };
         let b_dis = build_openai_responses_body("mock-model", 1024, &base_req(true, Some("high")), "s", json!({}));
-        assert_eq!(b_dis["reasoning"]["effort"], "low");
+        assert!(b_dis.get("reasoning").is_none());
 
         let b_med = build_openai_responses_body("mock-model", 1024, &base_req(false, Some("medium")), "s", json!({}));
         assert_eq!(b_med["reasoning"]["effort"], "medium");

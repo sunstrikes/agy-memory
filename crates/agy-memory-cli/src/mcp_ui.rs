@@ -219,7 +219,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ui_get_handbooks",
-            "description": "List available handbook scopes and load memory_summary.md, MEMORY.md, rollout_summaries, and git history.",
+            "description": "List available Codex V2 scopes and load memory_summary.md, rollout_summaries, ad-hoc notes, and git history.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -244,7 +244,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ui_mutate_handbook",
-            "description": "Delete a rollout summary, save MEMORY.md / memory_summary.md with strict validation, manage ad-hoc notes, or reset a scope.",
+            "description": "Delete a rollout summary, save memory_summary.md with strict Codex V2 validation, manage ad-hoc notes, or reset a scope.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -256,7 +256,7 @@ fn tool_definitions() -> Value {
                     "rel_path": { "type": "string" },
                     "also_soft_delete_engram": { "type": "boolean" },
                     "scope": { "type": "string" },
-                    "file": { "type": "string", "enum": ["MEMORY.md", "memory_summary.md"] },
+                    "file": { "type": "string", "enum": ["memory_summary.md"] },
                     "content": { "type": "string" },
                     "slug": { "type": "string" },
                     "filename": { "type": "string" }
@@ -476,7 +476,7 @@ fn tool_err(message: impl Into<String>) -> Value {
 fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64, String)>, PostResponseAction) {
     // Refresh timestamp on every request in a long-running stdio server.
     let mut live_ctx = ctx.clone();
-    live_ctx.now = chrono::Utc::now();
+    live_ctx.refresh_now();
 
     let res = match name {
         "open_memory_dashboard" => match ui_backend::get_dashboard_init(&live_ctx) {

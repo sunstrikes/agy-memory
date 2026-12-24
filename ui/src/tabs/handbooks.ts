@@ -15,7 +15,7 @@ export interface HandbooksTabCallbacks {
   onSelectScope: (scope: string) => void;
   onPreviewRollout: (relPath: string) => void;
   onDeleteRollout: (item: RolloutSummaryItem) => void;
-  onSaveHandbook: (scope: string, file: 'MEMORY.md' | 'memory_summary.md', content: string) => Promise<void>;
+  onSaveHandbook: (scope: string, file: 'memory_summary.md', content: string) => Promise<void>;
   onAddNote: (slug: string, content: string) => Promise<void>;
   onDeleteNote: (filename: string) => Promise<void>;
   onResetScope: (scope: string) => void;
@@ -35,11 +35,6 @@ export class HandbooksTabView {
   private summaryEditing = false;
   private summaryDraft = '';
   private summaryError: string | null = null;
-  private memoryMdCollapsed = false;
-  private memoryMdRaw = false;
-  private memoryMdEditing = false;
-  private memoryMdDraft = '';
-  private memoryMdError: string | null = null;
   private auditCollapsed = false;
   private noteError: string | null = null;
   private lastScope = '';
@@ -83,20 +78,13 @@ export class HandbooksTabView {
     const sum = data.memory_summary;
     const sumRatio = pct(sum.est_tokens, sum.max_tokens);
     const sumTone = budgetTone(sum.est_tokens, sum.max_tokens, sum.over_budget);
-    const mem = data.memory_md;
-    const memMaxBytes = mem.max_bytes ?? (data.selected_scope === 'global' ? 24 * 1024 : 32 * 1024);
-    const memBytes = new TextEncoder().encode(mem.content || '').length;
-    const memOver = Boolean(mem.over_budget) || memBytes > memMaxBytes;
-    const memRatio = pct(memBytes, memMaxBytes);
-    const memTone = budgetTone(memBytes, memMaxBytes, memOver);
+    const sumBytes = new TextEncoder().encode(sum.content || '').length;
     const notes = data.ad_hoc_notes ?? [];
 
     if (this.lastScope !== data.selected_scope) {
       this.lastScope = data.selected_scope;
       this.summaryEditing = false;
       this.summaryError = null;
-      this.memoryMdEditing = false;
-      this.memoryMdError = null;
     }
 
     this.container.innerHTML = `
@@ -110,9 +98,7 @@ export class HandbooksTabView {
                 type="button"
                 class="scope-item ${s.scope === data.selected_scope ? 'active' : ''}"
                 data-hb-scope="${escapeHtml(s.scope)}"
-                title="${escapeHtml(s.label)} (${s.scope}) · summary: ${s.has_summary ? '有' : '无'} · MEMORY.md: ${
-                  s.has_memory_md ? '有' : '无'
-                } · 归档: ${s.rollout_count}"
+                title="${escapeHtml(s.label)} (${s.scope}) · summary: ${s.has_summary ? '有' : '无'} · 归档: ${s.rollout_count}"
               >
                 <span class="scope-name">${escapeHtml(s.label)}</span>
                 <span class="badge badge-neutral">${formatNumber(s.rollout_count)}</span>
@@ -171,7 +157,7 @@ export class HandbooksTabView {
                   <span>Token 预算占用：<strong>${formatNumber(sum.est_tokens)}</strong> / ${formatNumber(
                     sum.max_tokens,
                   )} tokens (${sumRatio}%)</span>
-                  <span class="mono">${formatNumber(sum.chars)} / ${formatNumber(sum.max_chars)} 字符</span>
+                  <span class="mono">${formatNumber(sum.chars)} / ${formatNumber(sum.max_chars)} 字符 · ${formatBytes(sumBytes)} / 10 KB</span>
                 </div>
                 <div class="progress-track">
                   <div class="progress-fill ${sumTone}" style="width: ${sumRatio}%"></div>
@@ -202,78 +188,6 @@ export class HandbooksTabView {
                       : `<div class="muted">当前作用域尚未生成 memory_summary.md，将在记忆整理后自动创建。</div>`
               }
             </div>
-          </div>
-
-          <!-- MEMORY.md -->
-          <div class="doc-card">
-            <div class="doc-card-header">
-              <div class="doc-card-title-group">
-                <span class="doc-card-title">MEMORY.md</span>
-                <span class="mono muted">${escapeHtml(mem.rel_path)}</span>
-                <span class="badge ${memOver ? 'badge-danger' : 'badge-neutral'} mono">${formatBytes(memBytes)} / ${formatBytes(memMaxBytes)}</span>
-                ${memOver ? `<span class="badge badge-danger">超出字节上限</span>` : ''}
-                <span class="badge badge-info" title="${escapeHtml(
-                  mem.last_usage ? `最近读取: ${mem.last_usage}` : '尚未读取',
-                )}">读取 ${formatNumber(mem.usage_count)} 次 · ${escapeHtml(formatRelativeTime(mem.last_usage))}</span>
-              </div>
-              <div class="doc-card-tools">
-                ${
-                  !this.memoryMdCollapsed && !this.memoryMdEditing && mem.exists
-                    ? `
-                      <div class="segmented">
-                        <button type="button" class="segmented-btn ${!this.memoryMdRaw ? 'active' : ''}" data-mem-mode="render">渲染</button>
-                        <button type="button" class="segmented-btn ${this.memoryMdRaw ? 'active' : ''}" data-mem-mode="raw">源码</button>
-                      </div>
-                    `
-                    : ''
-                }
-                ${
-                  !this.memoryMdCollapsed && !this.memoryMdEditing
-                    ? `<button type="button" class="btn btn-sm" data-mem-edit>编辑</button>`
-                    : ''
-                }
-                <button type="button" class="btn btn-sm btn-ghost" data-toggle-mem>
-                  ${this.memoryMdCollapsed ? '展开' : '折叠'}
-                </button>
-              </div>
-            </div>
-            ${
-              this.memoryMdCollapsed
-                ? ''
-                : `<div class="doc-card-body">
-                    <div class="budget-row" style="margin-bottom:10px;">
-                      <div class="budget-meta">
-                        <span>字节上限：<strong>${formatBytes(memBytes)}</strong> / ${formatBytes(memMaxBytes)} (${memRatio}%)</span>
-                        <span class="mono">${formatNumber(mem.chars)} 字符 · ~${formatNumber(mem.est_tokens)} tok</span>
-                      </div>
-                      <div class="progress-track">
-                        <div class="progress-fill ${memTone}" style="width: ${memRatio}%"></div>
-                      </div>
-                    </div>
-                    ${
-                      this.memoryMdError
-                        ? `<div class="banner banner-danger" style="margin-bottom:10px;">${ICONS.warning}<span>${escapeHtml(
-                            this.memoryMdError,
-                          )}</span></div>`
-                        : ''
-                    }
-                    ${
-                      this.memoryMdEditing
-                        ? `<textarea class="textarea doc-editor" data-mem-editor>${escapeHtml(this.memoryMdDraft)}</textarea>
-                           <div class="row-actions" style="justify-content:flex-end;margin-top:8px;">
-                             <button type="button" class="btn btn-sm" data-mem-cancel>取消</button>
-                             <button type="button" class="btn btn-sm btn-primary" data-mem-save>保存</button>
-                           </div>`
-                        : mem.exists
-                          ? `<div class="doc-scroll">${
-                              this.memoryMdRaw
-                                ? `<pre class="doc-raw">${escapeHtml(mem.content)}</pre>`
-                                : `<div class="md-body">${renderMarkdown(mem.content)}</div>`
-                            }</div>`
-                          : `<div class="muted">当前作用域尚未生成 MEMORY.md。</div>`
-                    }
-                  </div>`
-            }
           </div>
 
           <!-- Ad-hoc 笔记 -->
@@ -550,44 +464,6 @@ export class HandbooksTabView {
     this.container.querySelectorAll<HTMLButtonElement>('[data-sum-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.summaryRaw = btn.dataset.sumMode === 'raw';
-        if (this.lastVm) this.update(this.lastVm);
-      });
-    });
-
-    this.container.querySelector('[data-toggle-mem]')?.addEventListener('click', () => {
-      this.memoryMdCollapsed = !this.memoryMdCollapsed;
-      if (this.lastVm) this.update(this.lastVm);
-    });
-    this.container.querySelector('[data-mem-edit]')?.addEventListener('click', () => {
-      this.memoryMdEditing = true;
-      this.memoryMdDraft = data.memory_md.content;
-      this.memoryMdError = null;
-      if (this.lastVm) this.update(this.lastVm);
-    });
-    this.container.querySelector('[data-mem-cancel]')?.addEventListener('click', () => {
-      this.memoryMdEditing = false;
-      this.memoryMdError = null;
-      if (this.lastVm) this.update(this.lastVm);
-    });
-    this.container.querySelector<HTMLTextAreaElement>('[data-mem-editor]')?.addEventListener('input', (e) => {
-      this.memoryMdDraft = (e.target as HTMLTextAreaElement).value;
-    });
-    this.container.querySelector<HTMLButtonElement>('[data-mem-save]')?.addEventListener('click', async (e) => {
-      const btn = e.currentTarget as HTMLButtonElement;
-      btn.disabled = true;
-      this.memoryMdError = null;
-      try {
-        await this.callbacks.onSaveHandbook(data.selected_scope, 'MEMORY.md', this.memoryMdDraft);
-        this.memoryMdEditing = false;
-        if (this.lastVm) this.update(this.lastVm);
-      } catch (err) {
-        this.memoryMdError = err instanceof Error ? err.message : String(err);
-        if (this.lastVm) this.update(this.lastVm);
-      }
-    });
-    this.container.querySelectorAll<HTMLButtonElement>('[data-mem-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.memoryMdRaw = btn.dataset.memMode === 'raw';
         if (this.lastVm) this.update(this.lastVm);
       });
     });

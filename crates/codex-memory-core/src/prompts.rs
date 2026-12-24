@@ -10,22 +10,18 @@ pub const DEFAULT_GLOBAL_MAX_TOKENS: usize = 1000;
 pub const DEFAULT_GLOBAL_MAX_CHARS: usize = 3500;
 pub const DEFAULT_PROJECT_MAX_TOKENS: usize = 1500;
 pub const DEFAULT_PROJECT_MAX_CHARS: usize = 5200;
-pub const DEFAULT_GLOBAL_MEMORY_MAX_BYTES: usize = 24 * 1024;
-pub const DEFAULT_PROJECT_MEMORY_MAX_BYTES: usize = 32 * 1024;
 
 const STAGE_ONE_SYSTEM_TEMPLATE: &str = include_str!("../templates/memories/stage_one_system.md");
 const STAGE_ONE_INPUT_TEMPLATE: &str = include_str!("../templates/memories/stage_one_input.md");
 const CONSOLIDATION_TEMPLATE: &str = include_str!("../templates/memories/consolidation.md");
 
-/// Hard token, character, and byte caps enforced for SessionStart summaries and `MEMORY.md` handbooks.
+/// Hard token and character caps enforced for Codex V2 `memory_summary.md` files injected at SessionStart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenBudgets {
     pub global_max_tokens: usize,
     pub global_max_chars: usize,
     pub project_max_tokens: usize,
     pub project_max_chars: usize,
-    pub global_memory_max_bytes: usize,
-    pub project_memory_max_bytes: usize,
 }
 
 impl Default for TokenBudgets {
@@ -35,8 +31,6 @@ impl Default for TokenBudgets {
             global_max_chars: DEFAULT_GLOBAL_MAX_CHARS,
             project_max_tokens: DEFAULT_PROJECT_MAX_TOKENS,
             project_max_chars: DEFAULT_PROJECT_MAX_CHARS,
-            global_memory_max_bytes: DEFAULT_GLOBAL_MEMORY_MAX_BYTES,
-            project_memory_max_bytes: DEFAULT_PROJECT_MEMORY_MAX_BYTES,
         }
     }
 }
@@ -153,8 +147,6 @@ pub fn render_phase2_consolidation_with_extensions(
     let global_max_chars = params.budgets.global_max_chars.to_string();
     let project_max_tokens = params.budgets.project_max_tokens.to_string();
     let project_max_chars = params.budgets.project_max_chars.to_string();
-    let global_memory_max_bytes = params.budgets.global_memory_max_bytes.to_string();
-    let project_memory_max_bytes = params.budgets.project_memory_max_bytes.to_string();
     let max_unused_days = params.max_unused_days.to_string();
 
     render_placeholders(
@@ -167,8 +159,6 @@ pub fn render_phase2_consolidation_with_extensions(
             ("global_max_chars", &global_max_chars),
             ("project_max_tokens", &project_max_tokens),
             ("project_max_chars", &project_max_chars),
-            ("global_memory_max_bytes", &global_memory_max_bytes),
-            ("project_memory_max_bytes", &project_memory_max_bytes),
             ("max_unused_days", &max_unused_days),
             ("pruning_candidates_block", &pruning_block),
             ("workspace_inventory_block", &inventory_block),
@@ -266,12 +256,11 @@ mod tests {
 
         assert!(!rendered.contains("{{"));
         assert!(!rendered.contains("raw_memories.md"));
+        assert!(!rendered.contains("MEMORY.md"));
         assert!(rendered.contains("/home/alice/.agy-memory/global/"));
         assert!(rendered.contains("/home/alice/.agy-memory/projects/agy_memory__deadbeef/"));
         assert!(rendered.contains("<= 1000 tokens (<= 3500 UTF-8 characters)"));
         assert!(rendered.contains("<= 1500 tokens (<= 5200 UTF-8 characters)"));
-        assert!(rendered.contains("<= 24576 UTF-8 bytes"));
-        assert!(rendered.contains("<= 32768 UTF-8 bytes"));
         assert!(rendered.contains("Do NOT create or populate a `skills/` directory"));
         assert!(rendered.contains("2026-01-01_old-ab12.md"));
         assert!(rendered.contains("phase2_workspace_diff.md"));

@@ -66,18 +66,20 @@ impl CitedSelectionPolicy {
     }
 }
 
-/// Maps `rollout_summaries/<file>.md` citations inside `memory_md` to matching `thread_id`s.
-pub fn cited_thread_ids_from_handbook(
+/// Maps `rollout_summaries/<file>.md` citations and Codex V2 `thread_id=<id>` pointers
+/// inside `memory_summary.md` to matching `thread_id`s.
+pub fn cited_thread_ids_from_summary(
     records: &[Stage1Record],
-    memory_md: &str,
+    summary_md: &str,
 ) -> HashSet<String> {
-    let cited_files = extract_cited_rollout_filenames(memory_md);
-    if cited_files.is_empty() {
-        return HashSet::new();
-    }
+    let cited_files = extract_cited_rollout_filenames(summary_md);
     records
         .iter()
-        .filter(|r| cited_files.contains(&format!("{}.md", rollout_summary_file_stem(r))))
+        .filter(|r| {
+            cited_files.contains(&format!("{}.md", rollout_summary_file_stem(r)))
+                || (!r.thread_id.is_empty()
+                    && summary_md.contains(&format!("thread_id={}", r.thread_id)))
+        })
         .map(|r| r.thread_id.clone())
         .collect()
 }
@@ -371,12 +373,18 @@ mod tests {
     }
 
     #[test]
-    fn cited_thread_ids_from_handbook_matches_rollout_stems() {
+    fn cited_thread_ids_from_summary_matches_rollout_stems_and_thread_ids() {
         let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
-        let rec = make_record("conv-alpha", 1, 0, None, now);
-        let stem = rollout_summary_file_stem(&rec);
-        let md = format!("See `rollout_summaries/{stem}.md` for details.\n");
-        let cited = cited_thread_ids_from_handbook(&[rec], &md);
-        assert_eq!(cited, HashSet::from(["conv-alpha".to_string()]));
+        let rec_a = make_record("conv-alpha", 1, 0, None, now);
+        let rec_b = make_record("conv-beta", 1, 0, None, now);
+        let stem_a = rollout_summary_file_stem(&rec_a);
+        let md = format!(
+            "- rollout_summaries/{stem_a}.md — alpha summary\n- older item (thread_id=conv-beta)\n"
+        );
+        let cited = cited_thread_ids_from_summary(&[rec_a, rec_b], &md);
+        assert_eq!(
+            cited,
+            HashSet::from(["conv-alpha".to_string(), "conv-beta".to_string()])
+        );
     }
 }

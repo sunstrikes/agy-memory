@@ -95,10 +95,10 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 | 功能 | 用途 | 怎么用 |
 |---|---|---|
 | **自动记忆与召回** | 把重要 bugfix、架构决策和偏好存在本地 Engram 中（支持中英文搜索），需要时自动查回。 | 正常使用 Antigravity 对话即可，全程自动。 |
-| **双层手册** | `~/.agy-memory/` 精简双层结构（无 `raw_memories.md`）：`global/rollout_summaries/` 仅保留 `<= 2 KB` 跨项目信号；`MEMORY.md` 硬上限（`global <= 24 KB`、`project <= 32 KB`），摘要预算（`global <= 1000 tokens / 3500 chars`、`project <= 1500 tokens / 5200 chars`）；手册引用保留期延长（项目 90d / 全局 365d，未引用 30d / 180d）。 | 自动生效；可在侧边栏查看或回滚历史版本。 |
-| **手动整理** | 把近期会话（默认近 7 天、最多 20 条）提炼进双层手册，并同步摘要回 Engram。 | 在对话中输入 `/consolidate-memory`。 |
+| **Codex V2 双层结构** | `~/.agy-memory/` 纯 Codex V2 双层结构（仅 `memory_summary.md` + `rollout_summaries/`，无 `MEMORY.md` 与 `raw_memories.md`）：项目 rollout `<= 9,000 B`，`global/rollout_summaries/` 仅保留 `<= 2 KB` 跨项目信号，摘要严格受控（`< 10,000 B`；`global <= 1000 tokens / 3500 chars`、`project <= 1500 tokens / 5200 chars`）且支持引用延长保留期（项目 90d / 全局 365d）。 | 自动生效；可在侧边栏查看或回滚历史版本。 |
+| **手动整理** | 把近期会话（默认近 7 天、最多 20 条）提炼进双层摘要与归档，并同步回 Engram。 | 在对话中输入 `/consolidate-memory`。 |
 | **后台自动整理** | 当前仓库积压 `>= 5` 条新会话，或超过 `24` 小时未整理（且有 `>= 1` 条新会话）时触发，遵循持久化 `cooldown_minutes` 冷却窗口（默认 `60`，范围 `1-10080`）。网关模式下由 `SessionStart` 直接拉起无头 `agy-memory consolidate auto`（零子代理）；原生模式下触发后台 `Memory Consolidator` 子代理。 | 默认开启；可在 **记忆 → 配置** 调整阈值、冷却时间、模型或开关。 |
-| **网关直连模式** | 直接对你的 HTTP LLM 网关（如本地 `codex-mixin` `http://127.0.0.1:8241`）执行无头 `consolidate auto`（`prepare -> run-phase1 -> apply-phase1 -> run-phase2 -> finalize`）：`run-phase2` 采用按脏域 Scoped Patch，支持独立 `phase2` 配置（`gateway_model` 空值回退至 `phase1.gateway_model`、`disable_thinking`、`reasoning_effort`）；网关不可用时自动按 `42 KB / 720 lines` 重分片回退到原生子代理。 | 在 **记忆 → 配置** 切换为网关模式，拉取 `/v1/models` 并分别配置 Phase 1 / Phase 2。 |
+| **网关直连模式** | 直接对你的 HTTP LLM 网关（如本地 `codex-mixin` `http://127.0.0.1:8241`）执行无头 `consolidate auto`（`prepare -> run-phase1 -> apply-phase1 -> run-phase2 -> finalize`）：`run-phase2` 按 Codex V2 按脏域直接更新 `memory_summary.md`，支持独立 `phase2` 配置（`gateway_model` 空值回退、`disable_thinking`、`reasoning_effort`）及阶梯截断重试；网关不可用时自动按 `42 KB / 720 lines` 重分片回退到原生子代理。 | 在 **记忆 → 配置** 切换为网关模式，拉取 `/v1/models` 并分别配置 Phase 1 / Phase 2。 |
 | **临时权威笔记（`extensions/ad_hoc/`）** | 持久化记录用户指定的修正、新增与删除规则，Phase 2 整理时标记 `[ad-hoc note]`；同时对 `extensions/*/resources/*.md` 执行 14 天 TTL 自动清理（绝不删除 `ad_hoc/notes/`）。 | 运行 `agy-memory note add/list/rm` 或在面板中管理。 |
 | **跨库遗忘与重置** | 按会话、主题或关键词联动清理手册、`rollout_summaries/`、`state.db` 与 Engram（支持 `--dry-run`），或彻底重置指定范围。 | 运行 `agy-memory forget` 或 `agy-memory reset --scope <scope> --yes`。 |
 | **侧边栏面板（「记忆」）** | 内置于 Antigravity 左侧边栏的管理界面（无需额外常驻服务）：FTS5 搜索、置顶、软/硬删改记忆，面板内编辑与运维操作，浏览手册与 Git 历史，修改配置并支持热重启。 | 点击 Antigravity 左侧边栏 **记忆**（**记忆总览** / **双层手册** / **配置**）。 |

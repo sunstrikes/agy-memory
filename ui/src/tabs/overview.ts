@@ -51,6 +51,7 @@ export interface OverviewViewModel {
   overview: OverviewData | null;
   ops: OpsStatus | null;
   triggeringConsolidate: boolean;
+  awaitingLeaseStart: boolean;
   releasingLease: boolean;
   list: ListMemoriesResponse | null;
   listLoading: boolean;
@@ -102,7 +103,15 @@ export class OverviewTabView {
   private lastKpiProject = '';
   private lastKpiModeKey = '';
   private failedDrawerOpen = false;
-  private lastOpsVm: { ops: OpsStatus | null; trig: boolean; rel: boolean; open: boolean } | null = null;
+  private lastRunErrorOpen = false;
+  private lastOpsVm: {
+    ops: OpsStatus | null;
+    trig: boolean;
+    awaiting: boolean;
+    rel: boolean;
+    open: boolean;
+    errOpen: boolean;
+  } | null = null;
 
   constructor(callbacks: OverviewTabCallbacks) {
     this.callbacks = callbacks;
@@ -215,11 +224,30 @@ export class OverviewTabView {
       }
       if (target?.closest('[data-ops-failed-toggle]')) {
         this.failedDrawerOpen = !this.failedDrawerOpen;
-        this.renderOps(this.lastOpsVm ? {
-          ops: this.lastOpsVm.ops,
-          triggeringConsolidate: this.lastOpsVm.trig,
-          releasingLease: this.lastOpsVm.rel,
-        } as OverviewViewModel : null);
+        this.renderOps(
+          this.lastOpsVm
+            ? ({
+                ops: this.lastOpsVm.ops,
+                triggeringConsolidate: this.lastOpsVm.trig,
+                awaitingLeaseStart: this.lastOpsVm.awaiting,
+                releasingLease: this.lastOpsVm.rel,
+              } as OverviewViewModel)
+            : null,
+        );
+        return;
+      }
+      if (target?.closest('[data-ops-lastrun-toggle]')) {
+        this.lastRunErrorOpen = !this.lastRunErrorOpen;
+        this.renderOps(
+          this.lastOpsVm
+            ? ({
+                ops: this.lastOpsVm.ops,
+                triggeringConsolidate: this.lastOpsVm.trig,
+                awaitingLeaseStart: this.lastOpsVm.awaiting,
+                releasingLease: this.lastOpsVm.rel,
+              } as OverviewViewModel)
+            : null,
+        );
       }
     });
 
@@ -362,17 +390,27 @@ export class OverviewTabView {
     if (!this.opsEl || !vm) return;
     const ops = vm.ops;
     const trig = vm.triggeringConsolidate;
+    const awaiting = vm.awaitingLeaseStart;
     const rel = vm.releasingLease;
     if (
       this.lastOpsVm &&
       this.lastOpsVm.ops === ops &&
       this.lastOpsVm.trig === trig &&
+      this.lastOpsVm.awaiting === awaiting &&
       this.lastOpsVm.rel === rel &&
-      this.lastOpsVm.open === this.failedDrawerOpen
+      this.lastOpsVm.open === this.failedDrawerOpen &&
+      this.lastOpsVm.errOpen === this.lastRunErrorOpen
     ) {
       return;
     }
-    this.lastOpsVm = { ops, trig, rel, open: this.failedDrawerOpen };
+    this.lastOpsVm = {
+      ops,
+      trig,
+      awaiting,
+      rel,
+      open: this.failedDrawerOpen,
+      errOpen: this.lastRunErrorOpen,
+    };
     if (!ops) {
       this.opsEl.innerHTML = '';
       return;
@@ -380,10 +418,19 @@ export class OverviewTabView {
     const isGateway = ops.phase1_backend === 'gateway';
     const lease = ops.active_lease;
     const failed = ops.failed_sessions;
-    const triggerDisabled = !isGateway || Boolean(lease) || trig;
+    const lastRun = ops.last_run ?? null;
+    const showLastRunFailure = !lease && !awaiting && lastRun?.status === 'failed';
+    const lastRunTs = lastRun?.finished_at || lastRun?.started_at || '';
+    const lastRunDuration =
+      lastRun?.duration_ms !== null && lastRun?.duration_ms !== undefined && lastRun.duration_ms >= 0
+        ? lastRun.duration_ms >= 1000
+          ? `${(lastRun.duration_ms / 1000).toFixed(1)}s`
+          : `${lastRun.duration_ms}ms`
+        : '—';
+    const triggerDisabled = !isGateway || Boolean(lease) || trig || awaiting;
     const triggerTitle = !isGateway
       ? 'native 模式请在聊天中使用 /consolidate-memory'
-      : lease
+      : lease || awaiting
         ? '当前已有运行中的整理任务'
         : '在后台启动 agy-memory consolidate auto';
 
@@ -393,9 +440,16 @@ export class OverviewTabView {
         <span class="badge badge-neutral mono">${escapeHtml(ops.phase1_backend)} · P2: ${escapeHtml(ops.phase2_model || '—')}</span>
         ${
           lease
-            ? `<span class="badge badge-info mono" title="到期: ${escapeHtml(lease.lease_expires_at || '')}">租约 ${escapeHtml(lease.run_id)} (${escapeHtml(lease.status)})</span>
+            ? `<span class="badge badge-info mono" title="开始: ${escapeHtml(formatLocalTime(lease.started_at))} · 到期: ${escapeHtml(formatLocalTime(lease.lease_expires_at))}">整理中 · ${escapeHtml(lease.run_id)} (${escapeHtml(lease.status)})</span>
                <button type="button" class="btn btn-sm btn-warning" data-ops-release="${escapeHtml(lease.run_id)}" ${rel ? 'disabled' : ''}>${rel ? '释放中…' : '释放租约'}</button>`
-            : `<span class="badge badge-success">无活动租约</span>`
+            : awaiting
+              ? `<span class="badge badge-info">后台整理启动中…</span>`
+              : `<span class="badge badge-success">无活动租约</span>`
+        }
+        ${
+          showLastRunFailure
+            ? `<button type="button" class="btn btn-sm btn-danger" data-ops-lastrun-toggle title="${escapeHtml(lastRun?.error_message || '')}">最近整理失败 (${escapeHtml(formatRelativeTime(lastRunTs))}) ${this.lastRunErrorOpen ? '▴' : '▾'}</button>`
+            : ''
         }
         ${
           failed.length > 0
@@ -403,10 +457,21 @@ export class OverviewTabView {
             : ''
         }
         <span class="toolbar-spacer"></span>
-        <button type="button" class="btn btn-sm ${isGateway && !lease ? 'btn-primary' : ''}" data-ops-trigger ${triggerDisabled ? 'disabled' : ''} title="${escapeHtml(triggerTitle)}">
-          ${trig ? '启动中…' : '立即整理'}
+        <button type="button" class="btn btn-sm ${isGateway && !lease && !awaiting ? 'btn-primary' : ''}" data-ops-trigger ${triggerDisabled ? 'disabled' : ''} title="${escapeHtml(triggerTitle)}">
+          ${trig || awaiting ? '启动中…' : '立即整理'}
         </button>
       </div>
+      ${
+        showLastRunFailure && this.lastRunErrorOpen && lastRun
+          ? `<div class="ops-failed-panel">
+              <div class="ops-failed-row">
+                <span><strong>最近整理失败</strong> · <span class="mono">${escapeHtml(lastRun.run_id)}</span> · ${escapeHtml(lastRun.repo_id || 'global')}</span>
+                <span class="muted">${escapeHtml(formatLocalTime(lastRunTs))} · 耗时 ${escapeHtml(lastRunDuration)}</span>
+              </div>
+              <pre class="ops-error-pre">${escapeHtml(lastRun.error_message || '未知错误')}</pre>
+            </div>`
+          : ''
+      }
       ${
         failed.length > 0 && this.failedDrawerOpen
           ? `<div class="ops-failed-panel">
@@ -414,7 +479,7 @@ export class OverviewTabView {
                 .map(
                   (f) => `<div class="ops-failed-row">
                     <span><span class="mono">${escapeHtml(f.conversation_id)}</span> · ${escapeHtml(f.repo_id || 'global')} · 失败 ${f.fail_count} 次</span>
-                    <span class="muted" title="${escapeHtml(f.last_error || '')}">${escapeHtml((f.last_error || '').slice(0, 80))}</span>
+                    <span class="muted" title="${escapeHtml(f.last_error || '')}">${escapeHtml((f.last_error || '').slice(0, 120))}</span>
                   </div>`,
                 )
                 .join('')}
@@ -426,7 +491,7 @@ export class OverviewTabView {
 
   private renderKpis(vm: OverviewViewModel): void {
     if (!this.kpiEl) return;
-    const modeKey = `${vm.ops?.phase1_backend ?? ''}|${vm.ops?.phase2_model ?? ''}`;
+    const modeKey = `${vm.ops?.phase1_backend ?? ''}|${vm.ops?.phase2_model ?? ''}|${vm.ops?.active_lease?.run_id ?? ''}|${vm.ops?.active_lease?.status ?? ''}|${vm.awaitingLeaseStart ? '1' : '0'}|${vm.ops?.last_run?.run_id ?? ''}|${vm.ops?.last_run?.status ?? ''}`;
     if (
       this.lastKpiOverview === vm.overview &&
       this.lastKpiProject === vm.filter.project &&
@@ -583,6 +648,17 @@ export class OverviewTabView {
           <div class="kpi-sub" title="${escapeHtml(lastCons?.finished_at || '')}">${escapeHtml(lastConsText)}${
             lastCons?.commit_sha ? ` · <span class="mono">${escapeHtml(lastCons.commit_sha.slice(0, 7))}</span>` : ''
           }</div>
+          ${
+            vm.ops?.active_lease
+              ? `<div class="kpi-sub kpi-sub-info">后台整理中 · ${escapeHtml(vm.ops.active_lease.status)}</div>`
+              : vm.awaitingLeaseStart
+                ? `<div class="kpi-sub kpi-sub-info">后台整理启动中…</div>`
+                : vm.ops?.last_run?.status === 'failed'
+                  ? `<div class="kpi-sub kpi-sub-danger" title="${escapeHtml(vm.ops.last_run.error_message || '')}">最近尝试失败 (${escapeHtml(
+                      formatRelativeTime(vm.ops.last_run.finished_at || vm.ops.last_run.started_at),
+                    )}) · 见下方详情</div>`
+                  : ''
+          }
         </div>
       </div>
     `;

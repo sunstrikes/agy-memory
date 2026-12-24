@@ -6,8 +6,7 @@
 use crate::error::CoreError;
 use crate::prompts::TokenBudgets;
 use crate::storage::{
-    extract_cited_rollout_filenames, validate_memory_handbook_strict,
-    validate_memory_summary_strict,
+    extract_cited_rollout_filenames, validate_memory_summary_strict,
 };
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -578,38 +577,31 @@ fn is_preserved_ad_hoc_path(rel_path: &str) -> bool {
     }
 }
 
-fn legacy_raw_memories_scope(rel_path: &str) -> Option<String> {
-    let parts: Vec<&str> = rel_path.split('/').collect();
-    match parts.as_slice() {
-        ["global", "raw_memories.md"] => Some("global".to_string()),
-        ["projects", scope, "raw_memories.md"] if is_safe_segment(scope) => {
-            Some((*scope).to_string())
-        }
-        _ => None,
-    }
-}
-
-/// Checks whether a workspace-relative path is allowed to be changed by Phase 2.
+/// Checks whether a workspace-relative path is allowed to be changed by Codex V2 Phase 2.
+///
+/// Active files are strictly `memory_summary.md`, `rollout_summaries/*.md`, and whitelisted
+/// `extensions/`. Obsolete V1 files (`raw_memories.md`, `MEMORY.md`) are permitted ONLY as
+/// `Deleted` cleanup (returning `Some(None)` so dormant scopes do not require `memory_summary.md`).
 fn is_whitelisted_handbook_path(rel_path: &str, status: ChangeStatus) -> Option<Option<String>> {
     if rel_path == ".gitignore" {
         return Some(None);
     }
     let parts: Vec<&str> = rel_path.split('/').collect();
     match parts.as_slice() {
-        ["global", "memory_summary.md" | "MEMORY.md"] => Some(Some("global".to_string())),
-        ["global", "raw_memories.md"] if status == ChangeStatus::Deleted => {
-            Some(Some("global".to_string()))
+        ["global", "memory_summary.md"] => Some(Some("global".to_string())),
+        ["global", "raw_memories.md" | "MEMORY.md"] if status == ChangeStatus::Deleted => {
+            Some(None)
         }
         ["global", "rollout_summaries", name] if is_safe_segment(name) && name.ends_with(".md") => {
             Some(Some("global".to_string()))
         }
-        ["projects", scope, "memory_summary.md" | "MEMORY.md"] if is_safe_segment(scope) => {
+        ["projects", scope, "memory_summary.md"] if is_safe_segment(scope) => {
             Some(Some((*scope).to_string()))
         }
-        ["projects", scope, "raw_memories.md"]
+        ["projects", scope, "raw_memories.md" | "MEMORY.md"]
             if is_safe_segment(scope) && status == ChangeStatus::Deleted =>
         {
-            Some(Some((*scope).to_string()))
+            Some(None)
         }
         ["projects", scope, "rollout_summaries", name]
             if is_safe_segment(scope) && is_safe_segment(name) && name.ends_with(".md") =>
@@ -631,44 +623,20 @@ fn is_whitelisted_handbook_path(rel_path: &str, status: ChangeStatus) -> Option<
     }
 }
 
-/// Validates the consolidated workspace before baseline reset.
-///
-/// Temporary Wave 1 compatibility wrapper: allows legacy `raw_memories.md` additions/updates
-/// while `crates/agy-memory-cli` still calls `rebuild_raw_memories_file` until Wave 2
-/// migrates it to [`validate_consolidation_workspace_strict`].
-pub fn validate_consolidation_workspace(
-    root: &Path,
-    repo_id: &str,
-    budgets: TokenBudgets,
-    extra_scopes: &[String],
-) -> Result<(), CoreError> {
-    validate_consolidation_workspace_inner(root, repo_id, budgets, extra_scopes, true)
-}
-
-/// Strictly validates the consolidated workspace before baseline reset:
+/// Strictly validates the consolidated Codex V2 workspace before baseline reset:
 /// 1. Rejects (after removing) any symbolic links inside `root`.
-/// 2. Rejects any changed path outside the dual-layer handbook & extension whitelist
-///    (blocks `skills/`, stray files, and added/modified legacy `raw_memories.md`;
-///    permits `raw_memories.md` only as `Deleted` cleanup).
-/// 3. For every active scope, enforces `MEMORY.md` byte caps (`global <= 24 KB`,
-///    `project <= 32 KB`), verifies cited `rollout_summaries/<file>.md` exist on disk
-///    when `MEMORY.md` changed, and validates `memory_summary.md` against `v1`, all 4
-///    headings, and exact token/char budgets (never silently truncates).
+/// 2. Rejects any changed path outside the Codex V2 `memory_summary.md`, `rollout_summaries/`,
+///    and `extensions/` whitelist (blocks `skills/`, stray files, and added/modified legacy V1
+///    `MEMORY.md` or `raw_memories.md`; permits V1 files only as `Deleted` cleanup).
+/// 3. For every active scope, validates `memory_summary.md` against `v1`, all 4 headings,
+///    `< 10,000` UTF-8 bytes, and exact token/char budgets (never silently truncates), and
+///    verifies every `rollout_summaries/<file>.md` cited in a changed `memory_summary.md`
+///    exists on disk.
 pub fn validate_consolidation_workspace_strict(
     root: &Path,
     repo_id: &str,
     budgets: TokenBudgets,
     extra_scopes: &[String],
-) -> Result<(), CoreError> {
-    validate_consolidation_workspace_inner(root, repo_id, budgets, extra_scopes, false)
-}
-
-fn validate_consolidation_workspace_inner(
-    root: &Path,
-    repo_id: &str,
-    budgets: TokenBudgets,
-    extra_scopes: &[String],
-    allow_legacy_raw_memories: bool,
 ) -> Result<(), CoreError> {
     let removed_symlinks = remove_memory_symlinks(root)?;
     if removed_symlinks > 0 {
@@ -691,32 +659,21 @@ fn validate_consolidation_workspace_inner(
     }
     let mut scopes = expected_scopes;
 
-    let mut scope_has_handbook_changes: BTreeSet<String> = BTreeSet::new();
-    let mut scope_has_memory_md_changes: BTreeSet<String> = BTreeSet::new();
+    let mut scope_has_summary_changes: BTreeSet<String> = BTreeSet::new();
     for change in &diff.changes {
-        let whitelist_hit = match is_whitelisted_handbook_path(&change.path, change.status) {
-            Some(hit) => Some(hit),
-            None if allow_legacy_raw_memories => {
-                legacy_raw_memories_scope(&change.path).map(Some)
-            }
-            None => None,
-        };
-        match whitelist_hit {
+        match is_whitelisted_handbook_path(&change.path, change.status) {
             Some(Some(scope)) => {
                 scopes.insert(scope.clone());
-                if change.status != ChangeStatus::Deleted {
-                    if change.path.ends_with("/MEMORY.md") {
-                        scope_has_handbook_changes.insert(scope.clone());
-                        scope_has_memory_md_changes.insert(scope);
-                    } else if change.path.ends_with("/memory_summary.md") {
-                        scope_has_handbook_changes.insert(scope);
-                    }
+                if change.status != ChangeStatus::Deleted
+                    && change.path.ends_with("/memory_summary.md")
+                {
+                    scope_has_summary_changes.insert(scope);
                 }
             }
             Some(None) => {}
             None => {
                 errors.push(format!(
-                    "disallowed path modified outside handbook whitelist: {} ({})",
+                    "disallowed path modified outside Codex V2 whitelist: {} ({})",
                     change.path,
                     change.status.label()
                 ));
@@ -731,52 +688,34 @@ fn validate_consolidation_workspace_inner(
             root.join("projects").join(&scope)
         };
         let summary_path = scope_dir.join("memory_summary.md");
-        let memory_path = scope_dir.join("MEMORY.md");
-        let has_handbook_change = scope_has_handbook_changes.contains(&scope);
-        let must_exist = has_handbook_change || summary_path.exists() || memory_path.exists();
+        let has_summary_change = scope_has_summary_changes.contains(&scope);
+        let must_exist = has_summary_change || summary_path.exists();
         if !must_exist {
             continue;
         }
 
-        let (max_tokens, max_chars, max_memory_bytes) = if scope == "global" {
-            (
-                budgets.global_max_tokens,
-                budgets.global_max_chars,
-                budgets.global_memory_max_bytes,
-            )
+        let (max_tokens, max_chars) = if scope == "global" {
+            (budgets.global_max_tokens, budgets.global_max_chars)
         } else {
-            (
-                budgets.project_max_tokens,
-                budgets.project_max_chars,
-                budgets.project_memory_max_bytes,
-            )
+            (budgets.project_max_tokens, budgets.project_max_chars)
         };
-
-        match fs::read_to_string(&memory_path) {
-            Ok(mem) => {
-                if let Err(err) = validate_memory_handbook_strict(&mem, max_memory_bytes) {
-                    errors.push(format!("{scope}: {err}"));
-                }
-                if scope_has_memory_md_changes.contains(&scope) {
-                    let cited: BTreeSet<String> =
-                        extract_cited_rollout_filenames(&mem).into_iter().collect();
-                    let summaries_dir = scope_dir.join("rollout_summaries");
-                    for filename in cited {
-                        if !summaries_dir.join(&filename).is_file() {
-                            errors.push(format!(
-                                "{scope}/MEMORY.md cites missing rollout summary: rollout_summaries/{filename}"
-                            ));
-                        }
-                    }
-                }
-            }
-            Err(_) => errors.push(format!("{scope}/MEMORY.md is missing")),
-        }
 
         match fs::read_to_string(&summary_path) {
             Ok(summary) => {
                 if let Err(err) = validate_memory_summary_strict(&summary, max_tokens, max_chars) {
                     errors.push(format!("{scope}: {err}"));
+                }
+                if has_summary_change {
+                    let cited: BTreeSet<String> =
+                        extract_cited_rollout_filenames(&summary).into_iter().collect();
+                    let summaries_dir = scope_dir.join("rollout_summaries");
+                    for filename in cited {
+                        if !summaries_dir.join(&filename).is_file() {
+                            errors.push(format!(
+                                "{scope}/memory_summary.md cites missing rollout summary: rollout_summaries/{filename}"
+                            ));
+                        }
+                    }
                 }
             }
             Err(_) => errors.push(format!("{scope}/memory_summary.md is missing")),
@@ -1137,12 +1076,11 @@ mod tests {
         let valid_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- Item\n";
         fs::create_dir_all(root.join("global")).unwrap();
         fs::write(root.join("global/memory_summary.md"), valid_summary).unwrap();
-        fs::write(root.join("global/MEMORY.md"), "# Global\n- ok\n").unwrap();
         commit_baseline(&root, "valid baseline").unwrap().unwrap();
 
         // Valid baseline passes.
         assert!(
-            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+            validate_consolidation_workspace_strict(&root, "repo__12345678", TokenBudgets::default(), &[])
                 .is_ok()
         );
 
@@ -1151,7 +1089,7 @@ mod tests {
         fs::create_dir_all(root.join("skills/bad")).unwrap();
         fs::write(root.join("skills/bad/SKILL.md"), "nope").unwrap();
         let err =
-            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+            validate_consolidation_workspace_strict(&root, "repo__12345678", TokenBudgets::default(), &[])
                 .unwrap_err()
                 .to_string();
         assert!(err.contains("skills/bad/SKILL.md"), "{err}");
@@ -1168,13 +1106,13 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("state.db")).unwrap(), "db-bytes");
         assert!(!root.join("skills").exists(), "disallowed skills/ must be cleaned up");
         assert!(
-            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+            validate_consolidation_workspace_strict(&root, "repo__12345678", TokenBudgets::default(), &[])
                 .is_ok()
         );
     }
 
     #[test]
-    fn validate_allows_raw_memories_only_on_delete_and_checks_extensions_whitelist() {
+    fn validate_allows_v1_files_only_on_delete_and_checks_extensions_whitelist() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("agy-memory");
         ensure_git_repo(&root).unwrap();
@@ -1182,13 +1120,14 @@ mod tests {
         let valid_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- Item\n";
         fs::create_dir_all(root.join("global")).unwrap();
         fs::write(root.join("global/memory_summary.md"), valid_summary).unwrap();
-        fs::write(root.join("global/MEMORY.md"), "# Global\n- ok\n").unwrap();
         fs::create_dir_all(root.join("projects/legacy__00000000")).unwrap();
         fs::write(root.join("projects/legacy__00000000/raw_memories.md"), "old raw\n").unwrap();
-        commit_baseline(&root, "baseline with legacy raw-only project").unwrap().unwrap();
+        fs::write(root.join("projects/legacy__00000000/MEMORY.md"), "# Old V1\n").unwrap();
+        commit_baseline(&root, "baseline with legacy V1 files").unwrap().unwrap();
 
-        // Modifying legacy raw_memories.md is rejected in strict mode, tolerated only in legacy Wave 1 wrapper.
+        // Modifying legacy raw_memories.md or MEMORY.md is rejected in Codex V2 strict mode.
         fs::write(root.join("projects/legacy__00000000/raw_memories.md"), "updated raw\n").unwrap();
+        fs::write(root.join("projects/legacy__00000000/MEMORY.md"), "# Updated V1\n").unwrap();
         let mod_err = validate_consolidation_workspace_strict(
             &root,
             "repo__12345678",
@@ -1198,13 +1137,11 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(mod_err.contains("projects/legacy__00000000/raw_memories.md"), "{mod_err}");
-        assert!(
-            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
-                .is_ok()
-        );
+        assert!(mod_err.contains("projects/legacy__00000000/MEMORY.md"), "{mod_err}");
 
-        // Deleting legacy raw_memories.md is allowed as cleanup.
+        // Deleting legacy raw_memories.md and MEMORY.md is allowed as cleanup without forcing summary creation.
         fs::remove_file(root.join("projects/legacy__00000000/raw_memories.md")).unwrap();
+        fs::remove_file(root.join("projects/legacy__00000000/MEMORY.md")).unwrap();
         assert!(
             validate_consolidation_workspace_strict(
                 &root,
@@ -1223,7 +1160,7 @@ mod tests {
         fs::write(root.join("extensions/custom/instructions.md"), "# custom\n").unwrap();
         fs::write(root.join("extensions/custom/resources/2026-12-24T00-00-00-r.md"), "res\n").unwrap();
         assert!(
-            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+            validate_consolidation_workspace_strict(&root, "repo__12345678", TokenBudgets::default(), &[])
                 .is_ok()
         );
 
@@ -1231,57 +1168,37 @@ mod tests {
         fs::create_dir_all(root.join("extensions/custom/notes")).unwrap();
         fs::write(root.join("extensions/custom/notes/bad.md"), "nope\n").unwrap();
         let ext_err =
-            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+            validate_consolidation_workspace_strict(&root, "repo__12345678", TokenBudgets::default(), &[])
                 .unwrap_err()
                 .to_string();
         assert!(ext_err.contains("extensions/ad_hoc/extra.md"), "{ext_err}");
         assert!(ext_err.contains("extensions/custom/notes/bad.md"), "{ext_err}");
-
-        // Any scope editing MEMORY.md without memory_summary.md must fail.
-        fs::write(root.join("projects/legacy__00000000/MEMORY.md"), "# Legacy\n").unwrap();
-        let partial_err =
-            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
-                .unwrap_err()
-                .to_string();
-        assert!(
-            partial_err.contains("legacy__00000000/memory_summary.md is missing"),
-            "{partial_err}"
-        );
     }
 
     #[test]
-    fn validate_enforces_memory_byte_caps_and_cited_rollout_existence() {
+    fn validate_enforces_summary_v2_budget_and_cited_rollout_existence() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("agy-memory");
         ensure_git_repo(&root).unwrap();
 
-        let valid_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- Item\n";
+        let valid_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- rollout_summaries/2026-01-01_old.md — old\n";
         fs::create_dir_all(root.join("global/rollout_summaries")).unwrap();
         fs::create_dir_all(root.join("projects/demo__12345678/rollout_summaries")).unwrap();
         fs::write(root.join("global/memory_summary.md"), valid_summary).unwrap();
-        fs::write(
-            root.join("global/MEMORY.md"),
-            "# Global\nSee rollout_summaries/2026-01-01_old.md\n",
-        )
-        .unwrap();
         fs::write(root.join("projects/demo__12345678/memory_summary.md"), valid_summary).unwrap();
-        fs::write(root.join("projects/demo__12345678/MEMORY.md"), "# Demo\n").unwrap();
         commit_baseline(&root, "baseline").unwrap().unwrap();
 
-        // Unchanged global/MEMORY.md citing an old absent file does not break validation.
+        // Unchanged global/memory_summary.md citing an old absent file does not break validation.
         assert!(
-            validate_consolidation_workspace(&root, "demo__12345678", TokenBudgets::default(), &[])
+            validate_consolidation_workspace_strict(&root, "demo__12345678", TokenBudgets::default(), &[])
                 .is_ok()
         );
 
-        // Changing MEMORY.md to cite a missing rollout summary fails validation.
-        fs::write(
-            root.join("projects/demo__12345678/MEMORY.md"),
-            "# Demo\nSee rollout_summaries/2026-12-24_missing.md\n",
-        )
-        .unwrap();
+        // Changing memory_summary.md to cite a missing rollout summary fails validation.
+        let bad_cite = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- rollout_summaries/2026-12-24_missing.md — demo; thread_id=t1\n";
+        fs::write(root.join("projects/demo__12345678/memory_summary.md"), bad_cite).unwrap();
         let cite_err =
-            validate_consolidation_workspace(&root, "demo__12345678", TokenBudgets::default(), &[])
+            validate_consolidation_workspace_strict(&root, "demo__12345678", TokenBudgets::default(), &[])
                 .unwrap_err()
                 .to_string();
         assert!(cite_err.contains("2026-12-24_missing.md"), "{cite_err}");
@@ -1293,35 +1210,22 @@ mod tests {
         )
         .unwrap();
         assert!(
-            validate_consolidation_workspace(&root, "demo__12345678", TokenBudgets::default(), &[])
+            validate_consolidation_workspace_strict(&root, "demo__12345678", TokenBudgets::default(), &[])
                 .is_ok()
         );
 
-        // Exceeding global 24 KB and project 32 KB byte caps fails validation.
+        // Exceeding summary budget fails validation.
         let budgets = TokenBudgets::default();
         fs::write(
-            root.join("global/MEMORY.md"),
-            "a".repeat(budgets.global_memory_max_bytes + 1),
-        )
-        .unwrap();
-        fs::write(
-            root.join("projects/demo__12345678/MEMORY.md"),
-            "b".repeat(budgets.project_memory_max_bytes + 1),
+            root.join("global/memory_summary.md"),
+            format!("{valid_summary}{}", "a".repeat(budgets.global_max_chars + 10)),
         )
         .unwrap();
         let cap_err =
-            validate_consolidation_workspace(&root, "demo__12345678", budgets, &[])
+            validate_consolidation_workspace_strict(&root, "demo__12345678", budgets, &[])
                 .unwrap_err()
                 .to_string();
-        assert!(
-            cap_err.contains("global:") && cap_err.contains("exceeds byte cap: 24577 bytes"),
-            "{cap_err}"
-        );
-        assert!(
-            cap_err.contains("demo__12345678:")
-                && cap_err.contains("exceeds byte cap: 32769 bytes"),
-            "{cap_err}"
-        );
+        assert!(cap_err.contains("global:") && cap_err.contains("exceeds budget"), "{cap_err}");
     }
 
     #[test]

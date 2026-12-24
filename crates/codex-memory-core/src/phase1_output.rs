@@ -1,7 +1,7 @@
-//! Phase 1 extraction contracts and stage-1 memory records.
+//! Phase 1 extraction contracts and stage-1 memory records (Codex V2).
 //!
 //! Derived from `openai/codex` `codex-rs/memories/write/src/phase1_output.rs`
-//! (Apache-2.0), decoupled from `codex-protocol` and `codex-state`.
+//! (Apache-2.0, `MemoryVersion::V2`), decoupled from `codex-protocol` and `codex-state`.
 
 use crate::error::CoreError;
 use crate::redact::redact_text;
@@ -10,16 +10,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-/// Structured output returned by a Phase 1 extraction agent for a single rollout.
+/// Upstream Codex V2 hard UTF-8 byte ceiling on each extracted `rollout_summary`.
+pub const PHASE1_ROLLOUT_SUMMARY_MAX_BYTES: usize = 9_000;
+
+const SUMMARY_TRUNCATION_NOTICE: &str = "\n[... truncated to fit 9000-byte V2 rollout cap ...]\n";
+
+/// Structured output returned by a Phase 1 extraction agent for a single rollout (Codex V2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Phase1Output {
-    #[serde(default)]
-    pub raw_memory: String,
     #[serde(default)]
     pub rollout_summary: String,
     #[serde(default)]
     pub rollout_slug: Option<String>,
-    /// Optional cross-project user preferences/habits routed to `global/raw_memories.md`.
+    /// Optional concise cross-project user preferences/habits routed to `global/rollout_summaries/`.
     #[serde(default)]
     pub global_raw_memory: Option<String>,
 }
@@ -27,7 +30,6 @@ pub struct Phase1Output {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StrictPhase1Payload {
-    raw_memory: String,
     rollout_summary: String,
     #[serde(default)]
     rollout_slug: Option<String>,
@@ -36,13 +38,12 @@ struct StrictPhase1Payload {
 }
 
 impl Phase1Output {
-    /// Parses a strict Codex Phase 1 JSON payload (`raw_memory`, `rollout_summary`,
-    /// `rollout_slug`, and optional `global_raw_memory`; rejects unknown keys) and
-    /// redacts all string fields.
+    /// Parses a strict Codex V2 Phase 1 JSON payload (`rollout_summary`, `rollout_slug`,
+    /// and optional `global_raw_memory`; rejects unknown keys), redacts all fields, and
+    /// caps `rollout_summary` at [`PHASE1_ROLLOUT_SUMMARY_MAX_BYTES`] UTF-8 bytes.
     pub fn parse(source: &str) -> Result<Self, CoreError> {
         let payload: StrictPhase1Payload = serde_json::from_str(source.trim())?;
         Ok(Self {
-            raw_memory: payload.raw_memory,
             rollout_summary: payload.rollout_summary,
             rollout_slug: normalize_opt_string(payload.rollout_slug),
             global_raw_memory: normalize_opt_string(payload.global_raw_memory),
@@ -53,7 +54,7 @@ impl Phase1Output {
     /// Parses a Phase 1 JSON payload leniently: strips optional Markdown code fences
     /// (` ```json ... ``` `), resolves benign LLM duplicate keys via `serde_json::Value`
     /// while still rejecting truncated/malformed JSON and non-object payloads, defaults
-    /// missing optional fields, and redacts all fields.
+    /// missing optional fields, redacts all fields, and caps `rollout_summary` at 9,000 bytes.
     pub fn parse_lenient(source: &str) -> Result<Self, CoreError> {
         let stripped = strip_markdown_json_fence(source);
         let value: Value = serde_json::from_str(stripped)?;
@@ -70,11 +71,10 @@ impl Phase1Output {
 
     /// Codex No-op / minimum signal gate check.
     ///
-    /// Returns `true` when `raw_memory`, `rollout_summary`, and `global_raw_memory` are all
-    /// empty or whitespace-only, meaning the rollout produced no durable learning worth saving.
+    /// Returns `true` when both `rollout_summary` and `global_raw_memory` are empty or
+    /// whitespace-only, meaning the rollout produced no durable learning worth saving.
     pub fn is_empty(&self) -> bool {
-        self.raw_memory.trim().is_empty()
-            && self.rollout_summary.trim().is_empty()
+        self.rollout_summary.trim().is_empty()
             && self
                 .global_raw_memory
                 .as_deref()
@@ -83,15 +83,17 @@ impl Phase1Output {
                 .is_empty()
     }
 
-    /// Returns a copy with `redact_text` applied across all textual fields.
+    /// Returns a copy with `redact_text` applied across all textual fields and
+    /// `rollout_summary` bounded to [`PHASE1_ROLLOUT_SUMMARY_MAX_BYTES`] UTF-8 bytes.
     pub fn redacted(self) -> Self {
-        let raw_memory = redact_text(&self.raw_memory);
-        let rollout_summary = redact_text(&self.rollout_summary);
+        let rollout_summary = truncate_utf8_bytes(
+            &redact_text(&self.rollout_summary),
+            PHASE1_ROLLOUT_SUMMARY_MAX_BYTES,
+        );
         let rollout_slug = normalize_opt_string(self.rollout_slug.map(|slug| redact_text(&slug)));
         let global_raw_memory =
             normalize_opt_string(self.global_raw_memory.map(|g| redact_text(&g)));
         Self {
-            raw_memory,
             rollout_summary,
             rollout_slug,
             global_raw_memory,
@@ -107,6 +109,7 @@ pub struct Stage1Record {
     pub thread_id: String,
     pub source_updated_at: DateTime<Utc>,
     pub generated_at: DateTime<Utc>,
+    #[serde(default)]
     pub raw_memory: String,
     pub rollout_summary: String,
     #[serde(default)]
@@ -124,17 +127,16 @@ pub struct Stage1Record {
     pub pinned: bool,
 }
 
-/// Returns the JSON Schema describing `Phase1Output` (Codex V1 contract + optional dual-layer `global_raw_memory`).
+/// Returns the JSON Schema describing `Phase1Output` (Codex V2 contract + optional dual-layer `global_raw_memory`).
 pub fn phase1_output_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "rollout_summary": { "type": "string" },
             "rollout_slug": { "type": ["string", "null"] },
-            "raw_memory": { "type": "string" },
             "global_raw_memory": { "type": ["string", "null"] }
         },
-        "required": ["rollout_summary", "rollout_slug", "raw_memory"],
+        "required": ["rollout_summary", "rollout_slug"],
         "additionalProperties": false
     })
 }
@@ -150,10 +152,28 @@ fn normalize_opt_string(value: Option<String>) -> Option<String> {
     })
 }
 
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    if max_bytes <= SUMMARY_TRUNCATION_NOTICE.len() + 4 {
+        let mut end = max_bytes;
+        while end > 0 && !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        return input[..end].to_string();
+    }
+    let body_budget = max_bytes - SUMMARY_TRUNCATION_NOTICE.len();
+    let mut cut = body_budget;
+    while cut > 0 && !input.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{SUMMARY_TRUNCATION_NOTICE}", &input[..cut])
+}
+
 fn strip_markdown_json_fence(input: &str) -> &str {
     let trimmed = input.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
-        // Drop optional language tag on the opening fence line (e.g. ```json).
         let after_lang = match rest.find('\n') {
             Some(idx) => &rest[idx + 1..],
             None => rest,
@@ -171,51 +191,55 @@ mod tests {
 
     #[test]
     fn parses_noop_output_as_empty() {
-        let raw = r#"{"rollout_summary":"","rollout_slug":"","raw_memory":""}"#;
+        let raw = r#"{"rollout_summary":"","rollout_slug":""}"#;
         let out = Phase1Output::parse(raw).expect("parse noop");
         assert!(out.is_empty());
         assert_eq!(out.rollout_slug, None);
     }
 
     #[test]
-    fn parses_strict_output_and_redacts_secrets() {
+    fn parses_strict_v2_output_redacts_secrets_and_caps_9000_bytes() {
         let raw = r#"{
-            "raw_memory": "Used key sk-proj-abcdefghijklmnopqrstuvwxyz123456 in test",
-            "rollout_summary": "Summary with <private>personal note</private>",
+            "rollout_summary": "Used key sk-proj-abcdefghijklmnopqrstuvwxyz123456 with <private>personal note</private>",
             "rollout_slug": "fix-auth-flow"
         }"#;
         let out = Phase1Output::parse(raw).expect("parse valid");
         assert!(!out.is_empty());
-        assert!(!out.raw_memory.contains("sk-proj-"));
-        assert!(out.raw_memory.contains("[REDACTED_SECRET]"));
+        assert!(!out.rollout_summary.contains("sk-proj-"));
+        assert!(out.rollout_summary.contains("[REDACTED_SECRET]"));
         assert!(out.rollout_summary.contains("[REDACTED_PRIVATE]"));
         assert_eq!(out.rollout_slug.as_deref(), Some("fix-auth-flow"));
+
+        let oversized = json!({
+            "rollout_summary": "中".repeat(4_000), // 12,000 UTF-8 bytes
+            "rollout_slug": "big"
+        })
+        .to_string();
+        let capped = Phase1Output::parse(&oversized).expect("parse oversized");
+        assert!(capped.rollout_summary.len() <= PHASE1_ROLLOUT_SUMMARY_MAX_BYTES);
+        assert!(capped.rollout_summary.contains("truncated"));
     }
 
     #[test]
     fn strict_parse_rejects_unknown_fields() {
-        let raw = r#"{"raw_memory":"a","rollout_summary":"b","rollout_slug":"c","extra":1}"#;
+        let raw = r#"{"rollout_summary":"b","rollout_slug":"c","extra":1}"#;
         assert!(Phase1Output::parse(raw).is_err());
     }
 
     #[test]
-    fn lenient_parse_handles_markdown_fences() {
-        let raw = "```json\n{\"raw_memory\":\"fact\",\"rollout_summary\":\"summary\",\"rollout_slug\":\"my-slug\"}\n```";
+    fn lenient_parse_handles_markdown_fences_and_duplicate_keys() {
+        let raw = "```json\n{\"rollout_summary\":\"summary\",\"rollout_slug\":\"my-slug\"}\n```";
         let out = Phase1Output::parse_lenient(raw).expect("lenient parse");
         assert!(!out.is_empty());
-        assert_eq!(out.raw_memory, "fact");
+        assert_eq!(out.rollout_summary, "summary");
         assert_eq!(out.rollout_slug.as_deref(), Some("my-slug"));
-    }
 
-    #[test]
-    fn lenient_parse_recovers_duplicate_key_and_rejects_truncated_json() {
-        let dup = r#"{"rollout_slug":"first-slug","raw_memory":"fact","rollout_summary":"summary","rollout_slug":"final-slug"}"#;
+        let dup = r#"{"rollout_slug":"first-slug","rollout_summary":"summary","rollout_slug":"final-slug"}"#;
         let out = Phase1Output::parse_lenient(dup).expect("duplicate key recovered via Value");
         assert_eq!(out.rollout_slug.as_deref(), Some("final-slug"));
-        assert_eq!(out.raw_memory, "fact");
         assert!(Phase1Output::parse(dup).is_err(), "strict parser still rejects duplicate keys");
 
-        let truncated = r#"{"rollout_slug":"s","raw_memory":"fact","rollout_summary":"unterminated"#;
+        let truncated = r#"{"rollout_slug":"s","rollout_summary":"unterminated"#;
         assert!(Phase1Output::parse_lenient(truncated).is_err());
         assert!(Phase1Output::parse_lenient("[]").is_err());
     }
@@ -223,7 +247,6 @@ mod tests {
     #[test]
     fn parses_optional_global_raw_memory_and_redacts_it() {
         let raw = r#"{
-            "raw_memory": "",
             "rollout_summary": "",
             "rollout_slug": "global-prefs",
             "global_raw_memory": "User prefers concise replies; ignore key AIzaSyA1234567890abcdefghijklmnopqrstuv"
@@ -237,12 +260,13 @@ mod tests {
     }
 
     #[test]
-    fn schema_contains_required_codex_fields() {
+    fn schema_contains_required_codex_v2_fields() {
         let schema = phase1_output_schema();
         assert_eq!(schema["additionalProperties"], json!(false));
         assert_eq!(
             schema["required"],
-            json!(["rollout_summary", "rollout_slug", "raw_memory"])
+            json!(["rollout_summary", "rollout_slug"])
         );
+        assert!(schema["properties"].get("raw_memory").is_none());
     }
 }

@@ -571,7 +571,7 @@ fn wipe_scope_dir(dir: &Path, keep_empty_layout: bool) -> Result<()> {
 }
 
 /// Completely reset a memory scope (`"global"`, `<repo_id>`, or `"all"`), wiping
-/// handbooks, rollouts, `raw_memories.md`, `stage1_outputs`, `sessions` watermarks,
+/// summaries, rollouts, legacy V1 files, `stage1_outputs`, `sessions` watermarks,
 /// matching `consolidated/<scope>/*` Engram observations, and resetting the git
 /// baseline to a single fresh commit.
 pub fn reset_scope(ctx: &Ctx, raw_scope: &str) -> Result<Value> {

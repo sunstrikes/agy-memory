@@ -14,8 +14,8 @@ use agy_memory_cli::repo_id::resolve_repo;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use codex_memory_core::prompts::{
-    DEFAULT_GLOBAL_MAX_CHARS, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_GLOBAL_MEMORY_MAX_BYTES,
-    DEFAULT_PROJECT_MAX_CHARS, DEFAULT_PROJECT_MAX_TOKENS, DEFAULT_PROJECT_MEMORY_MAX_BYTES,
+    DEFAULT_GLOBAL_MAX_CHARS, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS,
+    DEFAULT_PROJECT_MAX_TOKENS,
 };
 use codex_memory_core::redact::estimate_tokens;
 use serde_json::{Value, json};
@@ -35,7 +35,6 @@ pub struct SessionStartOutput {
     pub codex_flat_md: String,
     pub agy_global_md: String,
     pub agy_proj_md: String,
-    pub agy_proj_handbook: String,
     #[cfg(test)]
     pub agy_injected_text: String,
     pub primary_scope: String,
@@ -71,36 +70,6 @@ fn build_summary_markdown(title: &str, records: &[&BenchRecord]) -> String {
         .take(32)
     {
         out.push_str(&format!("- [{}] {}: {}\n", r.scope, r.title, summary_line(&r.content)));
-    }
-    out
-}
-
-fn build_handbook_markdown(title: &str, records: &[&BenchRecord], max_bytes: Option<usize>) -> String {
-    let mut out = format!("<!-- {title} -->\n\n");
-    // Format using the production `# Task Group: <heading>` schema (1 task group per 4 entries,
-    // citing `rollout_summaries/<slug>.md`) and honoring hard handbook byte caps when specified.
-    for (idx, chunk) in records.chunks(4).enumerate() {
-        let group_title = chunk
-            .first()
-            .map(|r| r.tag.as_str())
-            .filter(|t| !t.is_empty())
-            .unwrap_or("general");
-        let mut section = format!("# Task Group: {group_title} #{}\n\n", idx + 1);
-        for r in chunk {
-            section.push_str(&format!(
-                "- **{}** (`rollout_summaries/{}.md`): {}\n",
-                r.title,
-                r.slug,
-                compact_snippet(&r.content, 480)
-            ));
-        }
-        section.push('\n');
-        if let Some(cap) = max_bytes
-            && out.len() + section.len() > cap
-        {
-            break;
-        }
-        out.push_str(&section);
     }
     out
 }
@@ -148,26 +117,13 @@ pub fn run_session_start_suite(
         &format!("Repository {primary_scope} handbook."),
         &agy_proj_sel,
     );
-    let agy_global_handbook = build_handbook_markdown(
-        "Global Memory",
-        &agy_global_sel,
-        Some(DEFAULT_GLOBAL_MEMORY_MAX_BYTES),
-    );
-    let agy_proj_handbook = build_handbook_markdown(
-        "Project Memory",
-        &agy_proj_sel,
-        Some(DEFAULT_PROJECT_MEMORY_MAX_BYTES),
-    );
     fs::write(global_dir.join("memory_summary.md"), &agy_global_md)?;
-    fs::write(global_dir.join("MEMORY.md"), &agy_global_handbook)?;
     fs::write(proj_dir.join("memory_summary.md"), &agy_proj_md)?;
-    fs::write(proj_dir.join("MEMORY.md"), &agy_proj_handbook)?;
 
     // Build `codex-native` flat single-layer summary (top-64 mixed across repos + global,
     // symmetrically topic-deduped to model Codex's Phase 2 consolidation without oracle labels).
     let codex_hot = dedup_selected_by_topic(&codex_native_hot_records(dataset, now));
     let codex_flat_md = build_summary_markdown("Flat Codex single-layer summary.", &codex_hot);
-    let codex_handbook = build_handbook_markdown("Flat Codex Memory", &codex_hot, None);
     let codex_summary_path = tmp.path().join("codex_memory_summary.md");
     fs::write(&codex_summary_path, &codex_flat_md)?;
 
@@ -214,8 +170,7 @@ pub fn run_session_start_suite(
 
     let agy_tokens = estimate_tokens(&agy_injected_text);
     let agy_cap = DEFAULT_GLOBAL_MAX_TOKENS + DEFAULT_PROJECT_MAX_TOKENS;
-    let agy_mem_bytes = agy_global_handbook.len() + agy_proj_handbook.len();
-    let agy_mem_cap = DEFAULT_GLOBAL_MEMORY_MAX_BYTES + DEFAULT_PROJECT_MEMORY_MAX_BYTES;
+    let agy_mem_bytes = agy_global_md.len() + agy_proj_md.len();
     let agy_truncated = agy_injected_text.contains("[... truncated to fit budget ...]")
         || estimate_tokens(&agy_global_md) > DEFAULT_GLOBAL_MAX_TOKENS
         || agy_global_md.chars().count() > DEFAULT_GLOBAL_MAX_CHARS
@@ -228,7 +183,7 @@ pub fn run_session_start_suite(
             injected_tokens: codex_tokens,
             budget_cap_tokens: None,
             budget_utilization: None,
-            memory_md_bytes: codex_handbook.len(),
+            memory_md_bytes: codex_flat_md.len(),
             memory_md_cap_bytes: None,
             truncated: false,
             latency: LatencySummary::from_ms(&codex_samples),
@@ -239,7 +194,7 @@ pub fn run_session_start_suite(
             budget_cap_tokens: Some(agy_cap),
             budget_utilization: Some(agy_tokens as f64 / agy_cap as f64),
             memory_md_bytes: agy_mem_bytes,
-            memory_md_cap_bytes: Some(agy_mem_cap),
+            memory_md_cap_bytes: None,
             truncated: agy_truncated,
             latency: LatencySummary::from_ms(&agy_samples),
         },
@@ -250,7 +205,6 @@ pub fn run_session_start_suite(
         codex_flat_md,
         agy_global_md,
         agy_proj_md,
-        agy_proj_handbook,
         #[cfg(test)]
         agy_injected_text,
         primary_scope,

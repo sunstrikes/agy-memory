@@ -999,6 +999,7 @@ pub struct Ctx {
     /// Whether `AGY_MEMORY_PHASE1_MAX_CHARS` was explicitly set by the caller.
     pub phase1_max_chars_explicit: bool,
     pub now: DateTime<Utc>,
+    live_clock_started: Option<std::time::Instant>,
 }
 
 impl Ctx {
@@ -1009,6 +1010,8 @@ impl Ctx {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/root"));
         let mut ctx = Ctx::for_home(&home);
+        // Enable live wall-clock progression in real CLI/server runtime (tests using `for_home` keep deterministic `now`).
+        ctx.live_clock_started = Some(std::time::Instant::now());
         // Enable auto-update by default in real runtime; `for_home` defaults to off so unit tests stay offline.
         ctx.auto_update.auto_enabled = DEFAULT_AUTO_UPDATE_ENABLED;
         if let Some(root) = non_empty_env(ENV_MEMORY_HOME) {
@@ -1070,12 +1073,30 @@ impl Ctx {
             phase1_max_chars: DEFAULT_PHASE1_MAX_CHARS,
             phase1_max_chars_explicit: false,
             now: Utc::now(),
+            live_clock_started: None,
         };
         ctx.apply_config_state(&cfg_state);
         if !cfg_exists {
             ctx.auto_update.auto_enabled = false;
         }
         ctx
+    }
+
+    /// Returns the current wall-clock UTC timestamp in live runtime (`from_env`), or the
+    /// pinned deterministic `self.now` in tests (`for_home`).
+    pub fn current_time(&self) -> DateTime<Utc> {
+        match self.live_clock_started {
+            Some(started) => self.now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default(),
+            None => self.now,
+        }
+    }
+
+    /// Resets `self.now` to `Utc::now()` and restarts the live monotonic clock anchor (used per RPC in `mcp-ui`).
+    pub fn refresh_now(&mut self) {
+        self.now = Utc::now();
+        if self.live_clock_started.is_some() {
+            self.live_clock_started = Some(std::time::Instant::now());
+        }
     }
 
     fn apply_config_state(&mut self, state: &ConfigState) {
@@ -1544,6 +1565,24 @@ mod tests {
         assert_eq!(
             s_good_env.env_overrides["auto_consolidate.cooldown_minutes"].env_var,
             ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
+        );
+    }
+
+    #[test]
+    fn current_time_is_pinned_in_tests_and_advances_when_live() {
+        let tmp = TempDir::new().unwrap();
+        let fixed = Ctx::for_home(tmp.path());
+        let t0 = fixed.current_time();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert_eq!(fixed.current_time(), t0, "for_home clock must stay deterministic");
+
+        let mut live = Ctx::for_home(tmp.path());
+        live.live_clock_started = Some(std::time::Instant::now());
+        let l0 = live.current_time();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            live.current_time() > l0,
+            "live clock must advance so consolidation duration_ms reflects real wall-clock time"
         );
     }
 }

@@ -41,6 +41,11 @@ class AgyMemoryApp {
   private overview: OverviewData | null = null;
   private ops: OpsStatus | null = null;
   private triggeringConsolidate = false;
+  private awaitingLeaseStart = false;
+  private awaitingLeaseStartedAt = 0;
+  private trackedLeaseRunId: string | null = null;
+  private lastRunIdBeforeTrigger: string | null = null;
+  private opsPollTimer: number | null = null;
   private releasingLease = false;
   private listResponse: ListMemoriesResponse | null = null;
   private listLoading = false;
@@ -305,6 +310,7 @@ class AgyMemoryApp {
 
   start(root: HTMLElement): void {
     this.rootEl = root;
+    window.addEventListener('beforeunload', () => this.stopOpsPolling());
     // Kick off ui/initialize postMessage BEFORE building initial skeleton DOM
     // so the host handshake overlaps with the first paint.
     void this.bridge.connect({
@@ -467,6 +473,7 @@ class AgyMemoryApp {
         overview: this.overview,
         ops: this.ops,
         triggeringConsolidate: this.triggeringConsolidate,
+        awaitingLeaseStart: this.awaitingLeaseStart,
         releasingLease: this.releasingLease,
         list: this.listResponse,
         listLoading: this.listLoading,
@@ -535,12 +542,78 @@ class AgyMemoryApp {
     }
   }
 
+  private stopOpsPolling(): void {
+    if (this.opsPollTimer !== null) {
+      window.clearTimeout(this.opsPollTimer);
+      this.opsPollTimer = null;
+    }
+  }
+
+  private scheduleOpsPoll(delayMs: number): void {
+    this.stopOpsPolling();
+    this.opsPollTimer = window.setTimeout(() => {
+      this.opsPollTimer = null;
+      void this.loadOps();
+    }, delayMs);
+  }
+
+  private async refreshAfterConsolidationDone(ops: OpsStatus): Promise<void> {
+    const tasks: Promise<void>[] = [this.loadOverview(), this.loadMemories()];
+    if (this.activeTab === 'handbooks' || this.handbooks) {
+      tasks.push(this.loadHandbooks(this.selectedScope));
+    }
+    await Promise.all(tasks);
+    const lr = ops.last_run;
+    if (lr?.status === 'failed') {
+      const snippet = (lr.error_message || '未知错误').split('\n')[0].slice(0, 120);
+      this.toast.show(`后台整理失败：${snippet}`, 'error', 6500);
+    } else if (lr?.status === 'finished') {
+      this.toast.show(`后台整理完成：处理 ${formatNumber(lr.sessions_processed)} 条会话`, 'success', 4500);
+    }
+  }
+
   private async loadOps(): Promise<void> {
     try {
-      this.ops = await this.bridge.getOpsStatus();
+      const ops = await this.bridge.getOpsStatus();
+      this.ops = ops;
+
+      if (ops.active_lease) {
+        this.awaitingLeaseStart = false;
+        this.trackedLeaseRunId = ops.active_lease.run_id;
+        this.scheduleOpsPoll(3000);
+      } else if (this.trackedLeaseRunId !== null) {
+        this.trackedLeaseRunId = null;
+        this.awaitingLeaseStart = false;
+        this.stopOpsPolling();
+        if (this.activeTab === 'overview') this.renderActiveTab();
+        await this.refreshAfterConsolidationDone(ops);
+        return;
+      } else if (this.awaitingLeaseStart) {
+        const latestId = ops.last_run?.run_id ?? null;
+        if (latestId && latestId !== this.lastRunIdBeforeTrigger) {
+          this.awaitingLeaseStart = false;
+          this.stopOpsPolling();
+          if (this.activeTab === 'overview') this.renderActiveTab();
+          await this.refreshAfterConsolidationDone(ops);
+          return;
+        }
+        if (Date.now() - this.awaitingLeaseStartedAt < 15_000) {
+          this.scheduleOpsPoll(1500);
+        } else {
+          this.awaitingLeaseStart = false;
+          this.stopOpsPolling();
+          await this.loadOverview();
+          this.toast.show('后台整理未创建新租约（可能无待处理变更或网关不可达）', 'info', 4500);
+        }
+      } else {
+        this.stopOpsPolling();
+      }
+
       if (this.activeTab === 'overview') this.renderActiveTab();
     } catch {
-      // keep overview usable if ops probe fails on older server
+      if (this.awaitingLeaseStart || this.trackedLeaseRunId !== null) {
+        this.scheduleOpsPoll(3000);
+      }
     }
   }
 
@@ -550,7 +623,15 @@ class AgyMemoryApp {
     try {
       const res = await this.bridge.triggerConsolidate();
       this.toast.show(res.message, res.started ? 'success' : 'warning', 4500);
-      await this.loadOps();
+      if (res.started) {
+        this.awaitingLeaseStart = true;
+        this.awaitingLeaseStartedAt = Date.now();
+        this.lastRunIdBeforeTrigger = this.ops?.last_run?.run_id ?? null;
+        this.trackedLeaseRunId = null;
+        this.scheduleOpsPoll(1200);
+      } else {
+        await this.loadOps();
+      }
     } catch (err) {
       this.toast.show(err instanceof Error ? err.message : String(err), 'error', 5000);
     } finally {
@@ -564,6 +645,9 @@ class AgyMemoryApp {
     if (this.activeTab === 'overview') this.renderActiveTab();
     try {
       await this.bridge.releaseLease(runId);
+      this.awaitingLeaseStart = false;
+      this.trackedLeaseRunId = null;
+      this.stopOpsPolling();
       this.toast.show(`已释放租约 ${runId}`, 'success', 3200);
       await Promise.all([this.loadOps(), this.loadOverview()]);
     } catch (err) {

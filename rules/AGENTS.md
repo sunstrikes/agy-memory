@@ -12,7 +12,7 @@ Two different names identify the current repository:
 ## Read (progressive disclosure)
 
 1. **Startup context first**: the `<agy-memory-context>` block injected at session start holds the user's global preferences and the current repository map. Use it before calling any tools.
-2. **Handbooks**: for detailed procedures, conventions, or notes from earlier tasks, read `~/.agy-memory/global/MEMORY.md`, `~/.agy-memory/projects/<repo_id>/MEMORY.md`, and the relevant files in their `rollout_summaries/`.
+2. **Rollout summaries**: for detailed procedures, conventions, or notes from earlier tasks, read the relevant files cited in `memory_summary.md` under `~/.agy-memory/global/rollout_summaries/` and `~/.agy-memory/projects/<repo_id>/rollout_summaries/`.
 3. **Engram, three layers**:
    - `mem_search`: 2–3 distinctive keywords with `project=<engram project>` (or `all_projects: true` to search across repos). Returns compact hits with IDs.
    - `mem_timeline(observation_id)`: the observations recorded around a hit, when order matters.

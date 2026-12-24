@@ -18,14 +18,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use codex_memory_core::extensions::{add_ad_hoc_note, list_ad_hoc_notes, remove_ad_hoc_note};
 use codex_memory_core::prompts::{
-    DEFAULT_GLOBAL_MAX_CHARS, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_GLOBAL_MEMORY_MAX_BYTES,
-    DEFAULT_PROJECT_MAX_CHARS, DEFAULT_PROJECT_MAX_TOKENS, DEFAULT_PROJECT_MEMORY_MAX_BYTES,
-    TokenBudgets,
+    DEFAULT_GLOBAL_MAX_CHARS, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS,
+    DEFAULT_PROJECT_MAX_TOKENS, TokenBudgets,
 };
 use codex_memory_core::redact::{estimate_tokens, redact_text};
-use codex_memory_core::storage::{
-    validate_memory_handbook_strict, validate_memory_summary, validate_memory_summary_strict,
-};
+use codex_memory_core::storage::{validate_memory_summary, validate_memory_summary_strict};
 use codex_memory_core::workspace::compute_workspace_diff;
 use codex_memory_core::workspace_lock::MemoryWorkspaceLock;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -230,6 +227,7 @@ pub struct FailedSessionItem {
 #[derive(Debug, Clone, Serialize)]
 pub struct OpsStatus {
     pub active_lease: Option<ActiveLeaseInfo>,
+    pub last_run: Option<ConsolidationRunItem>,
     pub failed_sessions: Vec<FailedSessionItem>,
     pub backlog_global: usize,
     pub phase1_backend: String,
@@ -262,7 +260,6 @@ pub struct ScopeListItem {
     pub scope: String,
     pub label: String,
     pub has_summary: bool,
-    pub has_memory_md: bool,
     pub rollout_count: usize,
 }
 
@@ -277,19 +274,6 @@ pub struct HandbookSummaryDoc {
     pub max_tokens: usize,
     pub over_budget: bool,
     pub valid_v1: bool,
-    pub usage_count: i64,
-    pub last_usage: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HandbookMemoryDoc {
-    pub rel_path: String,
-    pub exists: bool,
-    pub content: String,
-    pub chars: usize,
-    pub max_bytes: usize,
-    pub over_budget: bool,
-    pub est_tokens: usize,
     pub usage_count: i64,
     pub last_usage: Option<String>,
 }
@@ -336,7 +320,6 @@ pub struct HandbooksResponse {
     pub selected_scope: String,
     pub scopes: Vec<ScopeListItem>,
     pub memory_summary: HandbookSummaryDoc,
-    pub memory_md: HandbookMemoryDoc,
     pub rollouts: Vec<RolloutListItem>,
     pub ad_hoc_notes: Vec<AdHocNoteItem>,
     pub ops: OpsStatus,
@@ -2065,7 +2048,6 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
             scope: sc.clone(),
             label: if sc == "global" { "Global 全局".to_string() } else { sc.clone() },
             has_summary: dir.join("memory_summary.md").is_file(),
-            has_memory_md: dir.join("MEMORY.md").is_file(),
             rollout_count: count_rollout_md(&dir),
         });
     }
@@ -2112,43 +2094,6 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
             valid_v1: false,
             usage_count: sum_usage,
             last_usage: sum_last,
-        },
-    };
-
-    let mem_rel = format!("{prefix}/MEMORY.md");
-    let (mem_usage, mem_last) = usage.file_usage(&mem_rel);
-    let max_bytes = if selected_scope == "global" {
-        DEFAULT_GLOBAL_MEMORY_MAX_BYTES
-    } else {
-        DEFAULT_PROJECT_MEMORY_MAX_BYTES
-    };
-    let memory_md = match fs::read_to_string(sel_dir.join("MEMORY.md")) {
-        Ok(content) => {
-            let chars = content.chars().count();
-            let over_budget = content.len() > max_bytes;
-            let est_tokens = estimate_tokens(&content);
-            HandbookMemoryDoc {
-                rel_path: mem_rel,
-                exists: true,
-                content,
-                chars,
-                max_bytes,
-                over_budget,
-                est_tokens,
-                usage_count: mem_usage,
-                last_usage: mem_last,
-            }
-        }
-        Err(_) => HandbookMemoryDoc {
-            rel_path: mem_rel,
-            exists: false,
-            content: String::new(),
-            chars: 0,
-            max_bytes,
-            over_budget: false,
-            est_tokens: 0,
-            usage_count: mem_usage,
-            last_usage: mem_last,
         },
     };
 
@@ -2204,7 +2149,6 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
         selected_scope,
         scopes,
         memory_summary,
-        memory_md,
         rollouts,
         ad_hoc_notes,
         ops,
@@ -2328,8 +2272,8 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("save_handbook requires `file`"))?;
-            if !matches!(file, "MEMORY.md" | "memory_summary.md") {
-                bail!("save_handbook only permits `MEMORY.md` or `memory_summary.md` (got {file:?})");
+            if file != "memory_summary.md" {
+                bail!("save_handbook only permits `memory_summary.md` in Codex V2 (got {file:?})");
             }
             let raw_content = req
                 .content
@@ -2340,23 +2284,13 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
             let scope_dir = scope_dir_for(&ctx.memory_root, scope)?;
             let redacted = redact_text(raw_content);
             let budgets = TokenBudgets::default();
-            if file == "memory_summary.md" {
-                let (max_tokens, max_chars) = if scope == "global" {
-                    (budgets.global_max_tokens, budgets.global_max_chars)
-                } else {
-                    (budgets.project_max_tokens, budgets.project_max_chars)
-                };
-                validate_memory_summary_strict(&redacted, max_tokens, max_chars)
-                    .map_err(|e| anyhow!("{e}"))?;
+            let (max_tokens, max_chars) = if scope == "global" {
+                (budgets.global_max_tokens, budgets.global_max_chars)
             } else {
-                let max_bytes = if scope == "global" {
-                    DEFAULT_GLOBAL_MEMORY_MAX_BYTES
-                } else {
-                    DEFAULT_PROJECT_MEMORY_MAX_BYTES
-                };
-                validate_memory_handbook_strict(&redacted, max_bytes)
-                    .map_err(|e| anyhow!("{e}"))?;
-            }
+                (budgets.project_max_tokens, budgets.project_max_chars)
+            };
+            validate_memory_summary_strict(&redacted, max_tokens, max_chars)
+                .map_err(|e| anyhow!("{e}"))?;
             if let Ok(meta) = fs::symlink_metadata(&scope_dir)
                 && meta.file_type().is_symlink()
             {
@@ -2481,11 +2415,31 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
 pub fn get_ops_status(ctx: &Ctx) -> Result<OpsStatus> {
     let cfg_state = load_config_state(&ctx.config_path());
     let fallback_window = chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES);
-    let (active_lease, failed_sessions) = match StateDb::open_readonly(&ctx.state_db_path())? {
+    let now = ctx.current_time();
+    let (active_lease, last_run, failed_sessions) = match StateDb::open_readonly(&ctx.state_db_path())? {
         Some(db) => {
             let lease = db
-                .active_workspace_lease(ctx.now, fallback_window)?
+                .active_workspace_lease(now, fallback_window)?
                 .map(active_lease_from_row);
+            let latest = db
+                .recent_runs(1)
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .map(|r| ConsolidationRunItem {
+                    run_id: r.run_id,
+                    started_at: r.started_at,
+                    finished_at: r.finished_at,
+                    repo_id: r.repo_id,
+                    status: r.status.unwrap_or_else(|| "finished".to_string()),
+                    duration_ms: r.duration_ms,
+                    sessions_processed: r.sessions_processed.unwrap_or(0),
+                    extracted_count: r.extracted_count,
+                    noop_count: r.noop_count,
+                    failed_count: r.failed_count,
+                    engram_synced: r.engram_synced.unwrap_or(0),
+                    commit_sha: r.commit_sha,
+                    error_message: r.error_message,
+                });
             let failed = db
                 .list_failed_sessions(20)?
                 .into_iter()
@@ -2497,9 +2451,9 @@ pub fn get_ops_status(ctx: &Ctx) -> Result<OpsStatus> {
                     last_error: s.last_error,
                 })
                 .collect();
-            (lease, failed)
+            (lease, latest, failed)
         }
-        None => (None, Vec::new()),
+        None => (None, None, Vec::new()),
     };
     let backlog_global = count_backlog_global(ctx, None, BACKLOG_WINDOW_DAYS);
     let ad_hoc_notes_count = list_ad_hoc_notes(&ctx.memory_root).map(|v| v.len()).unwrap_or(0);
@@ -2509,6 +2463,7 @@ pub fn get_ops_status(ctx: &Ctx) -> Result<OpsStatus> {
 
     Ok(OpsStatus {
         active_lease,
+        last_run,
         failed_sessions,
         backlog_global,
         phase1_backend,
@@ -2531,7 +2486,7 @@ pub fn trigger_consolidate(ctx: &Ctx) -> Result<TriggerConsolidateResult> {
     }
     let fallback_window = chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES);
     if let Some(db) = StateDb::open_readonly(&ctx.state_db_path())?
-        && let Some(lease) = db.active_workspace_lease(ctx.now, fallback_window)?
+        && let Some(lease) = db.active_workspace_lease(ctx.current_time(), fallback_window)?
     {
         let info = active_lease_from_row(lease);
         return Ok(TriggerConsolidateResult {
@@ -2543,7 +2498,7 @@ pub fn trigger_consolidate(ctx: &Ctx) -> Result<TriggerConsolidateResult> {
         });
     }
     let exe = std::env::current_exe().context("resolve current executable")?;
-    let child = Command::new(exe)
+    let mut child = Command::new(exe)
         .args(["consolidate", "auto"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2551,6 +2506,12 @@ pub fn trigger_consolidate(ctx: &Ctx) -> Result<TriggerConsolidateResult> {
         .spawn()
         .context("spawn detached consolidate auto")?;
     let pid = child.id();
+    // Reap the detached child on a background thread so long-lived `mcp-ui` never leaves `<defunct>` zombies.
+    let _ = std::thread::Builder::new()
+        .name(format!("reap-consolidate-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(TriggerConsolidateResult {
         ok: true,
         started: true,
@@ -3029,12 +2990,11 @@ else:
         ctx.memory_paths().ensure_root_layout().unwrap();
         ensure_git_repo(&ctx.memory_root).unwrap();
 
-        let valid_summary = "v1\n## User preferences & facts\n- Chinese\n## Active projects & decisions\n- None\n## Reusable solutions & pitfalls\n- None\n## Memory index\n- None\n";
+        let valid_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Chinese\n\n## General Tips\n- Use rg\n\n## What's in Memory\n- None\n";
         fs::write(ctx.global_dir().join("memory_summary.md"), valid_summary).unwrap();
-        fs::write(ctx.global_dir().join("MEMORY.md"), "# Global\n- Fact A\n").unwrap();
         commit_baseline(&ctx.memory_root, "seed").unwrap();
 
-        // Strict validation rejects malformed summary and oversized MEMORY.md.
+        // Strict validation rejects malformed summary and obsolete V1 MEMORY.md saves.
         assert!(
             mutate_handbook(
                 &ctx,
@@ -3055,30 +3015,31 @@ else:
                     action: "save_handbook".into(),
                     scope: Some("global".into()),
                     file: Some("MEMORY.md".into()),
-                    content: Some("x".repeat(DEFAULT_GLOBAL_MEMORY_MAX_BYTES + 1)),
+                    content: Some("# Legacy\n".into()),
                     ..Default::default()
                 },
             )
             .is_err()
         );
 
-        // Valid save leaves git worktree dirty and redacts secrets.
+        // Valid memory_summary.md save leaves git worktree dirty and redacts secrets.
+        let edited_summary = "v1\n\n## User Profile\nDev using sk-abcdefghijklmnopqrstuvwxyz123456\n\n## User preferences\n- Chinese\n\n## General Tips\n- Use rg\n\n## What's in Memory\n- None\n";
         let saved = mutate_handbook(
             &ctx,
             &MutateHandbookParams {
                 action: "save_handbook".into(),
                 scope: Some("global".into()),
-                file: Some("MEMORY.md".into()),
-                content: Some("# Global\n- Edited sk-abcdefghijklmnopqrstuvwxyz123456\n".into()),
+                file: Some("memory_summary.md".into()),
+                content: Some(edited_summary.into()),
                 ..Default::default()
             },
         )
         .unwrap();
         assert!(saved.ok);
         let hb = get_handbooks(&ctx, Some("global")).unwrap();
-        assert_eq!(hb.memory_md.max_bytes, DEFAULT_GLOBAL_MEMORY_MAX_BYTES);
-        assert!(!hb.memory_md.over_budget);
-        assert!(!hb.memory_md.content.contains("sk-abcdefghijklmnopqrstuvwxyz"));
+        assert!(!hb.memory_summary.over_budget);
+        assert!(!hb.memory_summary.content.contains("sk-abcdefghijklmnopqrstuvwxyz"));
+        assert!(hb.memory_summary.content.contains("[REDACTED_SECRET]"));
         assert_eq!(hb.baseline.unwrap().dirty_files_count, 1);
 
         // Ad-hoc notes add / list / delete.
@@ -3121,7 +3082,12 @@ else:
         assert_eq!(ops.failed_sessions[0].conversation_id, "conv-fail-1");
 
         release_lease(&ctx, "run-ui-lease").unwrap();
-        assert!(get_ops_status(&ctx).unwrap().active_lease.is_none());
+        let ops_after = get_ops_status(&ctx).unwrap();
+        assert!(ops_after.active_lease.is_none());
+        let last_run = ops_after.last_run.expect("last_run populated after release");
+        assert_eq!(last_run.run_id, "run-ui-lease");
+        assert_eq!(last_run.status, "failed");
+        assert_eq!(last_run.error_message.as_deref(), Some("released via UI"));
 
         // Config round-trip for phase2 + auto_consolidate.cooldown_minutes.
         let mut cfg = ConfigData::default();
@@ -3148,9 +3114,8 @@ else:
         ctx.memory_paths().ensure_root_layout().unwrap();
         ensure_git_repo(&ctx.memory_root).unwrap();
 
-        // Seed global files + one rollout + paired Engram observation.
+        // Seed global summary + one rollout + paired Engram observation.
         fs::write(ctx.global_dir().join("memory_summary.md"), "v1\n- Rule 1\n").unwrap();
-        fs::write(ctx.global_dir().join("MEMORY.md"), "# Global\n- Fact A\n").unwrap();
         let rollout_name = "2026-12-23_demo_rollout-abcd.md";
         let rollout_rel = format!("global/rollout_summaries/{rollout_name}");
         fs::write(

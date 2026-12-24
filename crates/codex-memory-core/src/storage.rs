@@ -20,7 +20,7 @@ use std::sync::LazyLock;
 
 const ROLLOUT_SUMMARIES_SUBDIR: &str = "rollout_summaries";
 const RAW_MEMORIES_FILENAME: &str = "raw_memories.md";
-const MEMORY_HANDBOOK_FILENAME: &str = "MEMORY.md";
+const LEGACY_MEMORY_HANDBOOK_FILENAME: &str = "MEMORY.md";
 const MEMORY_SUMMARY_FILENAME: &str = "memory_summary.md";
 const STATE_DB_FILENAME: &str = "state.db";
 const STAGING_SUBDIR: &str = ".staging";
@@ -29,6 +29,9 @@ const SHORT_HASH_ALPHABET: &[u8; 62] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const TRUNCATION_NOTICE: &str = "\n[... truncated to fit budget ...]\n";
 const GLOBAL_SIGNAL_TRUNCATION_NOTICE: &str = "\n[... truncated ...]\n";
+
+/// Upstream Codex V2 hard UTF-8 byte ceiling on `memory_summary.md` (`summary.len() < 10_000`).
+pub const CODEX_V2_SUMMARY_MAX_BYTES: usize = 10_000;
 
 /// Hard UTF-8 byte ceiling for concise cross-project `global/rollout_summaries/*.md` files
 /// attached to a project-scoped session.
@@ -107,14 +110,6 @@ impl MemoryPaths {
         self.scope_dir(scope).join(MEMORY_SUMMARY_FILENAME)
     }
 
-    pub fn memory_handbook_file(&self, scope: &MemoryScope) -> PathBuf {
-        self.scope_dir(scope).join(MEMORY_HANDBOOK_FILENAME)
-    }
-
-    pub fn raw_memories_file(&self, scope: &MemoryScope) -> PathBuf {
-        self.scope_dir(scope).join(RAW_MEMORIES_FILENAME)
-    }
-
     pub fn rollout_summaries_dir(&self, scope: &MemoryScope) -> PathBuf {
         self.scope_dir(scope).join(ROLLOUT_SUMMARIES_SUBDIR)
     }
@@ -174,62 +169,25 @@ pub fn rollout_summary_file_stem(record: &Stage1Record) -> String {
     }
 }
 
-/// Renders `raw_memories.md` in stable ascending `thread_id` order to eliminate
-/// usage-rank diff churn (mirroring Codex `storage.rs`).
-pub fn render_raw_memories(records: &[Stage1Record], max_records: usize) -> String {
-    let retained_count = records.len().min(max_records);
-    let mut ordered: Vec<&Stage1Record> = records[..retained_count].iter().collect();
-    ordered.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
-
-    let mut body = String::from("# Raw Memories\n\n");
-    if ordered.is_empty() {
-        body.push_str("No raw memories yet.\n");
-        return body;
+/// Deletes legacy V1 files (`raw_memories.md`, `MEMORY.md`) under `<scope_root>` if present;
+/// returns `Ok(true)` if at least one obsolete file was removed.
+pub fn remove_obsolete_v1_files(scope_root: &Path) -> Result<bool, CoreError> {
+    let mut removed = false;
+    for name in [RAW_MEMORIES_FILENAME, LEGACY_MEMORY_HANDBOOK_FILENAME] {
+        let path = scope_root.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CoreError::io(&path, err)),
+        }
     }
-
-    body.push_str("Merged stage-1 raw memories (stable ascending thread-id order):\n\n");
-    for memory in ordered {
-        let _ = writeln!(body, "## Thread `{}`", memory.thread_id);
-        let _ = writeln!(body, "updated_at: {}", memory.source_updated_at.to_rfc3339());
-        let _ = writeln!(body, "cwd: {}", memory.cwd.display());
-        let _ = writeln!(body, "rollout_path: {}", memory.rollout_path.display());
-        let summary_file = format!("{}.md", rollout_summary_file_stem(memory));
-        let _ = writeln!(body, "rollout_summary_file: {summary_file}");
-        let _ = writeln!(body);
-        body.push_str(memory.raw_memory.trim());
-        body.push_str("\n\n");
-    }
-
-    body
-}
-
-/// Rebuilds `<scope_root>/raw_memories.md` from the supplied stage-1 records.
-pub fn rebuild_raw_memories_file(
-    scope_root: &Path,
-    records: &[Stage1Record],
-    max_records: usize,
-) -> Result<PathBuf, CoreError> {
-    fs::create_dir_all(scope_root).map_err(|e| CoreError::io(scope_root, e))?;
-    let path = scope_root.join(RAW_MEMORIES_FILENAME);
-    let body = render_raw_memories(records, max_records);
-    fs::write(&path, body).map_err(|e| CoreError::io(&path, e))?;
-    Ok(path)
-}
-
-/// Deletes legacy `<scope_root>/raw_memories.md` if present; returns `Ok(true)` if removed.
-pub fn remove_obsolete_raw_memories(scope_root: &Path) -> Result<bool, CoreError> {
-    let path = scope_root.join(RAW_MEMORIES_FILENAME);
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(CoreError::io(&path, err)),
-    }
+    Ok(removed)
 }
 
 /// Renders a compact cross-project global signal rollout (`<= 2048` UTF-8 bytes for
 /// repo-attached cross-project signals, or `<= 4096` UTF-8 bytes for standalone global
-/// sessions with `source_repo_id == None`) using ONLY `record.raw_memory` (never copies
-/// a project session's full `rollout_summary`).
+/// sessions with `source_repo_id == None`). Reads `record.rollout_summary` (V2) falling
+/// back to `record.raw_memory` (existing DB rows).
 pub fn render_global_signal_rollout(
     record: &Stage1Record,
     source_repo_id: Option<&str>,
@@ -258,7 +216,11 @@ pub fn render_global_signal_rollout(
         return out;
     }
 
-    let body = record.raw_memory.trim();
+    let body = if !record.raw_memory.trim().is_empty() {
+        record.raw_memory.trim()
+    } else {
+        record.rollout_summary.trim()
+    };
     if body.is_empty() {
         return header;
     }
@@ -280,10 +242,10 @@ pub fn render_global_signal_rollout(
 }
 
 /// Extracts `<filename>.md` entries referenced via `rollout_summaries/<filename>.md`
-/// inside `MEMORY.md`, stripping trailing Markdown/prose punctuation.
-pub fn extract_cited_rollout_filenames(memory_md: &str) -> HashSet<String> {
+/// inside `memory_summary.md`, stripping trailing Markdown/prose punctuation.
+pub fn extract_cited_rollout_filenames(summary_md: &str) -> HashSet<String> {
     let mut out = HashSet::new();
-    for caps in CITED_ROLLOUT_RE.captures_iter(memory_md) {
+    for caps in CITED_ROLLOUT_RE.captures_iter(summary_md) {
         let raw = &caps[1];
         let trimmed = raw.trim_end_matches(['.', '*']);
         if trimmed.len() <= 3
@@ -298,22 +260,6 @@ pub fn extract_cited_rollout_filenames(memory_md: &str) -> HashSet<String> {
         out.insert(trimmed.to_string());
     }
     out
-}
-
-/// Strictly validates a `MEMORY.md` handbook: must be non-empty and `content.len() <= max_bytes`.
-pub fn validate_memory_handbook_strict(content: &str, max_bytes: usize) -> Result<(), CoreError> {
-    if content.trim().is_empty() {
-        return Err(CoreError::Validation(
-            "MEMORY.md must be non-empty".to_string(),
-        ));
-    }
-    if content.len() > max_bytes {
-        return Err(CoreError::Validation(format!(
-            "MEMORY.md exceeds byte cap: {} bytes (max {max_bytes} bytes)",
-            content.len()
-        )));
-    }
-    Ok(())
 }
 
 fn prev_utf8_boundary(s: &str, max_bytes: usize) -> usize {
@@ -458,6 +404,13 @@ pub fn validate_memory_summary_strict(
         return Err(CoreError::Validation(format!(
             "memory_summary.md missing required heading(s): {}",
             missing.join(", ")
+        )));
+    }
+
+    let bytes = summary.len();
+    if bytes >= CODEX_V2_SUMMARY_MAX_BYTES {
+        return Err(CoreError::Validation(format!(
+            "memory_summary.md exceeds Codex V2 byte cap: {bytes} bytes (must be < {CODEX_V2_SUMMARY_MAX_BYTES} bytes)"
         )));
     }
 
@@ -627,21 +580,6 @@ mod tests {
     }
 
     #[test]
-    fn render_raw_memories_uses_stable_ascending_thread_id_order() {
-        assert!(render_raw_memories(&[], 10).contains("No raw memories yet."));
-        let records = vec![
-            sample_record("thread-z", Some("z")),
-            sample_record("thread-a", Some("a")),
-            sample_record("thread-m", Some("m")),
-        ];
-        let rendered = render_raw_memories(&records, 10);
-        let pos_a = rendered.find("## Thread `thread-a`").unwrap();
-        let pos_m = rendered.find("## Thread `thread-m`").unwrap();
-        let pos_z = rendered.find("## Thread `thread-z`").unwrap();
-        assert!(pos_a < pos_m && pos_m < pos_z);
-    }
-
-    #[test]
     fn sync_rollout_summaries_writes_and_prunes_stale_files() {
         let dir = TempDir::new().unwrap();
         let scope_root = dir.path().join("global");
@@ -682,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_memory_summary_strict_checks_headings_and_budgets() {
+    fn validate_memory_summary_strict_checks_headings_budgets_and_v2_byte_cap() {
         let valid = "v1\n\n## User Profile\nML engineer.\n\n## User preferences\n- Concise.\n\n## General Tips\n- Use rg.\n\n## What's in Memory\n- None yet.\n";
         assert!(validate_memory_summary_strict(valid, 1000, 3500).is_ok());
 
@@ -695,6 +633,10 @@ mod tests {
         let err_budget = validate_memory_summary_strict(&over_chars, 1000, 200).unwrap_err();
         assert!(err_budget.to_string().contains("exceeds budget"));
         assert!(err_budget.to_string().contains("max 200"));
+
+        let over_v2_bytes = format!("{valid}{}", "中".repeat(3_400)); // > 10,000 UTF-8 bytes
+        let err_bytes = validate_memory_summary_strict(&over_v2_bytes, 10_000, 10_000).unwrap_err();
+        assert!(err_bytes.to_string().contains("Codex V2 byte cap"));
     }
 
     #[test]
@@ -735,25 +677,17 @@ mod tests {
     }
 
     #[test]
-    fn validate_memory_handbook_strict_checks_non_empty_and_byte_cap() {
-        assert!(validate_memory_handbook_strict("# Task Group: Demo\n- ok\n", 100).is_ok());
-        assert!(validate_memory_handbook_strict("   \n\t", 100).is_err());
-        let over = "中".repeat(10); // 30 UTF-8 bytes
-        assert!(validate_memory_handbook_strict(&over, 30).is_ok());
-        let err = validate_memory_handbook_strict(&over, 29).unwrap_err().to_string();
-        assert!(err.contains("30 bytes") && err.contains("max 29 bytes"), "{err}");
-    }
-
-    #[test]
-    fn remove_obsolete_raw_memories_returns_true_only_when_deleted() {
+    fn remove_obsolete_v1_files_deletes_raw_memories_and_memory_md() {
         let dir = TempDir::new().unwrap();
         let scope = dir.path().join("global");
         fs::create_dir_all(&scope).unwrap();
-        assert!(!remove_obsolete_raw_memories(&scope).unwrap());
+        assert!(!remove_obsolete_v1_files(&scope).unwrap());
         fs::write(scope.join("raw_memories.md"), "legacy").unwrap();
-        assert!(remove_obsolete_raw_memories(&scope).unwrap());
+        fs::write(scope.join("MEMORY.md"), "legacy handbook").unwrap();
+        assert!(remove_obsolete_v1_files(&scope).unwrap());
         assert!(!scope.join("raw_memories.md").exists());
-        assert!(!remove_obsolete_raw_memories(&scope).unwrap());
+        assert!(!scope.join("MEMORY.md").exists());
+        assert!(!remove_obsolete_v1_files(&scope).unwrap());
     }
 
     #[test]

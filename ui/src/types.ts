@@ -184,6 +184,7 @@ export interface FailedSessionItem {
 
 export interface OpsStatus {
   active_lease: ActiveLeaseInfo | null;
+  last_run?: ConsolidationRunItem | null;
   failed_sessions: FailedSessionItem[];
   backlog_global: number;
   phase1_backend: string;
@@ -211,7 +212,6 @@ export interface HandbookScopeItem {
   scope: string;
   label: string;
   has_summary: boolean;
-  has_memory_md: boolean;
   rollout_count: number;
 }
 
@@ -225,18 +225,6 @@ export interface HandbookSummaryDoc {
   max_tokens: number;
   over_budget: boolean;
   valid_v1: boolean;
-  usage_count: number;
-  last_usage: string | null;
-}
-
-export interface HandbookMemoryMdDoc {
-  rel_path: string;
-  exists: boolean;
-  content: string;
-  chars: number;
-  max_bytes?: number;
-  over_budget?: boolean;
-  est_tokens: number;
   usage_count: number;
   last_usage: string | null;
 }
@@ -279,7 +267,6 @@ export interface HandbooksResponse {
   selected_scope: string;
   scopes: HandbookScopeItem[];
   memory_summary: HandbookSummaryDoc;
-  memory_md: HandbookMemoryMdDoc;
   rollouts: RolloutSummaryItem[];
   ad_hoc_notes?: AdHocNoteItem[];
   ops?: OpsStatus;
@@ -307,7 +294,7 @@ export type MutateHandbookParams =
   | {
       action: 'save_handbook';
       scope: string;
-      file: 'MEMORY.md' | 'memory_summary.md';
+      file: 'memory_summary.md';
       content: string;
     }
   | {

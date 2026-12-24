@@ -1,8 +1,8 @@
 <!--
-Derived from openai/codex `codex-rs/memories/write/templates/memories/stage_one_input.md`
-and `stage_one_input_v2.md` (Apache-2.0). See `upstream/UPSTREAM_SYNC.md`.
+Derived from openai/codex `codex-rs/memories/write/templates/memories/stage_one_input_v2.md`
+(Apache-2.0, MemoryVersion::V2). See `upstream/UPSTREAM_SYNC.md`.
 -->
-Analyze this rollout and produce JSON with `raw_memory`, `rollout_summary`, `rollout_slug`, and optional `global_raw_memory` (strictly concise cross-project signals `<= 2 KB` — never duplicate the full project `rollout_summary`; use empty strings if nothing merits retention).
+Analyze this rollout and produce JSON with `rollout_summary`, `rollout_slug`, and optional `global_raw_memory` (strictly concise cross-project signals `<= 2 KB` — never duplicate the full project `rollout_summary`; use empty strings if nothing merits retention).
 
 rollout_context:
 - rollout_path: {{ rollout_path }}

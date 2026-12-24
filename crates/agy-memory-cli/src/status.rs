@@ -84,7 +84,7 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
         Ok(Some(db)) => (
             db.last_finished_run(Some(&repo.repo_id)).ok().flatten(),
             db.last_finished_run(None).ok().flatten(),
-            db.active_workspace_lease(ctx.now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
+            db.active_workspace_lease(ctx.current_time(), chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
                 .ok()
                 .flatten(),
             db.list_failed_sessions(1_000).map(|v| v.len()).unwrap_or(0),
@@ -127,13 +127,11 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
         },
         "global": {
             "memory_summary": file_stats(&global_dir.join("memory_summary.md"), Some(DEFAULT_GLOBAL_MAX_TOKENS), Some(DEFAULT_GLOBAL_MAX_CHARS)),
-            "memory_md": file_stats(&global_dir.join("MEMORY.md"), None, None),
             "rollout_summaries": count_md(&global_dir.join("rollout_summaries")),
         },
         "project": {
             "dir": project_dir,
             "memory_summary": file_stats(&project_dir.join("memory_summary.md"), Some(DEFAULT_PROJECT_MAX_TOKENS), Some(DEFAULT_PROJECT_MAX_CHARS)),
-            "memory_md": file_stats(&project_dir.join("MEMORY.md"), None, None),
             "rollout_summaries": count_md(&project_dir.join("rollout_summaries")),
         },
         "backlog": {
@@ -224,11 +222,9 @@ pub fn render_human(v: &Value) -> String {
     ));
     out.push("Global memory:".into());
     out.push(fmt_file("memory_summary.md", &v["global"]["memory_summary"]));
-    out.push(fmt_file("MEMORY.md", &v["global"]["memory_md"]));
     out.push(format!("  rollout_summaries: {}", v["global"]["rollout_summaries"]));
     out.push(format!("Project memory ({}):", v["project"]["dir"].as_str().unwrap_or("")));
     out.push(fmt_file("memory_summary.md", &v["project"]["memory_summary"]));
-    out.push(fmt_file("MEMORY.md", &v["project"]["memory_md"]));
     out.push(format!("  rollout_summaries: {}", v["project"]["rollout_summaries"]));
     out.push(format!(
         "Backlog: {} unconsolidated sessions in the last {} days",
