@@ -754,10 +754,43 @@ fn config_persistence_dynamic_models_and_session_summary_counting_e2e() {
     assert_eq!(st["models"]["manual"], json!("pro"));
 }
 
+fn write_mock_engram_bin(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("mock-engram");
+    let script = r#"#!/usr/bin/env python3
+import os, sqlite3, sys
+from datetime import datetime, timezone
+
+db = os.path.join(os.environ["ENGRAM_DATA_DIR"], "engram.db")
+conn = sqlite3.connect(db)
+args = sys.argv[1:]
+now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+cmd = args[0] if args else ""
+
+if cmd == "delete":
+    obs_id = int(args[1])
+    if "--hard" in args[2:]:
+        conn.execute("DELETE FROM observations WHERE id = ?", (obs_id,))
+    else:
+        conn.execute("UPDATE observations SET deleted_at = ?, updated_at = ? WHERE id = ?", (now, now, obs_id))
+    conn.commit()
+else:
+    sys.stderr.write(f"unknown cmd: {cmd}\n")
+    sys.exit(2)
+"#;
+    fs::write(&path, script).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
 #[test]
 fn mcp_ui_stdio_jsonrpc_full_e2e() {
     let env = Env::new();
     let repo_id = env.repo_id();
+
+    let mock_engram_bin = env.engram_bin.is_none().then(|| write_mock_engram_bin(&env.home));
 
     // Seed Engram DB (using real `engram` CLI if present so real triggers & `engram search` are exercised).
     if let Some(bin) = &env.engram_bin {
@@ -786,7 +819,7 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
              INSERT INTO observations (type, title, content, project, scope, topic_key) VALUES
               ('decision', 'ADR UniqueAlpha', 'RingBuffer architectural decision details', 'demo-repo', 'project', 'adr/ring'),
               ('bugfix', 'Bugfix Beta', 'Fixed CUDA stream stall', 'demo-repo', 'project', 'fix/cuda'),
-              ('summary', 'Consolidated Rollout', 'Rolled up session content', 'global', 'personal', 'consolidated/global/2026-12-23-ui-test-rollout-abcd');",
+              ('summary', 'Consolidated Rollout', 'Rolled up session content', 'global', 'personal', 'consolidated/global/2026-12-23_ui_test_rollout-abcd');",
         )
         .unwrap();
     }
@@ -822,7 +855,12 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
             stdin_buf.push_str(&serde_json::to_string(req).unwrap());
             stdin_buf.push('\n');
         }
-        let out = env.run_with_env(&["mcp-ui"], Some(&stdin_buf), extra_env);
+        let mut merged_env: Vec<(&str, &str)> = Vec::with_capacity(extra_env.len() + 1);
+        if let Some(mock_bin) = &mock_engram_bin {
+            merged_env.push(("AGY_MEMORY_ENGRAM_BIN", mock_bin.to_str().unwrap()));
+        }
+        merged_env.extend_from_slice(extra_env);
+        let out = env.run_with_env(&["mcp-ui"], Some(&stdin_buf), &merged_env);
         assert!(out.status.success(), "mcp-ui stderr={}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout)
             .lines()
