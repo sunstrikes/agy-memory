@@ -44,6 +44,12 @@ pub const ENV_PHASE1_BACKEND: &str = "AGY_MEMORY_PHASE1_BACKEND";
 pub const ENV_PHASE1_GATEWAY_URL: &str = "AGY_MEMORY_PHASE1_GATEWAY_URL";
 /// Env var overriding the exact Phase 1 gateway model ID (no prefix/alias mapping).
 pub const ENV_PHASE1_GATEWAY_MODEL: &str = "AGY_MEMORY_PHASE1_GATEWAY_MODEL";
+/// Env var overriding the Phase 2 gateway model ID (empty falls back to `phase1.gateway_model`).
+pub const ENV_PHASE2_GATEWAY_MODEL: &str = "AGY_MEMORY_PHASE2_GATEWAY_MODEL";
+/// Env var overriding Phase 2 extended-thinking toggle (`1`/`true`/`on`/`yes` disables thinking).
+pub const ENV_PHASE2_DISABLE_THINKING: &str = "AGY_MEMORY_PHASE2_DISABLE_THINKING";
+/// Env var overriding Phase 2 reasoning effort (`low` | `medium` | `high`).
+pub const ENV_PHASE2_REASONING_EFFORT: &str = "AGY_MEMORY_PHASE2_REASONING_EFFORT";
 /// Env var overriding the Phase 1 gateway protocol (`anthropic_messages` | `openai_responses` | `openai_chat`).
 pub const ENV_PHASE1_GATEWAY_PROTOCOL: &str = "AGY_MEMORY_PHASE1_GATEWAY_PROTOCOL";
 /// Env var specifying the name of the environment variable holding the gateway API key.
@@ -80,9 +86,16 @@ pub const DEFAULT_PHASE1_CONCURRENCY: usize = 6;
 pub const MAX_PHASE1_CONCURRENCY: usize = 8;
 pub const DEFAULT_PHASE1_DISABLE_THINKING: bool = true;
 pub const DEFAULT_PHASE1_FALLBACK_TO_NATIVE: bool = true;
+pub const DEFAULT_PHASE2_DISABLE_THINKING: bool = false;
+pub const REASONING_EFFORT_LOW: &str = "low";
+pub const REASONING_EFFORT_MEDIUM: &str = "medium";
+pub const REASONING_EFFORT_HIGH: &str = "high";
+pub const DEFAULT_PHASE2_REASONING_EFFORT: &str = REASONING_EFFORT_MEDIUM;
 pub const DEFAULT_AUTO_CONSOLIDATE_MIN_SESSIONS: usize = 5;
 pub const DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS: u64 = 24;
 pub const DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: u64 = 60;
+pub const MIN_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: u64 = 1;
+pub const MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: u64 = 10_080;
 pub const DEFAULT_AUTO_UPDATE_ENABLED: bool = true;
 pub const DEFAULT_UPDATE_CHANNEL: &str = "stable";
 pub const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
@@ -135,6 +148,9 @@ fn default_min_sessions() -> usize {
 fn default_max_hours() -> u64 {
     DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS
 }
+fn default_cooldown_minutes() -> u64 {
+    DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
+}
 fn default_update_enabled() -> bool {
     DEFAULT_AUTO_UPDATE_ENABLED
 }
@@ -164,6 +180,29 @@ fn default_phase1_concurrency() -> usize {
 }
 fn default_phase1_fallback_to_native() -> bool {
     DEFAULT_PHASE1_FALLBACK_TO_NATIVE
+}
+fn default_phase2_disable_thinking() -> bool {
+    DEFAULT_PHASE2_DISABLE_THINKING
+}
+fn default_phase2_reasoning_effort() -> String {
+    DEFAULT_PHASE2_REASONING_EFFORT.to_string()
+}
+
+pub fn normalize_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Some(REASONING_EFFORT_LOW),
+        "medium" => Some(REASONING_EFFORT_MEDIUM),
+        "high" => Some(REASONING_EFFORT_HIGH),
+        _ => None,
+    }
+}
+
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 pub fn normalize_phase1_backend(raw: &str) -> Option<&'static str> {
@@ -237,6 +276,30 @@ impl Default for Phase1ConfigData {
     }
 }
 
+/// Phase 2 consolidation config (gateway model fallback and reasoning controls).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Phase2ConfigData {
+    /// Exact verbatim gateway model ID for Phase 2; empty falls back to `phase1.gateway_model`.
+    #[serde(default)]
+    pub gateway_model: String,
+    /// Disable extended thinking for Phase 2 (default `false`; Codex parity: medium reasoning effort).
+    #[serde(default = "default_phase2_disable_thinking")]
+    pub disable_thinking: bool,
+    /// Reasoning effort for Phase 2 (`"low"` | `"medium"` | `"high"`, default `"medium"`).
+    #[serde(default = "default_phase2_reasoning_effort")]
+    pub reasoning_effort: String,
+}
+
+impl Default for Phase2ConfigData {
+    fn default() -> Self {
+        Self {
+            gateway_model: String::new(),
+            disable_thinking: DEFAULT_PHASE2_DISABLE_THINKING,
+            reasoning_effort: DEFAULT_PHASE2_REASONING_EFFORT.to_string(),
+        }
+    }
+}
+
 pub fn normalize_update_channel(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "stable" | "release" => Some("stable"),
@@ -275,6 +338,8 @@ pub struct AutoConsolidateData {
     pub min_sessions: usize,
     #[serde(default = "default_max_hours")]
     pub max_hours: u64,
+    #[serde(default = "default_cooldown_minutes")]
+    pub cooldown_minutes: u64,
 }
 
 impl Default for AutoConsolidateData {
@@ -284,6 +349,7 @@ impl Default for AutoConsolidateData {
             model: DEFAULT_AUTO_MODEL.to_string(),
             min_sessions: DEFAULT_AUTO_CONSOLIDATE_MIN_SESSIONS,
             max_hours: DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS,
+            cooldown_minutes: DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES,
         }
     }
 }
@@ -312,6 +378,8 @@ pub struct ConfigData {
     #[serde(default)]
     pub phase1: Phase1ConfigData,
     #[serde(default)]
+    pub phase2: Phase2ConfigData,
+    #[serde(default)]
     pub update: UpdateConfigData,
 }
 
@@ -326,6 +394,8 @@ pub struct PersistedConfigFile {
     #[serde(default)]
     pub phase1: Phase1ConfigData,
     #[serde(default)]
+    pub phase2: Phase2ConfigData,
+    #[serde(default)]
     pub update: UpdateConfigData,
 }
 
@@ -336,6 +406,7 @@ impl From<&ConfigData> for PersistedConfigFile {
             auto_consolidate: data.auto_consolidate.clone(),
             manual_consolidate: data.manual_consolidate.clone(),
             phase1: data.phase1.clone(),
+            phase2: data.phase2.clone(),
             update: data.update.clone(),
         }
     }
@@ -347,6 +418,7 @@ impl From<PersistedConfigFile> for ConfigData {
             auto_consolidate: file.auto_consolidate,
             manual_consolidate: file.manual_consolidate,
             phase1: file.phase1,
+            phase2: file.phase2,
             update: file.update,
         }
     }
@@ -366,7 +438,7 @@ pub struct ConfigState {
     pub effective: ConfigData,
     /// Map of config field dot-paths to the active overriding env var and raw value.
     pub env_overrides: BTreeMap<String, EnvOverride>,
-    /// Effective cooldown window (env override or default; not exposed in `config.json`).
+    /// Effective cooldown window (mirrors `effective.auto_consolidate.cooldown_minutes`).
     #[serde(skip)]
     pub cooldown_minutes: u64,
     pub config_path: String,
@@ -416,6 +488,7 @@ impl AutoConsolidateConfig {
         }
         if let Some(raw) = non_empty_env(ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES)
             && let Ok(val) = raw.trim().parse::<u64>()
+            && val <= MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
         {
             cfg.cooldown_minutes = val;
         }
@@ -438,6 +511,14 @@ fn sanitize_loaded_config(mut data: ConfigData) -> ConfigData {
     if data.auto_consolidate.min_sessions < 1 {
         data.auto_consolidate.min_sessions = DEFAULT_AUTO_CONSOLIDATE_MIN_SESSIONS;
     }
+    data.auto_consolidate.cooldown_minutes =
+        if data.auto_consolidate.cooldown_minutes < MIN_AUTO_CONSOLIDATE_COOLDOWN_MINUTES {
+            DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
+        } else {
+            data.auto_consolidate
+                .cooldown_minutes
+                .min(MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES)
+        };
     let manual_model = data.manual_consolidate.model.trim().to_string();
     if manual_model.is_empty() || manual_model.chars().any(char::is_control) {
         data.manual_consolidate.model = DEFAULT_MANUAL_MODEL.to_string();
@@ -474,6 +555,14 @@ fn sanitize_loaded_config(mut data: ConfigData) -> ConfigData {
         String::new()
     };
     data.phase1.concurrency = data.phase1.concurrency.clamp(1, MAX_PHASE1_CONCURRENCY);
+    data.phase2.gateway_model = if data.phase2.gateway_model.chars().any(char::is_control) {
+        String::new()
+    } else {
+        data.phase2.gateway_model.trim().to_string()
+    };
+    data.phase2.reasoning_effort = normalize_reasoning_effort(&data.phase2.reasoning_effort)
+        .unwrap_or(DEFAULT_PHASE2_REASONING_EFFORT)
+        .to_string();
     data.update.channel = normalize_update_channel(&data.update.channel)
         .unwrap_or(DEFAULT_UPDATE_CHANNEL)
         .to_string();
@@ -495,6 +584,13 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
     }
     if data.auto_consolidate.min_sessions < 1 {
         bail!("auto_consolidate.min_sessions must be >= 1");
+    }
+    if !(MIN_AUTO_CONSOLIDATE_COOLDOWN_MINUTES..=MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES)
+        .contains(&data.auto_consolidate.cooldown_minutes)
+    {
+        bail!(
+            "auto_consolidate.cooldown_minutes must be between {MIN_AUTO_CONSOLIDATE_COOLDOWN_MINUTES} and {MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES}"
+        );
     }
     let Some(backend) = normalize_phase1_backend(&data.phase1.backend) else {
         bail!("phase1.backend must be `native` or `gateway`");
@@ -532,6 +628,14 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
     if data.phase1.concurrency < 1 || data.phase1.concurrency > MAX_PHASE1_CONCURRENCY {
         bail!("phase1.concurrency must be between 1 and {MAX_PHASE1_CONCURRENCY}");
     }
+    let phase2_gateway_model = data.phase2.gateway_model.trim();
+    if phase2_gateway_model.len() > 200 || phase2_gateway_model.chars().any(char::is_control) {
+        bail!("phase2.gateway_model must be a single-line string (<= 200 chars)");
+    }
+    let Some(phase2_reasoning_effort) = normalize_reasoning_effort(&data.phase2.reasoning_effort)
+    else {
+        bail!("phase2.reasoning_effort must be `low`, `medium`, or `high`");
+    };
     let Some(channel) = normalize_update_channel(&data.update.channel) else {
         bail!("update.channel must be `stable` or `beta`");
     };
@@ -544,6 +648,7 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
             model: auto_model.to_string(),
             min_sessions: data.auto_consolidate.min_sessions,
             max_hours: data.auto_consolidate.max_hours,
+            cooldown_minutes: data.auto_consolidate.cooldown_minutes,
         },
         manual_consolidate: ManualConsolidateData {
             model: manual_model.to_string(),
@@ -562,6 +667,11 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
             disable_thinking: data.phase1.disable_thinking,
             concurrency: data.phase1.concurrency,
             fallback_to_native: data.phase1.fallback_to_native,
+        },
+        phase2: Phase2ConfigData {
+            gateway_model: phase2_gateway_model.to_string(),
+            disable_thinking: data.phase2.disable_thinking,
+            reasoning_effort: phase2_reasoning_effort.to_string(),
         },
         update: UpdateConfigData {
             auto_enabled: data.update.auto_enabled,
@@ -598,7 +708,7 @@ where
     let file_cfg = load_file_config(config_path);
     let mut effective = file_cfg.clone();
     let mut env_overrides = BTreeMap::new();
-    let mut cooldown_minutes = DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES;
+    let mut cooldown_minutes = file_cfg.auto_consolidate.cooldown_minutes;
 
     if let Some(raw) = env_get(ENV_AUTO_CONSOLIDATE) {
         effective.auto_consolidate.enabled = parse_auto_consolidate_enabled(&raw);
@@ -638,8 +748,19 @@ where
     }
     if let Some(raw) = env_get(ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES)
         && let Ok(val) = raw.trim().parse::<u64>()
+        && val <= MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
     {
+        // Allow 0 via env override to disable cooldown at runtime (used by e2e tests);
+        // persisted config.json remains bounded to 1..=10_080.
+        effective.auto_consolidate.cooldown_minutes = val;
         cooldown_minutes = val;
+        env_overrides.insert(
+            "auto_consolidate.cooldown_minutes".to_string(),
+            EnvOverride {
+                env_var: ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES.to_string(),
+                value: val.to_string(),
+            },
+        );
     }
     if let Some(raw) = env_get(ENV_MANUAL_MODEL) {
         let trimmed = raw.trim().to_string();
@@ -721,6 +842,40 @@ where
             EnvOverride { env_var: ENV_PHASE1_CONCURRENCY.to_string(), value: val.to_string() },
         );
     }
+    if let Some(raw) = env_get(ENV_PHASE2_GATEWAY_MODEL) {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() && trimmed.len() <= 200 && !trimmed.chars().any(char::is_control) {
+            effective.phase2.gateway_model = trimmed.clone();
+            env_overrides.insert(
+                "phase2.gateway_model".to_string(),
+                EnvOverride { env_var: ENV_PHASE2_GATEWAY_MODEL.to_string(), value: trimmed },
+            );
+        }
+    }
+    if let Some(raw) = env_get(ENV_PHASE2_DISABLE_THINKING)
+        && let Some(val) = parse_bool_flag(&raw)
+    {
+        effective.phase2.disable_thinking = val;
+        env_overrides.insert(
+            "phase2.disable_thinking".to_string(),
+            EnvOverride {
+                env_var: ENV_PHASE2_DISABLE_THINKING.to_string(),
+                value: val.to_string(),
+            },
+        );
+    }
+    if let Some(raw) = env_get(ENV_PHASE2_REASONING_EFFORT)
+        && let Some(effort) = normalize_reasoning_effort(&raw)
+    {
+        effective.phase2.reasoning_effort = effort.to_string();
+        env_overrides.insert(
+            "phase2.reasoning_effort".to_string(),
+            EnvOverride {
+                env_var: ENV_PHASE2_REASONING_EFFORT.to_string(),
+                value: effort.to_string(),
+            },
+        );
+    }
     if let Some(raw) = env_get(ENV_AUTO_UPDATE) {
         effective.update.auto_enabled = parse_auto_consolidate_enabled(&raw);
         env_overrides.insert(
@@ -800,6 +955,8 @@ pub struct Ctx {
     pub phase1_model: String,
     /// Effective Phase 1 extraction backend config (`native` vs `gateway`).
     pub phase1: Phase1ConfigData,
+    /// Effective Phase 2 consolidation config (gateway model fallback and reasoning controls).
+    pub phase2: Phase2ConfigData,
     /// Auto-update preferences.
     pub auto_update: UpdateConfigData,
     /// GitHub repo slug (`owner/repo`) for self-updates.
@@ -871,6 +1028,7 @@ impl Ctx {
             manual_model: DEFAULT_MANUAL_MODEL.to_string(),
             phase1_model: DEFAULT_PHASE1_MODEL.to_string(),
             phase1: Phase1ConfigData::default(),
+            phase2: Phase2ConfigData::default(),
             auto_update: UpdateConfigData {
                 auto_enabled: false,
                 ..UpdateConfigData::default()
@@ -898,6 +1056,7 @@ impl Ctx {
         self.manual_model = state.effective.manual_consolidate.model.clone();
         self.phase1 = state.effective.phase1.clone();
         self.phase1_model = state.effective.phase1.native_model.clone();
+        self.phase2 = state.effective.phase2.clone();
         self.auto_update = state.effective.update.clone();
     }
 
@@ -1049,6 +1208,7 @@ mod tests {
                 model: "Gemini Hydrogen (Low)".into(),
                 min_sessions: 9,
                 max_hours: 48,
+                cooldown_minutes: 90,
             },
             manual_consolidate: ManualConsolidateData {
                 model: "Gemini Neon (High)".into(),
@@ -1063,6 +1223,11 @@ mod tests {
                 disable_thinking: true,
                 concurrency: 6,
                 fallback_to_native: true,
+            },
+            phase2: Phase2ConfigData {
+                gateway_model: "deepseek-reasoner-example".into(),
+                disable_thinking: false,
+                reasoning_effort: REASONING_EFFORT_HIGH.into(),
             },
             update: UpdateConfigData {
                 auto_enabled: false,
@@ -1102,9 +1267,14 @@ mod tests {
         assert_eq!(s2.effective.auto_consolidate.min_sessions, 3);
         assert_eq!(s2.effective.auto_consolidate.max_hours, 12);
         assert_eq!(s2.effective.manual_consolidate.model, "inherit");
+        assert_eq!(s2.effective.auto_consolidate.cooldown_minutes, 15);
         assert_eq!(s2.cooldown_minutes, 15);
-        assert_eq!(s2.env_overrides.len(), 5);
+        assert_eq!(s2.env_overrides.len(), 6);
         assert_eq!(s2.env_overrides["auto_consolidate.model"].env_var, ENV_AUTO_MODEL);
+        assert_eq!(
+            s2.env_overrides["auto_consolidate.cooldown_minutes"].env_var,
+            ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
+        );
         assert_eq!(s2.env_overrides["manual_consolidate.model"].env_var, ENV_MANUAL_MODEL);
 
         // Corrupt JSON gracefully falls back to defaults.
@@ -1135,9 +1305,196 @@ mod tests {
         native_ok.phase1.gateway_model = String::new();
         assert!(save_config_data(&mem_root, &native_ok).is_ok());
 
-        // Legacy config.json without `phase1` deserializes cleanly to defaults.
+        // Legacy config.json without `phase1`, `phase2`, or `cooldown_minutes` deserializes cleanly to defaults.
         fs::write(&cfg_path, r#"{"version":1,"auto_consolidate":{"enabled":true,"model":"Gemini Helium (Low)","min_sessions":5,"max_hours":24},"manual_consolidate":{"model":"Gemini Helium (Medium)"}}"#).unwrap();
         let legacy = load_config_state_with_env(&cfg_path, |_| None);
         assert_eq!(legacy.effective.phase1, Phase1ConfigData::default());
+        assert_eq!(legacy.effective.phase2, Phase2ConfigData::default());
+        assert_eq!(
+            legacy.effective.auto_consolidate.cooldown_minutes,
+            DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
+        );
+        assert_eq!(legacy.cooldown_minutes, DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES);
+    }
+
+    #[test]
+    fn phase2_defaults_env_overrides_persistence_and_validation() {
+        let tmp = TempDir::new().unwrap();
+        let mem_root = tmp.path().join(".agy-memory");
+        let cfg_path = mem_root.join(CONFIG_FILENAME);
+
+        let def = Phase2ConfigData::default();
+        assert_eq!(def.gateway_model, "");
+        assert!(!def.disable_thinking);
+        assert_eq!(def.reasoning_effort, REASONING_EFFORT_MEDIUM);
+
+        assert_eq!(normalize_reasoning_effort(" LOW "), Some(REASONING_EFFORT_LOW));
+        assert_eq!(normalize_reasoning_effort("Medium"), Some(REASONING_EFFORT_MEDIUM));
+        assert_eq!(normalize_reasoning_effort("HIGH"), Some(REASONING_EFFORT_HIGH));
+        assert_eq!(normalize_reasoning_effort("xhigh"), None);
+        assert_eq!(normalize_reasoning_effort(""), None);
+
+        let mut cfg = ConfigData::default();
+        cfg.phase2.gateway_model = "  claude-sonnet-4  ".into();
+        cfg.phase2.disable_thinking = true;
+        cfg.phase2.reasoning_effort = " HIGH ".into();
+        let saved = save_config_data(&mem_root, &cfg).unwrap();
+        assert_eq!(saved.phase2.gateway_model, "claude-sonnet-4");
+        assert!(saved.phase2.disable_thinking);
+        assert_eq!(saved.phase2.reasoning_effort, REASONING_EFFORT_HIGH);
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(raw["phase2"]["gateway_model"], "claude-sonnet-4");
+        assert_eq!(raw["phase2"]["disable_thinking"], true);
+        assert_eq!(raw["phase2"]["reasoning_effort"], "high");
+
+        // Ctx::for_home reads persisted phase2 and cooldown_minutes.
+        let ctx = Ctx::for_home(tmp.path());
+        assert_eq!(ctx.phase2, saved.phase2);
+
+        // Env overrides take precedence over persisted phase2 values.
+        let envs: HashMap<&str, &str> = HashMap::from([
+            (ENV_PHASE2_GATEWAY_MODEL, "deepseek-chat"),
+            (ENV_PHASE2_DISABLE_THINKING, "false"),
+            (ENV_PHASE2_REASONING_EFFORT, "low"),
+        ]);
+        let overridden = load_config_state_with_env(&cfg_path, |k| envs.get(k).map(|v| (*v).into()));
+        assert_eq!(overridden.config.phase2, saved.phase2);
+        assert_eq!(overridden.effective.phase2.gateway_model, "deepseek-chat");
+        assert!(!overridden.effective.phase2.disable_thinking);
+        assert_eq!(overridden.effective.phase2.reasoning_effort, REASONING_EFFORT_LOW);
+        assert_eq!(overridden.env_overrides["phase2.gateway_model"].env_var, ENV_PHASE2_GATEWAY_MODEL);
+        assert_eq!(
+            overridden.env_overrides["phase2.disable_thinking"].env_var,
+            ENV_PHASE2_DISABLE_THINKING
+        );
+        assert_eq!(
+            overridden.env_overrides["phase2.reasoning_effort"].env_var,
+            ENV_PHASE2_REASONING_EFFORT
+        );
+
+        // Invalid env values are ignored rather than corrupting effective config.
+        let bad_envs: HashMap<&str, &str> = HashMap::from([
+            (ENV_PHASE2_GATEWAY_MODEL, "bad\nmodel"),
+            (ENV_PHASE2_DISABLE_THINKING, "maybe"),
+            (ENV_PHASE2_REASONING_EFFORT, "ultra"),
+        ]);
+        let kept = load_config_state_with_env(&cfg_path, |k| bad_envs.get(k).map(|v| (*v).into()));
+        assert_eq!(kept.effective.phase2, saved.phase2);
+        assert!(kept.env_overrides.is_empty());
+
+        // Validation rejects invalid effort and control/overlong gateway_model; empty model is allowed.
+        let mut bad_effort = ConfigData::default();
+        bad_effort.phase2.reasoning_effort = "xhigh".into();
+        assert!(save_config_data(&mem_root, &bad_effort).is_err());
+
+        let mut bad_model_ctrl = ConfigData::default();
+        bad_model_ctrl.phase2.gateway_model = "foo\nbar".into();
+        assert!(save_config_data(&mem_root, &bad_model_ctrl).is_err());
+
+        let mut bad_model_len = ConfigData::default();
+        bad_model_len.phase2.gateway_model = "a".repeat(201);
+        assert!(save_config_data(&mem_root, &bad_model_len).is_err());
+
+        let empty_model_ok = ConfigData::default();
+        assert!(save_config_data(&mem_root, &empty_model_ok).is_ok());
+
+        // Malformed persisted phase2 fields sanitize back to safe defaults on load.
+        fs::write(
+            &cfg_path,
+            r#"{"version":1,"phase2":{"gateway_model":"bad\nvalue","disable_thinking":true,"reasoning_effort":"bogus"}}"#,
+        )
+        .unwrap();
+        let sanitized = load_config_state_with_env(&cfg_path, |_| None);
+        assert_eq!(sanitized.effective.phase2.gateway_model, "");
+        assert!(sanitized.effective.phase2.disable_thinking);
+        assert_eq!(sanitized.effective.phase2.reasoning_effort, REASONING_EFFORT_MEDIUM);
+    }
+
+    #[test]
+    fn cooldown_minutes_persistence_bounds_and_env_override() {
+        let tmp = TempDir::new().unwrap();
+        let mem_root = tmp.path().join(".agy-memory");
+        let cfg_path = mem_root.join(CONFIG_FILENAME);
+
+        let mut low = ConfigData::default();
+        low.auto_consolidate.cooldown_minutes = MIN_AUTO_CONSOLIDATE_COOLDOWN_MINUTES;
+        assert!(save_config_data(&mem_root, &low).is_ok());
+
+        let mut high = ConfigData::default();
+        high.auto_consolidate.cooldown_minutes = MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES;
+        assert!(save_config_data(&mem_root, &high).is_ok());
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(raw["auto_consolidate"]["cooldown_minutes"], 10_080);
+
+        let ctx = Ctx::for_home(tmp.path());
+        assert_eq!(ctx.auto_consolidate.cooldown_minutes, 10_080);
+
+        // Bounds rejected on save.
+        let mut zero = ConfigData::default();
+        zero.auto_consolidate.cooldown_minutes = 0;
+        assert!(save_config_data(&mem_root, &zero).is_err());
+
+        let mut too_high = ConfigData::default();
+        too_high.auto_consolidate.cooldown_minutes = MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES + 1;
+        assert!(save_config_data(&mem_root, &too_high).is_err());
+
+        // Out-of-range persisted values sanitize cleanly on load.
+        fs::write(&cfg_path, r#"{"version":1,"auto_consolidate":{"cooldown_minutes":0}}"#).unwrap();
+        let s_zero = load_config_state_with_env(&cfg_path, |_| None);
+        assert_eq!(
+            s_zero.effective.auto_consolidate.cooldown_minutes,
+            DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
+        );
+        assert_eq!(s_zero.cooldown_minutes, DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES);
+
+        fs::write(&cfg_path, r#"{"version":1,"auto_consolidate":{"cooldown_minutes":99999}}"#)
+            .unwrap();
+        let s_high = load_config_state_with_env(&cfg_path, |_| None);
+        assert_eq!(
+            s_high.effective.auto_consolidate.cooldown_minutes,
+            MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
+        );
+        assert_eq!(s_high.cooldown_minutes, MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES);
+
+        // Env override allows 0 to disable cooldown at runtime; > 10_080 is ignored; in-range overrides file config.
+        let mut persisted = ConfigData::default();
+        persisted.auto_consolidate.cooldown_minutes = 120;
+        save_config_data(&mem_root, &persisted).unwrap();
+
+        let zero_env: HashMap<&str, &str> =
+            HashMap::from([(ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES, "0")]);
+        let s_zero_env =
+            load_config_state_with_env(&cfg_path, |k| zero_env.get(k).map(|v| (*v).into()));
+        assert_eq!(s_zero_env.config.auto_consolidate.cooldown_minutes, 120);
+        assert_eq!(s_zero_env.effective.auto_consolidate.cooldown_minutes, 0);
+        assert_eq!(s_zero_env.cooldown_minutes, 0);
+        assert_eq!(
+            s_zero_env.env_overrides["auto_consolidate.cooldown_minutes"].env_var,
+            ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
+        );
+
+        let too_high_env: HashMap<&str, &str> =
+            HashMap::from([(ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES, "10081")]);
+        let s_high_env =
+            load_config_state_with_env(&cfg_path, |k| too_high_env.get(k).map(|v| (*v).into()));
+        assert_eq!(s_high_env.effective.auto_consolidate.cooldown_minutes, 120);
+        assert_eq!(s_high_env.cooldown_minutes, 120);
+        assert!(s_high_env.env_overrides.is_empty());
+
+        let good_env: HashMap<&str, &str> =
+            HashMap::from([(ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES, "30")]);
+        let s_good_env =
+            load_config_state_with_env(&cfg_path, |k| good_env.get(k).map(|v| (*v).into()));
+        assert_eq!(s_good_env.config.auto_consolidate.cooldown_minutes, 120);
+        assert_eq!(s_good_env.effective.auto_consolidate.cooldown_minutes, 30);
+        assert_eq!(s_good_env.cooldown_minutes, 30);
+        assert_eq!(
+            s_good_env.env_overrides["auto_consolidate.cooldown_minutes"].env_var,
+            ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
+        );
     }
 }
