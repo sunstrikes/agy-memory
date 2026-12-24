@@ -5,8 +5,10 @@
 
 use crate::error::CoreError;
 use crate::redact::redact_text;
+use crate::storage::extract_cited_rollout_filenames;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 const TASK_GROUP_PREFIX: &str = "# Task Group:";
 const KNOWN_OUTPUT_KEYS: &[&str] = &[
@@ -14,6 +16,7 @@ const KNOWN_OUTPUT_KEYS: &[&str] = &[
     "memory_patches",
     "memory_full_replacement",
     "no_changes",
+    "superseded_topics",
 ];
 
 /// A single structured patch operation applied sequentially to `MEMORY.md`.
@@ -40,6 +43,9 @@ pub struct ScopedPhase2Output {
     pub memory_full_replacement: Option<String>,
     #[serde(default)]
     pub no_changes: bool,
+    /// Optional obsolete Engram `topic_key`s implicitly invalidated by new evidence in this scope.
+    #[serde(default)]
+    pub superseded_topics: Vec<String>,
 }
 
 impl ScopedPhase2Output {
@@ -110,11 +116,19 @@ impl ScopedPhase2Output {
             })
             .collect();
 
+        let superseded_topics: Vec<String> = self
+            .superseded_topics
+            .into_iter()
+            .map(|t| redact_text(&t).trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+
         Self {
             memory_summary,
             memory_patches,
             memory_full_replacement,
             no_changes: self.no_changes,
+            superseded_topics,
         }
     }
 }
@@ -163,16 +177,250 @@ pub fn scoped_phase2_output_schema() -> Value {
                 }
             },
             "memory_full_replacement": { "type": ["string", "null"] },
-            "no_changes": { "type": "boolean" }
+            "no_changes": { "type": "boolean" },
+            "superseded_topics": {
+                "type": "array",
+                "items": { "type": "string" }
+            }
         },
         "required": [
             "memory_summary",
             "memory_patches",
             "memory_full_replacement",
-            "no_changes"
+            "no_changes",
+            "superseded_topics"
         ],
         "additionalProperties": false
     })
+}
+
+/// One parsed `# Task Group: <heading>` section from `MEMORY.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryGroupSection<'a> {
+    pub heading: &'a str,
+    pub content: &'a str,
+    pub bytes: usize,
+}
+
+/// Result of building a prompt-ready `MEMORY.md` view for Gateway Scoped Patch Phase 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectiveMemoryContext {
+    pub rendered: String,
+    /// True when only relevant task groups were expanded (untouched groups stay on disk).
+    pub selective: bool,
+    pub total_groups: usize,
+    pub included_groups: usize,
+}
+
+/// Parses `MEMORY.md` into `(preamble, task_group_sections)`, ignoring headings inside fences.
+pub fn parse_task_group_sections(doc: &str) -> (&str, Vec<MemoryGroupSection<'_>>) {
+    let mut offset = 0usize;
+    let mut fence_marker: Option<(char, usize)> = None;
+    let mut starts: Vec<(usize, &str)> = Vec::new();
+
+    for line in doc.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let line_no_nl = line.trim_end_matches('\n');
+
+        if let Some((fc, flen)) = fence_marker {
+            if is_closing_fence(line_no_nl, fc, flen) {
+                fence_marker = None;
+            }
+            continue;
+        }
+        if let Some(marker) = opening_fence(line_no_nl) {
+            fence_marker = Some(marker);
+            continue;
+        }
+        if let Some(after) =
+            strip_prefix_case_insensitive(line_no_nl.trim_start(), TASK_GROUP_PREFIX)
+        {
+            starts.push((line_start, after.trim()));
+        }
+    }
+
+    if starts.is_empty() {
+        return (doc, Vec::new());
+    }
+    let preamble = &doc[..starts[0].0];
+    let mut sections = Vec::with_capacity(starts.len());
+    for i in 0..starts.len() {
+        let (start, heading) = starts[i];
+        let end = starts.get(i + 1).map(|(s, _)| *s).unwrap_or(doc.len());
+        let content = doc[start..end].trim_end_matches('\n');
+        sections.push(MemoryGroupSection {
+            heading,
+            content,
+            bytes: content.len(),
+        });
+    }
+    (preamble, sections)
+}
+
+fn extract_diff_terms(diff_text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in diff_text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.') {
+        let low = raw.trim_matches(|c: char| c == '.' || c == '-').to_lowercase();
+        if low.chars().count() < 4 || low.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if matches!(
+            low.as_str(),
+            "markdown" | "rollout_summaries" | "projects" | "global" | "deleted" | "modified" | "added" | "this" | "that" | "with" | "from" | "when" | "have" | "been" | "will" | "into" | "only" | "must" | "should" | "using"
+        ) {
+            continue;
+        }
+        if seen.insert(low.clone()) {
+            out.push(low);
+            if out.len() >= 48 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Builds a compact `MEMORY.md` context for Gateway Scoped Patch Phase 2:
+/// - Falls back to the full `MEMORY.md` when small (`<= threshold_bytes`), oversized
+///   (`> max_memory_bytes`, needing compaction), empty diff (reconciliation), or `< 3` groups.
+/// - Otherwise emits a compact Task Group Index (TOC + byte sizes + cited rollouts) and expands
+///   only diff-relevant task groups up to `max_context_bytes`, slashing Phase 2 input tokens while
+///   `apply_memory_md_patches` preserves all untouched groups on disk verbatim.
+pub fn build_selective_memory_context(
+    memory_md: &str,
+    diff_text: &str,
+    max_memory_bytes: usize,
+    threshold_bytes: usize,
+    max_context_bytes: usize,
+) -> SelectiveMemoryContext {
+    let trimmed = memory_md.trim();
+    if trimmed.is_empty() {
+        return SelectiveMemoryContext {
+            rendered: "### Existing `MEMORY.md`\n```markdown\n(missing)\n```\n".to_string(),
+            selective: false,
+            total_groups: 0,
+            included_groups: 0,
+        };
+    }
+
+    let (_, sections) = parse_task_group_sections(memory_md);
+    let total_groups = sections.len();
+    if memory_md.len() <= threshold_bytes
+        || memory_md.len() > max_memory_bytes
+        || diff_text.trim().is_empty()
+        || total_groups < 3
+    {
+        return SelectiveMemoryContext {
+            rendered: format!(
+                "### Existing `MEMORY.md`\n```markdown\n{}\n```\n",
+                memory_md.trim_end()
+            ),
+            selective: false,
+            total_groups,
+            included_groups: total_groups,
+        };
+    }
+
+    let diff_lower = diff_text.to_lowercase();
+    let diff_terms = extract_diff_terms(diff_text);
+    let mut scored: Vec<(usize, usize)> = sections
+        .iter()
+        .enumerate()
+        .map(|(idx, sec)| {
+            let mut score = 0usize;
+            for cited in extract_cited_rollout_filenames(sec.content) {
+                if diff_lower.contains(&cited.to_lowercase()) {
+                    score += 20;
+                }
+            }
+            let head_low = sec.heading.to_lowercase();
+            let body_low = sec.content.to_lowercase();
+            for term in &diff_terms {
+                if head_low.contains(term) {
+                    score += 3;
+                } else if body_low.contains(term) {
+                    score += 1;
+                }
+            }
+            (idx, score)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut chosen_indices: Vec<usize> = Vec::new();
+    let mut used_bytes = 0usize;
+    for &(idx, score) in &scored {
+        let sec = &sections[idx];
+        let must_take_seed = chosen_indices.is_empty();
+        // Require a real signal (cited rollout match +20, heading match +3, or >= 2 body terms)
+        // before expanding additional groups so one accidental common word doesn't bloat context.
+        if score < 2 && !must_take_seed {
+            break;
+        }
+        if !must_take_seed && used_bytes + sec.bytes > max_context_bytes {
+            continue;
+        }
+        chosen_indices.push(idx);
+        used_bytes += sec.bytes;
+        if used_bytes >= max_context_bytes {
+            break;
+        }
+    }
+    chosen_indices.sort_unstable();
+
+    // If almost every group was selected anyway, just emit the full document cleanly.
+    if chosen_indices.len() >= total_groups {
+        return SelectiveMemoryContext {
+            rendered: format!(
+                "### Existing `MEMORY.md`\n```markdown\n{}\n```\n",
+                memory_md.trim_end()
+            ),
+            selective: false,
+            total_groups,
+            included_groups: total_groups,
+        };
+    }
+
+    let mut out = format!(
+        "### Existing `MEMORY.md` (Selective Context: {}/{total_groups} task groups expanded; untouched groups stay preserved verbatim on disk — do NOT emit `memory_full_replacement`)\n\
+         #### Task Group Index ({} / {max_memory_bytes} bytes)\n",
+        chosen_indices.len(),
+        memory_md.len(),
+    );
+    for (idx, sec) in sections.iter().enumerate() {
+        let mut cited: Vec<String> = extract_cited_rollout_filenames(sec.content)
+            .into_iter()
+            .collect();
+        cited.sort();
+        let mark = if chosen_indices.contains(&idx) { "expanded" } else { "preserved" };
+        if cited.is_empty() {
+            out.push_str(&format!("- `# Task Group: {}` ({} bytes, {mark})\n", sec.heading, sec.bytes));
+        } else {
+            out.push_str(&format!(
+                "- `# Task Group: {}` ({} bytes, {mark}, cites: {})\n",
+                sec.heading,
+                sec.bytes,
+                cited.join(", ")
+            ));
+        }
+    }
+    out.push_str("\n#### Expanded Relevant Task Groups\n```markdown\n");
+    for (pos, &idx) in chosen_indices.iter().enumerate() {
+        if pos > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(sections[idx].content);
+    }
+    out.push_str("\n```\n");
+
+    SelectiveMemoryContext {
+        rendered: out,
+        selective: true,
+        total_groups,
+        included_groups: chosen_indices.len(),
+    }
 }
 
 /// Applies a sequence of [`MemoryPatchOp`] mutations to `existing` `MEMORY.md` content
@@ -718,7 +966,8 @@ Done {trailing}."#;
                 "memory_summary",
                 "memory_patches",
                 "memory_full_replacement",
-                "no_changes"
+                "no_changes",
+                "superseded_topics"
             ])
         );
         let variants = schema["properties"]["memory_patches"]["items"]["anyOf"]
@@ -731,5 +980,36 @@ Done {trailing}."#;
             let req = v["required"].as_array().unwrap();
             assert_eq!(props.len(), req.len());
         }
+    }
+
+    #[test]
+    fn selective_memory_context_expands_only_diff_relevant_groups_and_shrinks_prompt() {
+        let mut doc = String::new();
+        for i in 0..8 {
+            let topic = if i == 3 { "CUDA Driver Upgrade" } else { "Unrelated Module" };
+            let detail = if i == 3 {
+                "Notes on CUDA driver 570 and rollout_summaries/2026-12-23_cuda-ab12.md. "
+            } else {
+                "Stable legacy notes on networking and telemetry buffers. "
+            };
+            doc.push_str(&format!(
+                "# Task Group: {topic} #{i}\n\n{}\n\n",
+                detail.repeat(18)
+            ));
+        }
+        assert!(doc.len() > 4096);
+        let diff = "+ A `projects/demo/rollout_summaries/2026-12-23_cuda-ab12.md`\nUpgraded CUDA driver 570\n";
+        let ctx = build_selective_memory_context(&doc, diff, 32 * 1024, 4096, 4096);
+        assert!(ctx.selective);
+        assert_eq!(ctx.total_groups, 8);
+        assert!(ctx.included_groups < ctx.total_groups);
+        assert!(ctx.rendered.contains("CUDA Driver Upgrade #3"));
+        assert!(ctx.rendered.contains("preserved"));
+        assert!(ctx.rendered.len() < doc.len() / 2, "expected >50% shrink: {} vs {}", ctx.rendered.len(), doc.len());
+
+        // Oversized handbook (> max_memory_bytes) falls back to full content for compaction.
+        let full_compact = build_selective_memory_context(&doc, diff, 1024, 4096, 4096);
+        assert!(!full_compact.selective);
+        assert_eq!(full_compact.included_groups, 8);
     }
 }

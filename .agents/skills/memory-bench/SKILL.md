@@ -36,7 +36,7 @@ cargo --config "$CFG" build --offline --release -p memory-bench
   --out-jsonl ~/.cache/agy-memory-bench/reports/history.jsonl
 ```
 
-Covers Layer 1 deterministic eviction replay, Layer 2 real `SessionStart` hook latency & budget tokens, Layer 3 recall / `Contamination@5` / abstention across `hot-markdown-scan`, `all-markdown-scan`, `engram-fts5-direct` (with & without `topic_key` upsert), `engram-mcp-warm`, and `engram-cli-cold`, plus Layer 4 `1k/10k` scale sweep and Layer 5 offline token ledger.
+Covers Layer 1 deterministic eviction replay (`codex-native` vs `agy-memory` vs `agy-memory-cited` 90d/365d citation retention), Layer 2 isolated `Ctx::for_home` `SessionStart` hook latency, summary token caps & `MEMORY.md` byte caps, Layer 3 recall / `Contamination@5` (over conflict queries with `stale_ids`, `n/a` when absent) / abstention (`n/a` when no negative queries) across `hot-markdown-scan`, `all-markdown-scan`, `engram-fts5-direct` (with & without scoped `topic_key` upsert), `engram-mcp-warm`, and `engram-cli-cold` (with dynamic per-category & per-language breakdowns), plus Layer 4 `1k/10k` Engram scale latency & recall-stability sweep and Layer 5 symmetric offline token ledger.
 
 ## 3. Fetch & Convert Mainstream Industry Datasets
 
@@ -61,7 +61,7 @@ Outputs per dataset land at:
 - `~/.cache/agy-memory-bench/<name>/records.jsonl`
 - `~/.cache/agy-memory-bench/<name>/queries.jsonl`
 
-If a Parquet / Hugging Face dataset requires optional Python packages (`datasets`, `pyarrow`, `huggingface_hub`), the script prints the exact `pip install` command instead of failing opaquely.
+If a Parquet / Hugging Face dataset requires optional Python packages (`huggingface_hub`, `pyarrow`), the script prints the exact `pip install` command instead of failing opaquely. For `recall-eval`, pass `--max-distractors 0` to keep all distractor sessions (default `120` per subset).
 
 ## 4. Evaluate an External Dataset
 
@@ -87,7 +87,7 @@ NAME=locomo
 
 Compare the new run against the previous baseline in `history.jsonl` across **all 4 axes** so no single metric games the others:
 1. **Quality**: `hit@5` and `mrr` do not drop; `abstention_acc` does not regress.
-2. **Staleness**: `contam@5` does not increase (`topic_key` upsert must stay near `0%` on conflict chains).
+2. **Staleness**: `contam@5` (computed strictly over positive queries with non-empty `stale_ids`; `n/a` if none) does not increase — `updated_conflict` (shared `topic_key`) must stay at `0%`, while `implicit_invalidation` intentionally uses distinct `topic_key`s to expose lexical-only contamination honestly.
 3. **Tokens**: `session_start_tok` stays under caps (`global <= 1000`, `project <= 1500`); `q_tok_p50` / `q_tok_p95` do not inflate; `consol_total` is reported as `estimated_offline` unless measured via live gateway `GatewayTokenUsage`.
 4. **Latency**: `ss_ms_p95`, `engram-fts5-direct p95`, and `engram-mcp-warm p95` stay flat across `1k -> 10k` (avoid comparing in-memory linear scans as if they were 10k disk files).
 

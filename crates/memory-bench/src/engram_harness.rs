@@ -10,16 +10,66 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use agy_memory_cli::engram::EngramReader;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use codex_memory_core::redact::estimate_tokens;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::dataset::BenchRecord;
+use crate::dataset::{BenchRecord, GLOBAL_SCOPE};
 
 pub const DEFAULT_ENGRAM_BIN: &str = "/usr/local/bin/engram";
+/// Max preview chars per search hit for direct FTS5 / lexical backends so reply token counts
+/// match compact preview semantics (`engram mem_search`) rather than dumping full 24 KB transcripts.
+pub const PREVIEW_SNIPPET_CHARS: usize = 300;
+
+/// Uniform return type for all search backends (replaces raw 3-tuples).
+#[derive(Debug, Clone)]
+pub struct SearchOutcome {
+    pub ids: Vec<String>,
+    pub reply_tokens: usize,
+    pub latency_ms: f64,
+}
+
+pub fn compact_snippet(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn engram_command(engram_bin: &Path, data_dir: &Path) -> Command {
+    let mut cmd = Command::new(engram_bin);
+    cmd.env("ENGRAM_DATA_DIR", data_dir)
+        .env("ENGRAM_NO_UPDATE_CHECK", "1");
+    cmd
+}
+
+fn resolve_row_id(id_map: &HashMap<i64, String>, obs_id: i64) -> String {
+    id_map
+        .get(&obs_id)
+        .cloned()
+        .unwrap_or_else(|| format!("filler-{obs_id}"))
+}
 
 pub struct IsolatedEngramDb {
     _tmp: TempDir,
@@ -27,19 +77,24 @@ pub struct IsolatedEngramDb {
     pub engram_bin: PathBuf,
     pub total_rows: usize,
     pub id_map: HashMap<i64, String>,
+    ref_now_sql: String,
+    reader: EngramReader,
     read_conn: Connection,
 }
 
 impl IsolatedEngramDb {
     /// Creates an isolated temp Engram database initialized by `engram save`, then
-    /// bulk-inserts `records` (optionally deduplicating by `topic_key`, matching
-    /// `agy-memory`'s real upsert flow) plus synthetic filler rows up to `target_rows`.
+    /// bulk-inserts `records` (optionally deduplicating by `(project, scope, topic_key)`,
+    /// matching Engram's scoped topic upsert semantics) plus realistic filler rows up to
+    /// `target_rows` (with 50% assigned to `filler_project` so scale sweeps stress the
+    /// active project's index rather than skipping all filler rows).
     pub fn build(
         engram_bin: &Path,
         records: &[BenchRecord],
         now: DateTime<Utc>,
         upsert_by_topic: bool,
         target_rows: usize,
+        filler_project: &str,
     ) -> Result<Self> {
         let tmp = TempDir::new().context("create temp dir for isolated engram db")?;
         let data_dir = tmp.path().join("engram-data");
@@ -47,7 +102,7 @@ impl IsolatedEngramDb {
         let db_path = data_dir.join("engram.db");
 
         // Bootstrap the exact production schema and triggers via the real `engram` binary.
-        let init_out = Command::new(engram_bin)
+        let init_out = engram_command(engram_bin, &data_dir)
             .args([
                 "save",
                 "bootstrap",
@@ -59,8 +114,6 @@ impl IsolatedEngramDb {
                 "--topic",
                 "bench/init",
             ])
-            .env("ENGRAM_DATA_DIR", &data_dir)
-            .env("ENGRAM_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::null())
             .output()
             .with_context(|| format!("spawn {} save for schema init", engram_bin.display()))?;
@@ -82,10 +135,15 @@ impl IsolatedEngramDb {
         conn.execute("DELETE FROM observations", [])?;
 
         let effective_records: Vec<&BenchRecord> = if upsert_by_topic {
-            // Keep the newest record per `topic_key`, matching Engram's topic upsert semantics.
-            let mut best: HashMap<&str, &BenchRecord> = HashMap::new();
+            // Keep the newest record per `(engram_project, engram_scope, topic_key)`.
+            let mut best: HashMap<(&str, &str, &str), &BenchRecord> = HashMap::new();
             for r in records {
-                best.entry(r.topic_key.as_str())
+                let key = (
+                    r.engram_project.as_str(),
+                    r.engram_scope.as_str(),
+                    r.topic_key.as_str(),
+                );
+                best.entry(key)
                     .and_modify(|cur| {
                         if r.age_days < cur.age_days {
                             *cur = r;
@@ -129,36 +187,47 @@ impl IsolatedEngramDb {
             let existing = effective_records.len();
             if target_rows > existing {
                 let ts = now.format("%Y-%m-%d %H:%M:%S").to_string();
+                let active_proj = if filler_project.trim().is_empty() {
+                    "feed-model"
+                } else {
+                    filler_project
+                };
                 let filler_n = target_rows - existing;
                 for i in 0..filler_n {
+                    // 50% of filler rows populate the active `filler_project` with varied
+                    // vocabulary so FTS5 posting lists and project filters genuinely scale.
                     let (proj, title, content) = match i % 4 {
                         0 => (
-                            "other-service",
-                            format!("Background telemetry sweep #{i}"),
+                            active_proj,
+                            format!("Pipeline worker checkpoint log #{i}"),
                             format!(
-                                "Routine metric scrape adjustment batch {i} for auxiliary collector pipeline; latency steady at {} ms.",
+                                "Recorded epoch {i} telemetry snapshot on node-{} with queue latency {} ms and config checksum verified.",
+                                i % 64,
                                 10 + (i % 40)
                             ),
                         ),
                         1 => (
-                            "feed-model",
-                            format!("Historical training checkpoint log #{i}"),
+                            active_proj,
+                            format!("Routine build and session trace #{i}"),
                             format!(
-                                "Completed synthetic epoch {i} gradient checkpoint export and verified shard checksum without changing hyperparameters."
+                                "Archived incremental artifact {i} for branch release-{}; cache hit rate {}% with zero regression.",
+                                i % 16,
+                                70 + (i % 29)
                             ),
                         ),
                         2 => (
-                            "edge-infer",
-                            format!("Device thermal throttling sample #{i}"),
+                            "other-service",
+                            format!("Auxiliary collector scrape #{i}"),
                             format!(
-                                "Recorded SoC temperature trace #{i} on lab board; fan curve kept ambient delta within nominal range."
+                                "Background metric sweep #{i} for collector shard {} completed within nominal budget.",
+                                i % 32
                             ),
                         ),
                         _ => (
                             "docs-site",
-                            format!("Documentation copyedit note #{i}"),
+                            format!("Handbook formatting revision #{i}"),
                             format!(
-                                "Fixed minor typo and table alignment in internal handbook revision #{i}; no behavior change."
+                                "Normalized table alignment and heading anchors in documentation revision #{i}."
                             ),
                         ),
                     };
@@ -187,6 +256,9 @@ impl IsolatedEngramDb {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         read_conn.busy_timeout(Duration::from_millis(2000))?;
+        let reader = EngramReader::open(&db_path)?
+            .context("open production EngramReader on isolated benchmark db")?;
+        let ref_now_sql = now.format("%Y-%m-%d %H:%M:%S").to_string();
 
         Ok(Self {
             _tmp: tmp,
@@ -194,68 +266,106 @@ impl IsolatedEngramDb {
             engram_bin: engram_bin.to_path_buf(),
             total_rows,
             id_map,
+            ref_now_sql,
+            reader,
             read_conn,
         })
     }
 
-    /// Pure SQLite trigram FTS5 query floor (scoped to `project` + `personal`/`global` scope).
+    fn collect_rows(
+        &self,
+        mut rows: rusqlite::Rows<'_>,
+    ) -> Result<Vec<(String, String, String)>> {
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let title: String = row.get(1)?;
+            let content: String = row.get(2)?;
+            out.push((resolve_row_id(&self.id_map, id), title, content));
+        }
+        Ok(out)
+    }
+
+    fn fetch_ranked_rows(&self, obs_ids: &[i64]) -> Result<Vec<(String, String, String)>> {
+        let mut out = Vec::with_capacity(obs_ids.len());
+        let mut stmt = self
+            .read_conn
+            .prepare_cached("SELECT title, content FROM observations WHERE id = ?1")?;
+        for &obs_id in obs_ids {
+            if let Ok((title, content)) =
+                stmt.query_row(params![obs_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                out.push((resolve_row_id(&self.id_map, obs_id), title, content));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Production SQLite trigram FTS5 query floor delegating directly to
+    /// `agy_memory_cli::engram::EngramReader::search_fts_with_options` (tiered AND -> Quorum-2 ->
+    /// high-specificity identifier OR fallback + recency/pinned-weighted BM25). Falls back to
+    /// per-token `LIKE` when any token has `< 3` Unicode chars.
     pub fn search_fts5_direct(
         &self,
         query: &str,
         engram_project: &str,
         limit: usize,
-    ) -> Result<(Vec<String>, usize, f64)> {
+    ) -> Result<SearchOutcome> {
         let start = Instant::now();
-        let mut rows_out: Vec<(String, String, String)> = Vec::new();
-        if query.chars().count() < 3 {
-            // SQLite trigram FTS5 requires >= 3 characters per token; fall back to LIKE for short CJK/ASCII terms.
-            let like = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
-            let mut stmt = self.read_conn.prepare_cached(
-                "SELECT id, title, content
-                 FROM observations
-                 WHERE deleted_at IS NULL
-                   AND (project = ?2 OR scope = 'personal' OR project = 'global')
-                   AND (title LIKE ?1 ESCAPE '\\' OR content LIKE ?1 ESCAPE '\\')
-                 ORDER BY updated_at DESC, id DESC
-                 LIMIT ?3",
-            )?;
-            let mut rows = stmt.query(params![like, engram_project, limit as i64])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let title: String = row.get(1)?;
-                let content: String = row.get(2)?;
-                let mapped = self
-                    .id_map
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("filler-{id}"));
-                rows_out.push((mapped, title, content));
-            }
-        } else {
-            let escaped = format!("\"{}\"", query.replace('"', "\"\""));
-            let mut stmt = self.read_conn.prepare_cached(
-                "SELECT o.id, o.title, o.content
-                 FROM observations_fts f
-                 JOIN observations o ON o.id = f.rowid
-                 WHERE observations_fts MATCH ?1
-                   AND o.deleted_at IS NULL
-                   AND (o.project = ?2 OR o.scope = 'personal' OR o.project = 'global')
-                 ORDER BY bm25(observations_fts)
-                 LIMIT ?3",
-            )?;
-            let mut rows = stmt.query(params![escaped, engram_project, limit as i64])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let title: String = row.get(1)?;
-                let content: String = row.get(2)?;
-                let mapped = self
-                    .id_map
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("filler-{id}"));
-                rows_out.push((mapped, title, content));
-            }
+        let tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
+        if tokens.is_empty() {
+            return Ok(SearchOutcome {
+                ids: Vec::new(),
+                reply_tokens: 0,
+                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
         }
+
+        let rows_out = if let Some((_, obs_ids)) = self.reader.search_fts_with_options(
+            query,
+            Some(engram_project),
+            None,
+            false,
+            false,
+            limit,
+            0,
+            true,
+            false,
+            Some(&self.ref_now_sql),
+        )? {
+            self.fetch_ranked_rows(&obs_ids)?
+        } else {
+            let is_global = engram_project.eq_ignore_ascii_case(GLOBAL_SCOPE);
+            let mut sql_params: Vec<SqlValue> = Vec::new();
+            let mut filters = vec!["o.deleted_at IS NULL".to_string()];
+            if is_global {
+                filters.push("(LOWER(o.project) = 'global' OR LOWER(o.scope) = 'personal')".to_string());
+            } else {
+                sql_params.push(SqlValue::Text(engram_project.to_lowercase()));
+                filters.push(format!("LOWER(o.project) = ?{}", sql_params.len()));
+            }
+            for tok in &tokens {
+                sql_params.push(SqlValue::Text(format!("%{}%", escape_like(tok))));
+                let idx = sql_params.len();
+                filters.push(format!(
+                    "(o.title LIKE ?{idx} ESCAPE '\\' OR o.content LIKE ?{idx} ESCAPE '\\')"
+                ));
+            }
+            sql_params.push(SqlValue::Integer(limit as i64));
+            let limit_idx = sql_params.len();
+            let sql = format!(
+                "SELECT o.id, o.title, o.content \
+                 FROM observations o \
+                 WHERE {} \
+                 ORDER BY o.updated_at DESC, o.id DESC \
+                 LIMIT ?{limit_idx}",
+                filters.join(" AND ")
+            );
+            let mut stmt = self.read_conn.prepare(&sql)?;
+            let rows = stmt.query(params_from_iter(sql_params.iter()))?;
+            self.collect_rows(rows)?
+        };
+
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         let mut rendered = String::new();
         let mut ids = Vec::with_capacity(rows_out.len());
@@ -263,15 +373,19 @@ impl IsolatedEngramDb {
             ids.push(id);
             rendered.push_str(&title);
             rendered.push('\n');
-            rendered.push_str(&content);
+            rendered.push_str(&compact_snippet(&content, PREVIEW_SNIPPET_CHARS));
             rendered.push('\n');
         }
-        let tokens = if rendered.is_empty() {
+        let reply_tokens = if rendered.is_empty() {
             0
         } else {
             estimate_tokens(&rendered)
         };
-        Ok((ids, tokens, elapsed_ms))
+        Ok(SearchOutcome {
+            ids,
+            reply_tokens,
+            latency_ms: elapsed_ms,
+        })
     }
 
     /// Cold-start `engram search` CLI invocation (measures process spawn + DB open + query).
@@ -280,9 +394,9 @@ impl IsolatedEngramDb {
         query: &str,
         engram_project: &str,
         limit: usize,
-    ) -> Result<(Vec<String>, usize, f64)> {
+    ) -> Result<SearchOutcome> {
         let start = Instant::now();
-        let out = Command::new(&self.engram_bin)
+        let out = engram_command(&self.engram_bin, &self.data_dir)
             .args([
                 "search",
                 query,
@@ -291,8 +405,6 @@ impl IsolatedEngramDb {
                 "--limit",
                 &limit.to_string(),
             ])
-            .env("ENGRAM_DATA_DIR", &self.data_dir)
-            .env("ENGRAM_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::null())
             .output()
             .with_context(|| format!("spawn {} search", self.engram_bin.display()))?;
@@ -315,21 +427,20 @@ impl IsolatedEngramDb {
                     .take_while(|c| c.is_ascii_digit())
                     .collect();
                 if let Ok(obs_id) = digits.parse::<i64>() {
-                    ids.push(
-                        self.id_map
-                            .get(&obs_id)
-                            .cloned()
-                            .unwrap_or_else(|| format!("filler-{obs_id}")),
-                    );
+                    ids.push(resolve_row_id(&self.id_map, obs_id));
                 }
             }
         }
-        let tokens = if stdout.trim().is_empty() {
+        let reply_tokens = if stdout.trim().is_empty() {
             0
         } else {
             estimate_tokens(&stdout)
         };
-        Ok((ids, tokens, elapsed_ms))
+        Ok(SearchOutcome {
+            ids,
+            reply_tokens,
+            latency_ms: elapsed_ms,
+        })
     }
 
     pub fn spawn_warm_mcp(&self) -> Result<WarmEngramMcp> {
@@ -352,10 +463,8 @@ impl WarmEngramMcp {
         data_dir: &Path,
         id_map: &HashMap<i64, String>,
     ) -> Result<Self> {
-        let mut child = Command::new(engram_bin)
+        let mut child = engram_command(engram_bin, data_dir)
             .args(["mcp", "--tools=agent"])
-            .env("ENGRAM_DATA_DIR", data_dir)
-            .env("ENGRAM_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -414,7 +523,7 @@ impl WarmEngramMcp {
         query: &str,
         engram_project: &str,
         limit: usize,
-    ) -> Result<(Vec<String>, usize, f64)> {
+    ) -> Result<SearchOutcome> {
         let id = self.alloc_id();
         let req = json!({
             "jsonrpc": "2.0",
@@ -436,7 +545,7 @@ impl WarmEngramMcp {
             .pointer("/result/content/0/text")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let tokens = if text.is_empty() {
+        let reply_tokens = if text.is_empty() {
             0
         } else {
             estimate_tokens(text)
@@ -447,16 +556,15 @@ impl WarmEngramMcp {
         {
             for item in results {
                 if let Some(obs_id) = item.get("id").and_then(Value::as_i64) {
-                    ids.push(
-                        self.id_map
-                            .get(&obs_id)
-                            .cloned()
-                            .unwrap_or_else(|| format!("filler-{obs_id}")),
-                    );
+                    ids.push(resolve_row_id(&self.id_map, obs_id));
                 }
             }
         }
-        Ok((ids, tokens, elapsed_ms))
+        Ok(SearchOutcome {
+            ids,
+            reply_tokens,
+            latency_ms: elapsed_ms,
+        })
     }
 }
 

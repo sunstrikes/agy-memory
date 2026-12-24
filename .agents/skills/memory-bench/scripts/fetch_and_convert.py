@@ -16,16 +16,7 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
-
-ALL_DATASETS = [
-    "recall-eval",
-    "longmemeval",
-    "memory-agent-bench",
-    "locomo",
-    "stale",
-    "membench",
-]
+from typing import Any, Callable
 
 LOCOMO_RAW_URL = (
     "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json"
@@ -46,6 +37,10 @@ STOPWORDS = {
     "time", "session", "conversation", "user", "assistant", "say", "said",
 }
 
+ZH_STOP_PATTERN = re.compile(
+    r"(请问|什么|怎么|如何|为什么|哪个|哪些|是否|多少|时候|之前|上次|记得|提到|关于|以及|或者|但是|如果|因为|所以|我们|你们|他们|这个|那个|这些|那些|的|了|吗|呢|吧|啊|在|是|有|和|与|把|被|给|对|中)"
+)
+
 
 def slugify(text: str, max_len: int = 48) -> str:
     s = re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")
@@ -56,24 +51,50 @@ def short_hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()[:8]
 
 
+def extract_keywords(question: str, max_terms: int = 3) -> list[str]:
+    """Extract 2-3 distinctive ASCII/identifier or CJK keyword terms for lexical FTS5."""
+    q = " ".join(question.split()).strip()
+    if not q:
+        return []
+    raw_terms: list[str] = []
+    # 1) Technical identifiers & ASCII words (>= 3 chars).
+    for tok in re.findall(r"[A-Za-z0-9_./:-]{3,}", q):
+        cleaned = tok.strip(".,?!;:'\"()[]{}")
+        low = cleaned.lower()
+        if len(low) >= 3 and low not in STOPWORDS:
+            raw_terms.append(cleaned)
+    # 2) CJK runs split on common question particles/stopwords so a full clause isn't kept as 1 token.
+    for span in re.findall(r"[\u4e00-\u9fff]{2,}", q):
+        for seg in ZH_STOP_PATTERN.split(span):
+            seg = seg.strip()
+            if len(seg) >= 2 and not ZH_STOP_PATTERN.fullmatch(seg):
+                # Cap overly long unbroken CJK fragments to a compact 6-char phrase.
+                raw_terms.append(seg[:6])
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for term in raw_terms:
+        low = term.lower()
+        if low not in seen:
+            seen.add(low)
+            deduped.append(term)
+    if not deduped:
+        return []
+
+    def score(t: str) -> tuple[int, int, int]:
+        has_ident = int(any(c.isdigit() or c in "_./-:" for c in t))
+        is_cjk = int(any("\u4e00" <= c <= "\u9fff" for c in t))
+        return (-has_ident, -is_cjk, -len(t))
+
+    return sorted(deduped, key=score)[:max_terms]
+
+
 def extract_query(question: str, mode: str) -> str:
     q = " ".join(question.split()).strip()
     if mode == "raw" or len(q) <= 24:
         return q
-    # Keep quoted tokens and distinctive content words/identifiers (helps trigram FTS5 floor).
-    tokens = re.findall(r"[A-Za-z0-9_./:-]{3,}|[\u4e00-\u9fff]{2,}", q)
-    kept: list[str] = []
-    for tok in tokens:
-        low = tok.lower().strip(".,?!;:'\"()[]{}")
-        if not low or low in STOPWORDS:
-            continue
-        if low not in {k.lower() for k in kept}:
-            kept.append(tok.strip(".,?!;:'\"()[]{}"))
-    if not kept:
-        return q
-    # Pick the longest/most specific term first (matches Engram FTS5 exact-phrase/trigram well).
-    kept_sorted = sorted(kept, key=lambda t: (-int(any(c.isdigit() or c in "_./-:" for c in t)), -len(t)))
-    return kept_sorted[0]
+    terms = extract_keywords(q, max_terms=3)
+    return " ".join(terms) if terms else q
 
 
 def make_record(
@@ -88,6 +109,7 @@ def make_record(
     tag: str = "external",
     usage_count: int = 1,
     pinned: bool = False,
+    cited_in_handbook: bool = False,
     needed_in_future: bool = True,
     superseded: bool = False,
 ) -> dict[str, Any]:
@@ -105,6 +127,7 @@ def make_record(
         "last_used_days_ago": max(1, int(age_days)),
         "usage_count": usage_count,
         "pinned": pinned,
+        "cited_in_handbook": cited_in_handbook,
         "needed_in_future": needed_in_future,
         "superseded": superseded,
         "is_global_pref": False,
@@ -178,26 +201,53 @@ def require_pyarrow_parquet() -> Any:
 
 
 def read_hf_snapshot(repo_id: str, cache_dir: Path, hf_endpoint: str, patterns: list[str]) -> Path:
+    raw_dir = cache_dir / "raw"
+    # Reuse already-cached local snapshot offline when parquet/jsonl/json files exist.
+    if raw_dir.is_dir() and any(
+        raw_dir.rglob(ext) for ext in ("*.parquet", "*.jsonl", "*.json")
+    ):
+        for ext in ("*.parquet", "*.jsonl", "*.json"):
+            if next(raw_dir.rglob(ext), None) is not None:
+                return raw_dir
     hf = require_hf_hub()
     return Path(
         hf.snapshot_download(
             repo_id=repo_id,
             repo_type="dataset",
-            local_dir=str(cache_dir / "raw"),
+            local_dir=str(raw_dir),
             allow_patterns=patterns,
             endpoint=hf_endpoint,
         )
     )
 
 
-def convert_locomo(out_dir: Path, limit: int, query_mode: str, dry_run: bool) -> dict[str, Any]:
+def _scaled_recent_age(index: int, total: int, max_days: int = 24) -> int:
+    """Monotonic recency inside the active 30d window so QA benchmarks without real
+    retention timestamps don't suffer arbitrary modulo-90 drops in `codex-native`."""
+    if total <= 1:
+        return 1
+    frac = 1.0 - (index / max(total - 1, 1))
+    return max(1, int(round(1 + frac * (max_days - 1))))
+
+
+def convert_locomo(out_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
     raw_path = out_dir / "raw" / "locomo10.json"
-    if dry_run:
+    if args.dry_run:
         return {"dataset": "locomo", "url": LOCOMO_RAW_URL, "out_dir": str(out_dir)}
     download_file(LOCOMO_RAW_URL, raw_path)
     data = json.loads(raw_path.read_text(encoding="utf-8"))
     records: list[dict[str, Any]] = []
     queries: list[dict[str, Any]] = []
+
+    # Official LoCoMo taxonomy (`snap-research/locomo`):
+    # 1 = multi-hop, 2 = temporal, 3 = open-domain, 4 = single-hop, 5 = adversarial (abstention).
+    cat_map = {
+        1: "multi_hop",
+        2: "temporal",
+        3: "open_domain",
+        4: "single_hop",
+        5: "negative_abstention",
+    }
 
     for conv_idx, item in enumerate(data):
         conv_id = str(item.get("sample_id") or f"c{conv_idx}")
@@ -233,19 +283,12 @@ def convert_locomo(out_dir: Path, limit: int, query_mode: str, dry_run: bool) ->
             )
 
         for qa_idx, qa in enumerate(item.get("qa") or []):
-            if limit > 0 and len(queries) >= limit:
+            if args.limit > 0 and len(queries) >= args.limit:
                 break
             cat_num = qa.get("category")
             is_neg = cat_num == 5 or (
                 not qa.get("answer") and bool(qa.get("adversarial_answer"))
             )
-            cat_map = {
-                1: "single_hop",
-                2: "temporal",
-                3: "open_domain",
-                4: "multi_hop",
-                5: "negative_abstention",
-            }
             cat = cat_map.get(cat_num, "decision")
             gold_ids: list[str] = []
             for ev in qa.get("evidence") or []:
@@ -263,12 +306,12 @@ def convert_locomo(out_dir: Path, limit: int, query_mode: str, dry_run: bool) ->
                     cat,
                     "en",
                     "locomo",
-                    extract_query(q_text, query_mode),
+                    extract_query(q_text, args.query_mode),
                     [] if is_neg else gold_ids,
                     is_negative=is_neg,
                 )
             )
-        if limit > 0 and len(queries) >= limit:
+        if args.limit > 0 and len(queries) >= args.limit:
             break
 
     write_jsonl(out_dir / "records.jsonl", records)
@@ -276,17 +319,15 @@ def convert_locomo(out_dir: Path, limit: int, query_mode: str, dry_run: bool) ->
     return {"dataset": "locomo", "records": len(records), "queries": len(queries), "out_dir": str(out_dir)}
 
 
-def convert_longmemeval(
-    out_dir: Path, limit: int, query_mode: str, hf_endpoint: str, dry_run: bool
-) -> dict[str, Any]:
-    url = f"{hf_endpoint.rstrip('/')}/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/{LONGMEMEVAL_REL}"
+def convert_longmemeval(out_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
+    url = f"{args.hf_endpoint.rstrip('/')}/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/{LONGMEMEVAL_REL}"
     raw_path = out_dir / "raw" / LONGMEMEVAL_REL
-    if dry_run:
+    if args.dry_run:
         return {"dataset": "longmemeval", "url": url, "out_dir": str(out_dir)}
     download_file(url, raw_path)
     items = json.loads(raw_path.read_text(encoding="utf-8"))
-    if limit > 0:
-        items = items[:limit]
+    if args.limit > 0:
+        items = items[: args.limit]
 
     records: list[dict[str, Any]] = []
     seen_recs: set[str] = set()
@@ -297,34 +338,45 @@ def convert_longmemeval(
         qtype = str(item.get("question_type") or "extraction")
         is_abs = qid.endswith("_abs") or "abstention" in qtype.lower()
         q_text = str(item.get("question") or "").strip()
-        ans_sids = [str(s) for s in (item.get("answer_session_ids") or [])]
+        ans_sids = {str(s) for s in (item.get("answer_session_ids") or [])}
         haystack_ids = [str(s) for s in (item.get("haystack_session_ids") or [])]
         haystack_sessions = item.get("haystack_sessions") or []
 
+        # Locate the latest answer session index so only *older* non-answer sessions
+        # (`s_idx < max_gold_idx`) can be marked as superseded `stale_ids`.
+        gold_indices = [
+            s_idx
+            for s_idx in range(len(haystack_sessions))
+            if (haystack_ids[s_idx] if s_idx < len(haystack_ids) else f"s{s_idx}") in ans_sids
+        ]
+        max_gold_idx = max(gold_indices) if gold_indices else -1
+
         gold_ids: list[str] = []
         stale_ids: list[str] = []
-        q_kw = extract_query(q_text, "keywords").lower()
+        q_terms = [t.lower() for t in extract_keywords(q_text, max_terms=3) if len(t) >= 4]
 
         total = max(len(haystack_sessions), 1)
         for s_idx, turns in enumerate(haystack_sessions):
             sid = haystack_ids[s_idx] if s_idx < len(haystack_ids) else f"s{s_idx}"
             rid = f"lme-{qid}-{sid}"
+            lines = [
+                f"{t.get('role', 'turn')}: {str(t.get('content', '')).strip()}"
+                for t in turns
+                if isinstance(t, dict) and str(t.get("content", "")).strip()
+            ]
+            body = "\n".join(lines)
+            body_lower = body.lower()
+            is_gold = sid in ans_sids
+            is_stale = (
+                not is_gold
+                and qtype == "knowledge-update"
+                and max_gold_idx >= 0
+                and s_idx < max_gold_idx
+                and bool(q_terms)
+                and any(term in body_lower for term in q_terms)
+            )
             if rid not in seen_recs:
                 seen_recs.add(rid)
-                lines = [
-                    f"{t.get('role', 'turn')}: {str(t.get('content', '')).strip()}"
-                    for t in turns
-                    if isinstance(t, dict) and str(t.get("content", "")).strip()
-                ]
-                body = "\n".join(lines)
-                age_days = max(1, total - s_idx)
-                is_gold = sid in ans_sids
-                is_stale = (
-                    not is_gold
-                    and qtype == "knowledge-update"
-                    and len(q_kw) >= 4
-                    and q_kw in body.lower()
-                )
                 records.append(
                     make_record(
                         rid,
@@ -332,19 +384,17 @@ def convert_longmemeval(
                         f"LongMemEval {qid} session {sid}",
                         body,
                         f"longmemeval/{qid}/{sid}",
-                        age_days,
+                        _scaled_recent_age(s_idx, total, max_days=28),
                         obs_type="decision" if is_gold else "discovery",
                         tag="knowledge_update_stale" if is_stale else ("gold" if is_gold else "haystack"),
                         needed_in_future=is_gold,
                         superseded=is_stale,
                     )
                 )
-            if sid in ans_sids:
+            if is_gold:
                 gold_ids.append(rid)
-            elif qtype == "knowledge-update" and len(q_kw) >= 4:
-                text_blob = " ".join(str(t.get("content", "")) for t in turns if isinstance(t, dict)).lower()
-                if q_kw in text_blob:
-                    stale_ids.append(rid)
+            elif is_stale:
+                stale_ids.append(rid)
 
         cat = "negative_abstention" if is_abs else (
             "updated_conflict" if qtype == "knowledge-update" else qtype
@@ -355,7 +405,7 @@ def convert_longmemeval(
                 cat,
                 "en",
                 "longmemeval",
-                extract_query(q_text, query_mode),
+                extract_query(q_text, args.query_mode),
                 [] if is_abs else gold_ids,
                 stale_ids=stale_ids,
                 is_negative=is_abs,
@@ -400,19 +450,18 @@ def _flatten_recall_eval_messages(raw_messages: Any, fallback_prompt: str, max_c
     return text[:max_chars]
 
 
-def convert_recall_eval(
-    out_dir: Path, limit: int, query_mode: str, hf_endpoint: str, dry_run: bool
-) -> dict[str, Any]:
-    if dry_run:
+def convert_recall_eval(out_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
+    if args.dry_run:
         return {
             "dataset": "recall-eval",
             "repo": "huggingface/recall-eval",
+            "max_distractors": args.max_distractors,
             "out_dir": str(out_dir),
         }
     snap = read_hf_snapshot(
         "huggingface/recall-eval",
         out_dir,
-        hf_endpoint,
+        args.hf_endpoint,
         ["*.py", "*.jsonl", "*.parquet", "**/*.jsonl", "**/*.parquet"],
     )
     pq = require_pyarrow_parquet()
@@ -420,8 +469,6 @@ def convert_recall_eval(
     queries: list[dict[str, Any]] = []
     seen_recs: set[str] = set()
 
-    # Map each subset/lang parquet to its exact question file(s) so shared session IDs
-    # (e.g. sharegpt EN vs ZH) never collide.
     pairs: list[tuple[str, Path, Path, str]] = [
         ("funes-memory", snap / "funes-memory/traces.parquet", snap / "funes-memory/questions.jsonl", "en"),
         ("sharegpt-en", snap / "sharegpt/traces-en.parquet", snap / "sharegpt/questions-en.jsonl", "en"),
@@ -434,13 +481,13 @@ def convert_recall_eval(
     for subset, pfile, qfile, lang in pairs:
         if not pfile.is_file() or not qfile.is_file():
             continue
-        if limit > 0 and len(queries) >= limit:
+        if args.limit > 0 and len(queries) >= args.limit:
             break
         q_rows = [json.loads(ln) for ln in qfile.read_text(encoding="utf-8").splitlines() if ln.strip()]
         needed_sids: set[str] = set()
         subset_queries: list[dict[str, Any]] = []
         for i, obj in enumerate(q_rows):
-            if limit > 0 and len(queries) + len(subset_queries) >= limit:
+            if args.limit > 0 and len(queries) + len(subset_queries) >= args.limit:
                 break
             q_text = str(obj.get("question") or obj.get("query") or "").strip()
             if not q_text:
@@ -461,7 +508,7 @@ def convert_recall_eval(
                     cat,
                     lang,
                     "recall-eval",
-                    extract_query(q_text, query_mode),
+                    extract_query(q_text, args.query_mode),
                     [f"{subset}:{sid}" for sid in gold_sids],
                     is_negative=False,
                 )
@@ -475,17 +522,21 @@ def convert_recall_eval(
                 pfile, columns=["harness", "session_id", "prompt", "messages"]
             ).to_pylist()
         rows = loaded_parquets[pfile]
-        # Keep every gold session plus up to 120 distractor sessions per subset for fast realistic eval.
         distractors = 0
-        total = max(len(rows), 1)
-        for i, row in enumerate(rows):
+        kept_rows: list[dict[str, Any]] = []
+        for row in rows:
             sid = str(row.get("session_id") or "")
             if not sid:
                 continue
             if sid not in needed_sids:
-                if distractors >= 120:
+                if args.max_distractors > 0 and distractors >= args.max_distractors:
                     continue
                 distractors += 1
+            kept_rows.append(row)
+
+        total = max(len(kept_rows), 1)
+        for i, row in enumerate(kept_rows):
+            sid = str(row.get("session_id") or "")
             rec_id = f"{subset}:{sid}"
             if rec_id in seen_recs:
                 continue
@@ -504,7 +555,8 @@ def convert_recall_eval(
                     title,
                     content,
                     f"recall-eval/{subset}/{short_hash(sid)}",
-                    max(1, (total - i) % 90 + 1),
+                    # Keep within active 30d window since recall-eval traces have no synthetic eviction ages.
+                    _scaled_recent_age(i, total, max_days=24),
                     obs_type="discovery",
                     tag=subset,
                     needed_in_future=(sid in needed_sids),
@@ -517,34 +569,105 @@ def convert_recall_eval(
         "dataset": "recall-eval",
         "records": len(records),
         "queries": len(queries),
+        "max_distractors": args.max_distractors,
         "raw_score_py": str(snap / "score.py") if (snap / "score.py").is_file() else None,
         "out_dir": str(out_dir),
     }
+
+
+def _extract_string_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, list):
+        out: list[str] = []
+        for item in val:
+            if isinstance(item, str) and item.strip():
+                out.append(item.strip())
+            elif isinstance(item, list):
+                out.extend(_extract_string_list(item))
+            elif isinstance(item, dict):
+                for k in ("answer", "text", "value"):
+                    if isinstance(item.get(k), str) and item[k].strip():
+                        out.append(item[k].strip())
+        return out
+    return []
+
+
+def _ground_chunks_from_answers(
+    chunks: list[str],
+    chunk_ids: list[str],
+    answers: list[str],
+    stale_answers: list[str],
+    q_terms: list[str],
+    is_conflict: bool,
+) -> tuple[list[str], list[str]]:
+    """Ground gold and stale chunk IDs from real answer/evidence strings rather than fabricating
+    `chunk_ids[-1]`. Returns `([], [])` if no chunk matches."""
+    chunks_lower = [c.lower() for c in chunks]
+    matched_gold_indices: list[int] = []
+    for ans in answers:
+        norm = " ".join(ans.lower().split())
+        if len(norm) < 2:
+            continue
+        for ci, cl in enumerate(chunks_lower):
+            if norm in cl and ci not in matched_gold_indices:
+                matched_gold_indices.append(ci)
+    if not matched_gold_indices:
+        return [], []
+
+    # On conflict splits, the latest chunk matching the current answer is authoritative.
+    if is_conflict:
+        gold_idx = max(matched_gold_indices)
+        gold_ids = [chunk_ids[gold_idx]]
+    else:
+        gold_idx = max(matched_gold_indices)
+        gold_ids = [chunk_ids[i] for i in sorted(matched_gold_indices)]
+
+    stale_ids: list[str] = []
+    if is_conflict:
+        stale_indices: set[int] = set()
+        for old_ans in stale_answers:
+            norm = " ".join(old_ans.lower().split())
+            if len(norm) < 2:
+                continue
+            for ci in range(gold_idx):
+                if norm in chunks_lower[ci]:
+                    stale_indices.add(ci)
+        # Fallback when upstream omits explicit `old_answer`: earlier chunks mentioning the
+        # query's distinctive terms (excluding the gold chunk itself).
+        if not stale_indices and q_terms:
+            for ci in range(gold_idx):
+                if any(t in chunks_lower[ci] for t in q_terms):
+                    stale_indices.add(ci)
+        stale_ids = [chunk_ids[i] for i in sorted(stale_indices)]
+
+    return gold_ids, stale_ids
 
 
 def _convert_parquet_qa_repo(
     key: str,
     repo_id: str,
     out_dir: Path,
-    limit: int,
-    query_mode: str,
-    hf_endpoint: str,
-    dry_run: bool,
+    args: argparse.Namespace,
 ) -> dict[str, Any]:
-    if dry_run:
+    if args.dry_run:
         return {"dataset": key, "repo": repo_id, "out_dir": str(out_dir)}
     snap = read_hf_snapshot(
         repo_id,
         out_dir,
-        hf_endpoint,
+        args.hf_endpoint,
         ["*.parquet", "*.jsonl", "*.json", "**/*.parquet", "**/*.jsonl", "**/*.json"],
     )
-    pq = require_pyarrow_parquet()
     records: list[dict[str, Any]] = []
     queries: list[dict[str, Any]] = []
+    skipped_ungrounded = 0
 
     def ingest_row(split: str, idx: int, row: dict[str, Any]) -> None:
-        if limit > 0 and len(queries) >= limit:
+        nonlocal skipped_ungrounded
+        if args.limit > 0 and len(queries) >= args.limit:
             return
         context = str(
             row.get("context") or row.get("document") or row.get("dialogue") or row.get("text") or ""
@@ -554,33 +677,30 @@ def _convert_parquet_qa_repo(
         chunks = [c.strip() for c in re.split(r"\n{2,}", context) if c.strip()]
         if not chunks:
             chunks = [context]
-        # Cap chunks per scenario to keep local FTS5 indexing snappy while retaining order.
         if len(chunks) > 40:
             step = max(1, len(chunks) // 40)
             chunks = ["\n\n".join(chunks[j : j + step]) for j in range(0, len(chunks), step)]
-        total_c = len(chunks)
-        chunk_ids: list[str] = []
-        for ci, ch in enumerate(chunks):
-            cid = f"{key}-{split}-{idx}-c{ci}"
-            chunk_ids.append(cid)
-            records.append(
-                make_record(
-                    cid,
-                    key,
-                    f"{key} {split} #{idx} chunk {ci}",
-                    ch,
-                    f"{key}/{split}/{idx}/c{ci}",
-                    max(1, (total_c - ci) * 2),
-                    obs_type="discovery",
-                    tag=split,
-                    superseded=(("conflict" in split.lower() or key == "stale") and ci < total_c - 1),
-                )
-            )
+
         raw_qs = row.get("questions") or row.get("query") or row.get("question")
         q_list = raw_qs if isinstance(raw_qs, list) else ([raw_qs] if raw_qs else [])
-        cat = "updated_conflict" if ("conflict" in split.lower() or key == "stale") else split.lower()
+        row_answers = row.get("answers") or row.get("answer")
+        row_stale_answers = (
+            row.get("old_answers")
+            or row.get("old_answer")
+            or row.get("outdated_answer")
+            or row.get("pre_change_answer")
+        )
+        is_conflict = "conflict" in split.lower() or key == "stale"
+        cat = "updated_conflict" if is_conflict else split.lower()
+
+        total_c = len(chunks)
+        chunk_ids = [f"{key}-{split}-{idx}-c{ci}" for ci in range(total_c)]
+        row_queries: list[dict[str, Any]] = []
+        row_gold_set: set[str] = set()
+        row_stale_set: set[str] = set()
+
         for qi, q_item in enumerate(q_list):
-            if limit > 0 and len(queries) >= limit:
+            if args.limit > 0 and len(queries) + len(row_queries) >= args.limit:
                 break
             q_text = str(q_item.get("question", "") if isinstance(q_item, dict) else q_item).strip()
             if not q_text:
@@ -590,34 +710,88 @@ def _convert_parquet_qa_repo(
                 or row.get("is_abstention")
                 or "premise" in cat
             )
-            gold = [] if is_neg else [chunk_ids[-1]]
-            stale = chunk_ids[:-1] if ("conflict" in cat and len(chunk_ids) > 1) else []
-            queries.append(
+            if is_neg:
+                gold, stale = [], []
+            else:
+                q_ans_raw = (
+                    q_item.get("answers") or q_item.get("answer")
+                    if isinstance(q_item, dict)
+                    else (row_answers[qi] if isinstance(row_answers, list) and qi < len(row_answers) else row_answers)
+                )
+                q_stale_raw = (
+                    q_item.get("old_answer") or q_item.get("outdated_answer")
+                    if isinstance(q_item, dict)
+                    else (
+                        row_stale_answers[qi]
+                        if isinstance(row_stale_answers, list) and qi < len(row_stale_answers)
+                        else row_stale_answers
+                    )
+                )
+                q_terms = [t.lower() for t in extract_keywords(q_text, max_terms=3) if len(t) >= 4]
+                gold, stale = _ground_chunks_from_answers(
+                    chunks,
+                    chunk_ids,
+                    _extract_string_list(q_ans_raw),
+                    _extract_string_list(q_stale_raw),
+                    q_terms,
+                    is_conflict,
+                )
+                if not gold:
+                    skipped_ungrounded += 1
+                    continue
+
+            row_gold_set.update(gold)
+            row_stale_set.update(stale)
+            row_queries.append(
                 make_query(
                     f"{key}-{split}-{idx}-q{qi}",
                     "negative_abstention" if is_neg else cat,
                     "en",
                     key,
-                    extract_query(q_text, query_mode),
+                    extract_query(q_text, args.query_mode),
                     gold,
                     stale_ids=stale,
                     is_negative=is_neg,
                 )
             )
 
-    for pfile in sorted(snap.rglob("*.parquet")):
-        split = pfile.stem
-        for i, row in enumerate(pq.read_table(pfile).to_pylist()):
-            ingest_row(split, i, row)
-            if limit > 0 and len(queries) >= limit:
-                break
+        if not row_queries:
+            return
+        for ci, ch in enumerate(chunks):
+            cid = chunk_ids[ci]
+            records.append(
+                make_record(
+                    cid,
+                    key,
+                    f"{key} {split} #{idx} chunk {ci}",
+                    ch,
+                    f"{key}/{split}/{idx}/c{ci}",
+                    _scaled_recent_age(ci, total_c, max_days=28),
+                    obs_type="decision" if cid in row_gold_set else "discovery",
+                    tag=split,
+                    needed_in_future=(cid in row_gold_set),
+                    superseded=(cid in row_stale_set),
+                )
+            )
+        queries.extend(row_queries)
+
+    # Require `pyarrow` lazily only when parquet files actually exist.
+    parquet_files = sorted(snap.rglob("*.parquet"))
+    if parquet_files:
+        pq = require_pyarrow_parquet()
+        for pfile in parquet_files:
+            split = pfile.stem
+            for i, row in enumerate(pq.read_table(pfile).to_pylist()):
+                ingest_row(split, i, row)
+                if args.limit > 0 and len(queries) >= args.limit:
+                    break
     if not records:
         for jfile in sorted(snap.rglob("*.jsonl")):
             split = jfile.stem
             for i, line in enumerate(jfile.read_text(encoding="utf-8").splitlines()):
                 if line.strip():
                     ingest_row(split, i, json.loads(line))
-                if limit > 0 and len(queries) >= limit:
+                if args.limit > 0 and len(queries) >= args.limit:
                     break
     if not records:
         for jfile in sorted(snap.rglob("*.json")):
@@ -626,35 +800,44 @@ def _convert_parquet_qa_repo(
             for i, row in enumerate(rows):
                 if isinstance(row, dict):
                     ingest_row(jfile.stem, i, row)
-                if limit > 0 and len(queries) >= limit:
+                if args.limit > 0 and len(queries) >= args.limit:
                     break
 
     write_jsonl(out_dir / "records.jsonl", records)
     write_jsonl(out_dir / "queries.jsonl", queries)
-    return {"dataset": key, "records": len(records), "queries": len(queries), "out_dir": str(out_dir)}
+    return {
+        "dataset": key,
+        "records": len(records),
+        "queries": len(queries),
+        "skipped_ungrounded": skipped_ungrounded,
+        "out_dir": str(out_dir),
+    }
+
+
+DATASET_HANDLERS: dict[str, Callable[[Path, argparse.Namespace], dict[str, Any]]] = {
+    "recall-eval": convert_recall_eval,
+    "longmemeval": convert_longmemeval,
+    "memory-agent-bench": lambda out_dir, args: _convert_parquet_qa_repo(
+        "memory-agent-bench", "ai-hyz/MemoryAgentBench", out_dir, args
+    ),
+    "locomo": convert_locomo,
+    "stale": lambda out_dir, args: _convert_parquet_qa_repo(
+        "stale", "STALEproj/STALE", out_dir, args
+    ),
+    "membench": lambda out_dir, args: _convert_parquet_qa_repo(
+        "membench", "mteb/MemBench", out_dir, args
+    ),
+}
+
+ALL_DATASETS = list(DATASET_HANDLERS.keys())
 
 
 def run_one(name: str, args: argparse.Namespace) -> dict[str, Any]:
+    handler = DATASET_HANDLERS.get(name)
+    if handler is None:
+        raise ValueError(f"unknown dataset: {name}")
     out_dir = Path(args.cache_dir).expanduser() / name
-    if name == "locomo":
-        return convert_locomo(out_dir, args.limit, args.query_mode, args.dry_run)
-    if name == "longmemeval":
-        return convert_longmemeval(out_dir, args.limit, args.query_mode, args.hf_endpoint, args.dry_run)
-    if name == "recall-eval":
-        return convert_recall_eval(out_dir, args.limit, args.query_mode, args.hf_endpoint, args.dry_run)
-    if name == "memory-agent-bench":
-        return _convert_parquet_qa_repo(
-            name, "ai-hyz/MemoryAgentBench", out_dir, args.limit, args.query_mode, args.hf_endpoint, args.dry_run
-        )
-    if name == "stale":
-        return _convert_parquet_qa_repo(
-            name, "STALEproj/STALE", out_dir, args.limit, args.query_mode, args.hf_endpoint, args.dry_run
-        )
-    if name == "membench":
-        return _convert_parquet_qa_repo(
-            name, "mteb/MemBench", out_dir, args.limit, args.query_mode, args.hf_endpoint, args.dry_run
-        )
-    raise ValueError(f"unknown dataset: {name}")
+    return handler(out_dir, args)
 
 
 def main() -> int:
@@ -679,10 +862,16 @@ def main() -> int:
         help="Max queries per dataset (0 = full split).",
     )
     parser.add_argument(
+        "--max-distractors",
+        type=int,
+        default=120,
+        help="Max non-gold distractor sessions per subset in `recall-eval` (0 = keep all).",
+    )
+    parser.add_argument(
         "--query-mode",
         choices=["keywords", "raw"],
         default="keywords",
-        help="Use extracted keyword terms for lexical FTS5 floor testing or raw natural-language questions.",
+        help="Use 2-3 extracted keywords for lexical FTS5 floor testing or raw natural-language questions.",
     )
     parser.add_argument(
         "--hf-endpoint",

@@ -59,6 +59,9 @@ pub struct EngramFetchBatch {
 pub struct EngramReader {
     conn: Connection,
     cols: HashSet<String>,
+    /// Cached FTS5 availability: `None` if `observations_fts` is absent/empty,
+    /// `Some(true)` if using `trigram`, `Some(false)` otherwise.
+    fts_is_trigram: Option<bool>,
 }
 
 impl EngramReader {
@@ -80,7 +83,8 @@ impl EngramReader {
         if !cols.contains("id") || !cols.contains("content") {
             return Ok(None);
         }
-        Ok(Some(EngramReader { conn, cols }))
+        let fts_is_trigram = detect_fts_trigram(&conn)?;
+        Ok(Some(EngramReader { conn, cols, fts_is_trigram }))
     }
 
     fn col(&self, name: &str) -> String {
@@ -228,8 +232,16 @@ impl EngramReader {
         Ok(self.fetch_since_batch(since, projects, true, limit)?.observations)
     }
 
-    /// Search `observations_fts` via safe quoted FTS5 `MATCH`, returning
-    /// `(total_matches, page_ids)`.
+    /// Search `observations_fts` via tiered FTS5 `MATCH` with recency/pinned-weighted BM25,
+    /// returning `(total_matches, page_ids)`.
+    ///
+    /// Query tiers (evaluated in order, stopping at the first tier with hits):
+    /// 1. Strict AND across all whitespace tokens (`"t1" "t2" ...`).
+    /// 2. When `tokens.len() >= 3`: Quorum-2 pairwise AND (`("ti" "tj") OR ...`) so multi-word
+    ///    recall tolerates 1 paraphrased/missing term while rejecting single generic word matches.
+    /// 3. When `tokens.len() >= 2`: High-specificity identifier OR fallback (digits, code/path
+    ///    punctuation, CamelCase/ALLCAPS, CJK >= 3 chars, or >= 8-char ASCII terms) — never
+    ///    falling back to short generic lowercase words.
     ///
     /// Returns `Ok(None)` when fallback scanning is required:
     /// - `observations_fts` is missing or empty-schema,
@@ -237,11 +249,6 @@ impl EngramReader {
     /// - `deleted_only` is true (Engram's FTS triggers exclude soft-deleted rows),
     /// - the FTS table uses the `trigram` tokenizer and any query token has fewer
     ///   than 3 Unicode characters.
-    ///
-    /// Note: `important_only` checks only columns inside `engram.db`
-    /// (`pinned`, `type`, `topic_key`). Callers that also treat `usage_count > 0`
-    /// from `state.db` as important should pass `important_only = false` and filter
-    /// with their usage index.
     #[allow(clippy::too_many_arguments)]
     pub fn search_fts(
         &self,
@@ -253,43 +260,79 @@ impl EngramReader {
         limit: usize,
         offset: usize,
     ) -> Result<Option<(usize, Vec<i64>)>> {
+        self.search_fts_with_options(
+            query,
+            project,
+            mem_type,
+            important_only,
+            deleted_only,
+            limit,
+            offset,
+            true,
+            true,
+            None,
+        )
+    }
+
+    /// Lower-level FTS5 search exposing strict vs tiered fallback, optional `COUNT(*)` skip
+    /// (`need_total = false` runs a single cached `LIMIT` query per tier), and an optional
+    /// deterministic reference timestamp (`YYYY-MM-DD HH:MM:SS` UTC) for recency-weighted BM25.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_fts_with_options(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        mem_type: Option<&str>,
+        important_only: bool,
+        deleted_only: bool,
+        limit: usize,
+        offset: usize,
+        relaxed_fallback: bool,
+        need_total: bool,
+        ref_now: Option<&str>,
+    ) -> Result<Option<(usize, Vec<i64>)>> {
         if deleted_only {
             return Ok(None);
         }
-        let Some(fts_sql) = self.fts_table_sql()? else {
+        let Some(is_trigram) = self.fts_is_trigram else {
             return Ok(None);
         };
-        if !self.has_fts_columns()? {
-            return Ok(None);
-        }
         let tokens: Vec<&str> = query.split_whitespace().collect();
         if tokens.is_empty() {
             return Ok(None);
         }
-        let is_trigram = fts_sql.to_ascii_lowercase().contains("trigram");
         if is_trigram && tokens.iter().any(|t| t.chars().count() < 3) {
             return Ok(None);
         }
-        let Some(match_expr) = build_fts5_query(&tokens) else {
-            return Ok(None);
+        let tiers = if relaxed_fallback {
+            build_fts5_tiered_queries(&tokens)
+        } else {
+            build_fts5_query(&tokens).into_iter().collect()
         };
+        if tiers.is_empty() {
+            return Ok(None);
+        }
 
-        let mut filters = vec!["observations_fts MATCH ?1".to_string()];
-        let mut params: Vec<SqlValue> = vec![SqlValue::Text(match_expr)];
+        let mut base_filters = Vec::new();
+        let mut base_params: Vec<SqlValue> = Vec::new();
         if self.cols.contains("deleted_at") {
-            filters.push("o.deleted_at IS NULL".to_string());
+            base_filters.push("o.deleted_at IS NULL".to_string());
         }
         if let Some(proj) = project.map(str::trim).filter(|s| !s.is_empty())
             && self.cols.contains("project")
         {
-            params.push(SqlValue::Text(proj.to_lowercase()));
-            filters.push(format!("LOWER(o.project) = ?{}", params.len()));
+            if proj.eq_ignore_ascii_case("global") && self.cols.contains("scope") {
+                base_filters.push("(LOWER(o.project) = 'global' OR LOWER(o.scope) = 'personal')".to_string());
+            } else {
+                base_params.push(SqlValue::Text(proj.to_lowercase()));
+                base_filters.push(format!("LOWER(o.project) = ?{}", base_params.len() + 1));
+            }
         }
         if let Some(kind) = mem_type.map(str::trim).filter(|s| !s.is_empty())
             && self.cols.contains("type")
         {
-            params.push(SqlValue::Text(kind.to_lowercase()));
-            filters.push(format!("LOWER(o.type) = ?{}", params.len()));
+            base_params.push(SqlValue::Text(kind.to_lowercase()));
+            base_filters.push(format!("LOWER(o.type) = ?{}", base_params.len() + 1));
         }
         if important_only {
             let mut imp_ors = Vec::new();
@@ -303,51 +346,103 @@ impl EngramReader {
                 imp_ors.push("LOWER(o.topic_key) LIKE 'global/%'".to_string());
             }
             if imp_ors.is_empty() {
-                filters.push("1 = 0".to_string());
+                base_filters.push("1 = 0".to_string());
             } else {
-                filters.push(format!("({})", imp_ors.join(" OR ")));
+                base_filters.push(format!("({})", imp_ors.join(" OR ")));
             }
         }
-        let where_clause = filters.join(" AND ");
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM observations_fts JOIN observations o ON o.id = observations_fts.rowid WHERE {where_clause}"
-        );
-        let total: i64 = self
-            .conn
-            .query_row(&count_sql, params_from_iter(params.iter()), |r| r.get(0))?;
 
-        let mut page_params = params;
-        page_params.push(SqlValue::Integer(limit.min(i64::MAX as usize) as i64));
-        let limit_idx = page_params.len();
-        page_params.push(SqlValue::Integer(offset.min(i64::MAX as usize) as i64));
-        let offset_idx = page_params.len();
+        let mut where_parts = vec!["observations_fts MATCH ?1".to_string()];
+        where_parts.extend(base_filters);
+        let where_clause = where_parts.join(" AND ");
+
+        // `CROSS JOIN` forces SQLite to drive from `observations_fts` (virtual FTS5 index)
+        // followed by O(1) INTEGER PRIMARY KEY lookups on `o`, preventing the query planner from
+        // flipping join order onto `idx_obs_project_lower` and re-scanning FTS5 N times.
+        let pin_boost = if self.cols.contains("pinned") {
+            " * CASE WHEN o.pinned = 1 THEN 1.15 ELSE 1.0 END"
+        } else {
+            ""
+        };
+        let mut rank_extra_param: Option<SqlValue> = None;
+        let rank_expr = if self.cols.contains("updated_at") {
+            if let Some(ts) = ref_now {
+                let ref_idx = base_params.len() + 2;
+                rank_extra_param = Some(SqlValue::Text(ts.to_string()));
+                format!(
+                    "(bm25(observations_fts){pin_boost}) / (1.0 + 0.05 * MAX(0.0, julianday(?{ref_idx}) - julianday(COALESCE(o.updated_at, ?{ref_idx}))))"
+                )
+            } else {
+                format!(
+                    "(bm25(observations_fts){pin_boost}) / (1.0 + 0.05 * MAX(0.0, julianday('now') - julianday(COALESCE(o.updated_at, CURRENT_TIMESTAMP))))"
+                )
+            }
+        } else {
+            format!("(bm25(observations_fts){pin_boost})")
+        };
+
+        let limit_idx = base_params.len() + 2 + usize::from(rank_extra_param.is_some());
+        let offset_idx = limit_idx + 1;
         let page_sql = format!(
-            "SELECT o.id FROM observations_fts JOIN observations o ON o.id = observations_fts.rowid \
-             WHERE {where_clause} ORDER BY bm25(observations_fts), o.id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+            "SELECT o.id FROM observations_fts CROSS JOIN observations o ON o.id = observations_fts.rowid \
+             WHERE {where_clause} ORDER BY {rank_expr}, o.id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
-        let mut stmt = self.conn.prepare(&page_sql)?;
-        let rows = stmt.query_map(params_from_iter(page_params.iter()), |r| r.get::<_, i64>(0))?;
+
+        if !need_total {
+            let mut stmt = self.conn.prepare_cached(&page_sql)?;
+            let mut page_params = Vec::with_capacity(base_params.len() + 4);
+            for match_expr in tiers {
+                page_params.clear();
+                page_params.push(SqlValue::Text(match_expr));
+                page_params.extend(base_params.iter().cloned());
+                if let Some(ref p) = rank_extra_param {
+                    page_params.push(p.clone());
+                }
+                page_params.push(SqlValue::Integer(limit.min(i64::MAX as usize) as i64));
+                page_params.push(SqlValue::Integer(offset.min(i64::MAX as usize) as i64));
+                let rows = stmt.query_map(params_from_iter(page_params.iter()), |r| r.get::<_, i64>(0))?;
+                let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                if !ids.is_empty() {
+                    return Ok(Some((ids.len(), ids)));
+                }
+            }
+            return Ok(Some((0, Vec::new())));
+        }
+
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM observations_fts CROSS JOIN observations o ON o.id = observations_fts.rowid WHERE {where_clause}"
+        );
+        let mut count_stmt = self.conn.prepare_cached(&count_sql)?;
+        let mut chosen: Option<(String, i64)> = None;
+        let mut count_params = Vec::with_capacity(base_params.len() + 1);
+        for match_expr in tiers {
+            count_params.clear();
+            count_params.push(SqlValue::Text(match_expr.clone()));
+            count_params.extend(base_params.iter().cloned());
+            let total: i64 = count_stmt
+                .query_row(params_from_iter(count_params.iter()), |r| r.get(0))?;
+            if total > 0 {
+                chosen = Some((match_expr, total));
+                break;
+            }
+        }
+
+        let Some((match_expr, total)) = chosen else {
+            return Ok(Some((0, Vec::new())));
+        };
+
+        let mut page_params = Vec::with_capacity(base_params.len() + 4);
+        page_params.push(SqlValue::Text(match_expr));
+        page_params.extend(base_params);
+        if let Some(p) = rank_extra_param {
+            page_params.push(p);
+        }
+        page_params.push(SqlValue::Integer(limit.min(i64::MAX as usize) as i64));
+        page_params.push(SqlValue::Integer(offset.min(i64::MAX as usize) as i64));
+        let mut page_stmt = self.conn.prepare_cached(&page_sql)?;
+        let rows = page_stmt.query_map(params_from_iter(page_params.iter()), |r| r.get::<_, i64>(0))?;
         let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Some((total.max(0) as usize, ids)))
-    }
-
-    fn fts_table_sql(&self) -> Result<Option<String>> {
-        let res = self.conn.query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'observations_fts'",
-            [],
-            |r| r.get::<_, Option<String>>(0),
-        );
-        match res {
-            Ok(Some(sql)) => Ok(Some(sql)),
-            Ok(None) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    fn has_fts_columns(&self) -> Result<bool> {
-        let mut stmt = self.conn.prepare("PRAGMA table_info(observations_fts)")?;
-        let mut rows = stmt.query([])?;
-        Ok(rows.next()?.is_some())
     }
 
     /// Find live observation IDs whose `topic_key` starts with `prefix`
@@ -374,14 +469,74 @@ impl EngramReader {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Find live observation IDs matching `query` via FTS5 (when available)
+    /// Find live, non-pinned observation IDs matching an exact `topic_key` within the
+    /// specified Engram `projects` (used for safe Phase 2 implicit-invalidation soft-deletes).
+    pub fn find_ids_by_exact_topic(&self, topic_key: &str, projects: &[String]) -> Result<Vec<i64>> {
+        if !self.cols.contains("topic_key") {
+            return Ok(Vec::new());
+        }
+        let trimmed = topic_key.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut filters = vec!["topic_key = ?1".to_string()];
+        let mut params: Vec<SqlValue> = vec![SqlValue::Text(trimmed.to_string())];
+        if self.cols.contains("deleted_at") {
+            filters.push("deleted_at IS NULL".to_string());
+        }
+        if self.cols.contains("pinned") {
+            filters.push("COALESCE(pinned, 0) = 0".to_string());
+        }
+        if !projects.is_empty() && self.cols.contains("project") {
+            let mut scope_ors = Vec::new();
+            let mut include_personal = false;
+            for p in projects {
+                let p = p.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if p.eq_ignore_ascii_case("global") {
+                    include_personal = true;
+                }
+                params.push(SqlValue::Text(p.to_lowercase()));
+                scope_ors.push(format!("LOWER(project) = ?{}", params.len()));
+            }
+            if include_personal && self.cols.contains("scope") {
+                scope_ors.push("LOWER(scope) = 'personal'".to_string());
+            }
+            if !scope_ors.is_empty() {
+                filters.push(format!("({})", scope_ors.join(" OR ")));
+            }
+        }
+        let sql = format!(
+            "SELECT id FROM observations WHERE {} ORDER BY id ASC",
+            filters.join(" AND ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |r| r.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Find live observation IDs matching `query` via strict FTS5 AND (when available)
     /// or safe case-insensitive LIKE fallback across `title`/`content`/`topic_key`.
+    /// Never uses relaxed OR fallback so destructive callers (`forget --query`) cannot over-delete.
     pub fn find_ids_matching_query(&self, query: &str) -> Result<Vec<i64>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some((_, mut ids)) = self.search_fts(trimmed, None, None, false, false, MAX_QUERY_IDS, 0)? {
+        if let Some((_, mut ids)) = self.search_fts_with_options(
+            trimmed,
+            None,
+            None,
+            false,
+            false,
+            MAX_QUERY_IDS,
+            0,
+            false,
+            false,
+            None,
+        )? {
             ids.sort_unstable();
             return Ok(ids);
         }
@@ -479,6 +634,27 @@ impl EngramReader {
     }
 }
 
+fn detect_fts_trigram(conn: &Connection) -> Result<Option<bool>> {
+    let sql: Option<String> = match conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'observations_fts'",
+        [],
+        |r| r.get::<_, Option<String>>(0),
+    ) {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let Some(sql) = sql else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare("PRAGMA table_info(observations_fts)")?;
+    let mut rows = stmt.query([])?;
+    if rows.next()?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(sql.to_ascii_lowercase().contains("trigram")))
+}
+
 /// Read a column as text whatever its storage class (Engram timestamps are
 /// TEXT, but be lenient about integers/reals).
 fn text_col(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {
@@ -521,13 +697,102 @@ pub struct EngramUpsert {
     pub topic_key: String,
 }
 
+fn quote_fts5_term(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
+}
+
 fn build_fts5_query(tokens: &[&str]) -> Option<String> {
     let quoted: Vec<String> = tokens
         .iter()
         .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .map(|t| quote_fts5_term(t))
         .collect();
     (!quoted.is_empty()).then(|| quoted.join(" "))
+}
+
+fn is_high_specificity_token(tok: &str) -> bool {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let char_count = trimmed.chars().count();
+    let has_cjk = trimmed.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    if has_cjk {
+        return char_count >= 3;
+    }
+    if trimmed.chars().any(|c| c.is_ascii_digit() || matches!(c, '_' | '/' | '.' | ':' | '-' | '+')) {
+        return true;
+    }
+    let has_internal_upper = trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase());
+    let is_all_caps = char_count >= 3 && trimmed.chars().all(|c| !c.is_ascii_alphabetic() || c.is_ascii_uppercase());
+    if has_internal_upper || is_all_caps {
+        return true;
+    }
+    char_count >= 8
+}
+
+/// Builds tiered FTS5 queries ordered from highest precision to controlled recall fallback:
+/// 1) Strict AND across all tokens;
+/// 2) Quorum-2 pairwise AND (`("ti" "tj") OR ...`) when >= 3 distinct tokens exist;
+/// 3) High-specificity identifier OR fallback (never matching short generic lowercase words).
+pub fn build_fts5_tiered_queries(tokens: &[&str]) -> Vec<String> {
+    let mut unique: Vec<&str> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for &t in tokens {
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_lowercase();
+        if seen.insert(low) {
+            unique.push(trimmed);
+        }
+    }
+    if unique.is_empty() {
+        return Vec::new();
+    }
+
+    let mut tiers = Vec::new();
+    if let Some(strict) = build_fts5_query(&unique) {
+        tiers.push(strict);
+    }
+
+    // Tier 2: Quorum-2 pairwise AND over up to 5 tokens (max 10 pairs).
+    if unique.len() >= 3 {
+        let cap = unique.len().min(5);
+        let mut pairs = Vec::new();
+        for i in 0..cap {
+            for j in (i + 1)..cap {
+                pairs.push(format!(
+                    "({} {})",
+                    quote_fts5_term(unique[i]),
+                    quote_fts5_term(unique[j])
+                ));
+            }
+        }
+        if !pairs.is_empty() {
+            tiers.push(pairs.join(" OR "));
+        }
+    }
+
+    // Tier 3: High-specificity identifier OR fallback (guards against generic-word false positives).
+    if unique.len() >= 2 {
+        let specific: Vec<String> = unique
+            .iter()
+            .copied()
+            .filter(|t| is_high_specificity_token(t))
+            .take(5)
+            .map(quote_fts5_term)
+            .collect();
+        if !specific.is_empty() {
+            let expr = specific.join(" OR ");
+            if !tiers.contains(&expr) {
+                tiers.push(expr);
+            }
+        }
+    }
+
+    tiers
 }
 
 fn escape_like(s: &str) -> String {
@@ -847,6 +1112,112 @@ mod tests {
         assert_eq!(fts_reader.search_fts("foo-bar", None, None, false, true, 10, 0).unwrap(), None);
         assert_eq!(fts_reader.find_ids_matching_query("foo-bar/baz").unwrap(), vec![1, 2]);
         assert_eq!(fts_reader.find_ids_by_topic_prefix("adr/foo_").unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn tiered_fts5_lifts_quorum_recall_preserves_abstention_and_weights_recency() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("tiered.db");
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE observations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                    tool_name TEXT, project TEXT, scope TEXT, topic_key TEXT,
+                    pinned INTEGER DEFAULT 0, updated_at TEXT, deleted_at TEXT
+                 );
+                 CREATE VIRTUAL TABLE observations_fts USING fts5(
+                    title, content, tool_name, type, project, topic_key,
+                    tokenize='trigram remove_diacritics 1',
+                    content='observations',
+                    content_rowid='id'
+                 );
+                 CREATE TRIGGER obs_fts_insert AFTER INSERT ON observations WHEN new.deleted_at IS NULL BEGIN
+                    INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+                    VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+                 END;
+                 INSERT INTO observations (type, title, content, project, scope, topic_key, pinned, updated_at) VALUES
+                  ('pattern', 'Ray batching', 'single batch call per owner', 'feed-model', 'project', 'feed-model/ray', 0, '2026-12-20 00:00:00'),
+                  ('config', 'Dynamic config', 'dynamic config threshold', 'feed-model', 'project', 'feed-model/cfg', 0, '2026-12-20 00:00:00'),
+                  ('bugfix', 'PR #148 denormal fix', 'FtzDazGuard fixed blas denormal stall', 'feed-model', 'project', 'feed-model/pr148', 0, '2026-12-21 00:00:00'),
+                  ('bugfix', 'CUDA driver 535 workaround', 'CUDA driver 535 bf16 NaN workaround', 'feed-model', 'project', 'feed-model/old-bug', 0, '2026-12-01 00:00:00'),
+                  ('config', 'CUDA driver 570 upgrade', 'Cluster rolled out CUDA driver 570 fixing bf16 attention regression permanently', 'feed-model', 'project', 'feed-model/new-drv', 0, '2026-12-23 00:00:00');",
+            )
+            .unwrap();
+        let reader = EngramReader::open(&db_path).unwrap().unwrap();
+
+        // 1) Multi-word negative query with generic words (`dynamic`, `batch`) stays 0 hits!
+        let (neg_total, neg_ids) = reader
+            .search_fts_with_options(
+                "TensorRT dynamic batch",
+                Some("feed-model"),
+                None,
+                false,
+                false,
+                5,
+                0,
+                true,
+                true,
+                Some("2026-12-24 00:00:00"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(neg_total, 0);
+        assert!(neg_ids.is_empty());
+
+        // 2) Quorum-2 recovers 2-of-3 match when 1 query term (`Intel`) is absent from the note.
+        let (q_total, q_ids) = reader
+            .search_fts_with_options(
+                "Intel 148 denormal",
+                Some("feed-model"),
+                None,
+                false,
+                false,
+                5,
+                0,
+                true,
+                true,
+                Some("2026-12-24 00:00:00"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(q_total, 1);
+        assert_eq!(q_ids, vec![3]);
+
+        // 3) Destructive `find_ids_matching_query` remains strict AND (does not match partial overlap).
+        assert!(reader.find_ids_matching_query("Intel 148 denormal").unwrap().is_empty());
+
+        // 4) Recency-weighted BM25 ranks newer `CUDA driver 570` (#5) ahead of older shorter `535` (#4).
+        let (_, drv_ids) = reader
+            .search_fts_with_options(
+                "CUDA driver",
+                Some("feed-model"),
+                None,
+                false,
+                false,
+                5,
+                0,
+                true,
+                false,
+                Some("2026-12-24 00:00:00"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(drv_ids.first().copied(), Some(5), "newer observation should rank #1: {drv_ids:?}");
+
+        // 5) Exact topic lookup filters by project and skips pinned entries.
+        assert_eq!(
+            reader
+                .find_ids_by_exact_topic("feed-model/old-bug", &["feed-model".into()])
+                .unwrap(),
+            vec![4]
+        );
+        assert!(
+            reader
+                .find_ids_by_exact_topic("feed-model/old-bug", &["other-repo".into()])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -3,9 +3,12 @@
 
 mod dataset;
 mod engram_harness;
+mod eviction;
 mod metrics;
+mod recall;
 mod report;
-mod variants;
+mod session_start;
+mod token_ledger;
 
 use std::path::PathBuf;
 
@@ -18,11 +21,11 @@ use crate::dataset::{
     load_records_jsonl, reference_now,
 };
 use crate::engram_harness::DEFAULT_ENGRAM_BIN;
+use crate::eviction::run_eviction_suite;
 use crate::metrics::BenchmarkReport;
-use crate::variants::{
-    RecallSuiteConfig, run_eviction_suite, run_recall_and_scale_suite, run_session_start_suite,
-    run_token_ledger_suite,
-};
+use crate::recall::{RecallSuiteConfig, run_recall_and_scale_suite};
+use crate::session_start::run_session_start_suite;
+use crate::token_ledger::run_token_ledger_suite;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -55,7 +58,7 @@ struct Args {
     /// Optional custom JSONL records file overriding the built-in synthetic memory corpus.
     #[arg(long)]
     records_jsonl: Option<PathBuf>,
-    /// Optional custom JSONL query file overriding the built-in 30-query golden set.
+    /// Optional custom JSONL query file overriding the built-in golden query set.
     #[arg(long)]
     dataset: Option<PathBuf>,
     /// Logical dataset label recorded in Markdown/JSON/JSONL reports.
@@ -104,7 +107,7 @@ fn main() -> Result<()> {
     } else {
         run_eviction_suite(&dataset, now)
     };
-    let (session_start, codex_flat_md, agy_proj_md) = run_session_start_suite(
+    let ss_out = run_session_start_suite(
         &dataset,
         now,
         args.session_start_warmup,
@@ -123,24 +126,17 @@ fn main() -> Result<()> {
             include_mcp: !args.skip_mcp,
         },
     )?;
-    let token_ledger = run_token_ledger_suite(
-        &dataset,
-        now,
-        &session_start,
-        &recall,
-        &codex_flat_md,
-        &agy_proj_md,
-    );
+    let token_ledger = run_token_ledger_suite(&dataset, now, &ss_out, &recall);
 
     let report = BenchmarkReport {
-        benchmark_version: "v1".into(),
+        benchmark_version: "v2".into(),
         dataset_name: args.dataset_name,
         generated_at: Utc::now().to_rfc3339(),
         reference_now: now.to_rfc3339(),
-        baseline_note: "codex-native is a local replica of openai/codex@52baeae2 flat single-layer 30d/64cap Markdown rules (no pin exemption, no Engram cold archive, lexical scan). agy-memory runs real SessionStart hook + isolated Engram v3.9.0 FTS5/MCP.".into(),
+        baseline_note: "codex-v2 replicates openai/codex@52baeae2 Memory v2 (flat single-layer 30d/64cap Markdown rules, 3153B/939B/3128B v2 prompt templates, file-read SessionStart floor, no pin/citation exemption, no Engram cold archive). agy-memory reflects current main (01004a6): slim dual-layer (no raw_memories.md), CitedSelectionPolicy (90d/365d cited), isolated Ctx::for_home SessionStart hook, Gateway Scoped Patch Phase 2, and scoped Engram v3.9.0 FTS5/MCP; implicit_invalidation pairs intentionally use distinct topic_keys.".into(),
         token_mode: "estimated_offline (codex_memory_core::redact::estimate_tokens; zero live LLM calls)".into(),
         eviction,
-        session_start,
+        session_start: ss_out.metrics,
         recall,
         scale_latency,
         token_ledger,
@@ -159,14 +155,14 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn default_dataset_has_balanced_categories_and_no_conflicts() {
+    fn default_dataset_is_consistent_and_implicit_invalidation_uses_distinct_topics() {
         let ds = build_default_dataset();
-        assert!(ds.records.len() >= 140);
-        assert_eq!(ds.queries.len(), 30);
-        let ids: std::collections::HashSet<&str> =
-            ds.records.iter().map(|r| r.id.as_str()).collect();
+        assert!(ds.records.len() >= 120);
+        assert_eq!(ds.queries.len(), 34);
+        let ids: HashSet<&str> = ds.records.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids.len(), ds.records.len(), "duplicate record IDs");
         for q in &ds.queries {
             for g in &q.gold_ids {
@@ -176,18 +172,107 @@ mod tests {
                 assert!(ids.contains(s.as_str()), "missing stale id {s}");
             }
         }
+        // Implicit invalidation pairs must NOT share an oracle topic_key.
+        for q in ds
+            .queries
+            .iter()
+            .filter(|q| q.category == "implicit_invalidation")
+        {
+            let gold_topics: HashSet<&str> = ds
+                .records
+                .iter()
+                .filter(|r| q.gold_ids.contains(&r.id))
+                .map(|r| r.topic_key.as_str())
+                .collect();
+            let stale_topics: HashSet<&str> = ds
+                .records
+                .iter()
+                .filter(|r| q.stale_ids.contains(&r.id))
+                .map(|r| r.topic_key.as_str())
+                .collect();
+            assert!(
+                gold_topics.is_disjoint(&stale_topics),
+                "implicit_invalidation query {} shares oracle topic_key: {:?}",
+                q.id,
+                gold_topics.intersection(&stale_topics).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
-    fn agy_memory_eviction_preserves_pinned_and_global_over_codex_native() {
+    fn eviction_suite_evaluates_pin_global_and_cited_retention() {
         let ds = build_default_dataset();
         let ev = run_eviction_suite(&ds, reference_now());
-        let codex = ev.iter().find(|e| e.variant == "codex-native").unwrap();
+        let codex = ev.iter().find(|e| e.variant == "codex-v2").unwrap();
+        let uncited = ev.iter().find(|e| e.variant == "agy-memory-uncited").unwrap();
         let agy = ev.iter().find(|e| e.variant == "agy-memory").unwrap();
+        assert_eq!(codex.max_hot_slots, 64);
+        assert!(agy.max_hot_slots > codex.max_hot_slots);
         assert!(agy.pinned_survival_rate >= codex.pinned_survival_rate);
         assert!(agy.global_pref_survival_rate > codex.global_pref_survival_rate);
-        assert_eq!(agy.total_recoverable_recall, 1.0);
         assert!(agy.total_recoverable_recall > codex.total_recoverable_recall);
+        // Production `agy-memory` (main 01004a6) uses CitedSelectionPolicy and outperforms uncited ablation.
+        assert!(agy.hot_retention_recall > uncited.hot_retention_recall);
+        assert!(agy.cited_survival_rate.unwrap() > uncited.cited_survival_rate.unwrap());
+    }
+
+    #[test]
+    fn session_start_loads_both_global_and_project_summaries_and_unwraps_inject_steps() {
+        let ds = build_default_dataset();
+        let ss = run_session_start_suite(&ds, reference_now(), 1, 3).unwrap();
+        assert!(
+            ss.agy_injected_text.contains("## Global memory summary"),
+            "missing global summary in SessionStart output"
+        );
+        assert!(
+            ss.agy_injected_text.contains("## Project memory summary"),
+            "missing project summary in SessionStart output"
+        );
+        assert!(
+            !ss.agy_injected_text.contains("\"injectSteps\""),
+            "injected text must be unwrapped systemMessage, not raw JSON envelope"
+        );
+    }
+
+    #[test]
+    fn token_ledger_works_on_external_dataset_scopes() {
+        let mut ds = build_default_dataset();
+        for r in &mut ds.records {
+            if r.scope != dataset::GLOBAL_SCOPE {
+                r.scope = "locomo__ext00001".into();
+                r.engram_project = "locomo".into();
+            }
+        }
+        let ss = run_session_start_suite(&ds, reference_now(), 0, 1).unwrap();
+        assert_eq!(ss.primary_scope, "locomo__ext00001");
+        let ledger = run_token_ledger_suite(&ds, reference_now(), &ss, &[]);
+        let agy = ledger.iter().find(|t| t.variant == "agy-memory").unwrap();
+        assert!(agy.phase1_prompt_tokens > 0);
+        assert!(agy.phase2_prompt_tokens > 0);
+    }
+
+    #[test]
+    fn report_renders_dynamic_external_categories_and_na_when_absent() {
+        let evals = vec![metrics::QueryEval {
+            category: "single_hop".into(),
+            language: "en".into(),
+            is_negative: false,
+            has_stale_candidates: false,
+            rank: Some(1),
+            contaminated_top5: false,
+            returned_any: true,
+            reply_tokens: 40,
+            latency_ms: 0.5,
+        }];
+        let rep = BenchmarkReport {
+            benchmark_version: "v2".into(),
+            dataset_name: "locomo".into(),
+            recall: vec![metrics::aggregate_recall("agy-memory", "engram-fts5-direct", 10, &evals)],
+            ..Default::default()
+        };
+        let md = report::render_markdown(&rep);
+        assert!(md.contains("| single_hop |"), "missing dynamic external category column:\n{md}");
+        assert!(md.contains("| n/a | n/a |"), "missing n/a for absent contam@5 / abstention:\n{md}");
     }
 
     #[test]

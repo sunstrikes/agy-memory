@@ -11,7 +11,7 @@ name = "memory-bench"
 path = "src/main.rs"
 
 [dependencies]
-agy-memory-cli = { path = "../agy-memory-cli" }
+agy-memory-cli = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }

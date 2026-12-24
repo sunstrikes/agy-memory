@@ -104,6 +104,53 @@ After installation, `agy plugin list` should show `agy-memory` with `1 skill, 2 
 | **Sidebar Dashboard (`记忆`)** | Full-page UI in Antigravity's left sidebar with zero extra daemon: FTS5 search, pin, soft/hard delete memories; in-UI editing & ops panel; inspect handbooks & Git history; edit settings and hot-restart the UI server. | Click **记忆** in Antigravity's left sidebar (**记忆总览** / **双层手册** / **配置**). |
 | **Auto Updates** | Checks for updates for both `agy-memory` and `engram` with checksum verification and automatic rollback on failure (`stable` / `beta` channels). | Manage in **记忆 → 配置**, or run `agy-memory update`. |
 
+## Benchmark vs Codex v2
+
+In isolated release benchmarks (`crates/memory-bench`), `agy-memory` outperforms a local replica of [`openai/codex@52baeae2`](https://github.com/openai/codex/tree/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories) Memory v2 (flat single-layer 30d/64cap Markdown rules, `3153 B / 939 B / 3128 B` v2 prompt templates, no pin/citation retention, no Engram cold archive) across retention, recall, conflict staleness, cross-repo abstention, and `SessionStart` token budget.
+
+### Measured Results (`--release`, `1k/10k` Scale)
+
+| Benchmark & Metric | `codex-v2` (flat 30d/64) | `agy-memory` (`engram-fts5-direct`) | `agy-memory` (`engram-mcp-warm`) | Delta vs `codex-v2` |
+|---|---:|---:|---:|---|
+| **`builtin`: Hot / Total Recall** (eviction) | 65.7% / 65.7% | **88.6% / 100.0%** | **88.6% / 100.0%** | **+22.9 pp / +34.3 pp** |
+| **`builtin`: Global / Cited / Pinned Survival** | 25.0% / 75.0% / 71.4% | **100.0% / 96.4% / 100.0%** | **100.0% / 96.4% / 100.0%** | **+75.0 / +21.4 / +28.6 pp** |
+| **`builtin`: Recall `Hit@1` / `Hit@5` / `MRR`** | 64.3% / 71.4% / 0.679 | **92.9% / 100.0% / 0.964** | 82.1% / **100.0%** / 0.911 | **+28.6 pp / +28.6 pp / +0.285** |
+| **`builtin`: `updated_conflict` `Contam@5`** | 100.0% | **0.0%** | **0.0%** | **-100.0 pp** (topic upsert) |
+| **`builtin`: Cross-Repo `Abstention`** | 50.0% | **100.0%** | 83.3% | **+50.0 pp** (`fts5-direct`) |
+| **`builtin`: `SessionStart` Tokens / `p95`** | 1939 tok / 0.005 ms | **1769 tok** / 2.62 ms | **1769 tok** / 2.62 ms | **-8.8% tokens** (capped at 2500) |
+| **`builtin`: `10k` Rows `Hit@5` / `MRR` / `p95`** | n/a (64 cap) | **100.0% / 0.966 / 0.78 ms** | **100.0% / 0.917 / 2.43 ms** | Sub-3 ms at 10k rows, zero drop |
+| **`recall-eval`: `Hit@1` / `Hit@5` / `MRR`** | 10.0% / 28.0% / 0.163 | **14.0%** / 31.0% / 0.209 | 13.5% / **38.0% / 0.224** | **+4.0 pp `H@1` / +10.0 pp `H@5` / +0.061 `MRR`** |
+| **`recall-eval`: `SessionStart` Tokens / `p95`** | 2261 tok / 0.004 ms | **1444 tok** / 2.89 ms | **1444 tok** / 2.89 ms | **-36.1% tokens** (capped at 2500) |
+| **`recall-eval`: `10k` Rows `Hit@5` / `MRR` / `p95`** | n/a (64 cap) | 31.7% / **0.233** / **4.04 ms** | **33.3%** / 0.212 / 29.66 ms | Stable recall at 10k rows |
+
+### Offline Consolidation Token Estimates (`estimated_offline`, First-Turn Prompt Input)
+
+- **`builtin` (5-session batch)**: `codex-v2` `8640 tok` vs `agy-memory` Native `8734 tok` (`+1.1%`, breaks even in **0.6 sessions** via `SessionStart` savings) and `agy-memory-gateway-patch` (Selective `# Task Group` Context) `9522 tok` (breaks even in **5.2 sessions**, single-shot JSON patches instead of multi-turn rewrites).
+- **`recall-eval` (32 KB `MEMORY.md`)**: `codex-v2` `39796 tok` vs `agy-memory` Native **`39497 tok`** (`-0.8%`, cheaper on both consolidation and `SessionStart`) and `agy-memory-gateway-patch` `40967 tok` (breaks even in **1.4 sessions**).
+
+### Supported Benchmark Datasets
+
+The benchmark harness (`crates/memory-bench`) and converter ([`fetch_and_convert.py`](.agents/skills/memory-bench/scripts/fetch_and_convert.py)) evaluate the built-in suite and 6 mainstream memory benchmarks (downloaded outside git to `~/.cache/agy-memory-bench/`; full schema mappings and caveats in [`datasets.md`](.agents/skills/memory-bench/references/datasets.md)):
+
+| Dataset | Source | Focus |
+|---|---|---|
+| `builtin` | `crates/memory-bench/src/dataset.rs` | Dual-layer & cited eviction, explicit `v1->v2->v3` conflicts, distinct-`topic_key` implicit invalidation, `global_pref`, cold `>30d`, cross-repo abstention (EN/ZH, 126 records / 34 queries) |
+| `recall-eval` | [`huggingface/recall-eval`](https://huggingface.co/datasets/huggingface/recall-eval) | Real coding-agent traces (`funes-memory`, `sharegpt`, `swe-chat`; EN/ZH/PT; 139 sessions / 200 queries measured above) |
+| `longmemeval` | [`xiaowu0162/longmemeval-cleaned`](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned) | Long-horizon extraction, multi-session, temporal reasoning, knowledge updates, abstention |
+| `locomo` | [`snap-research/locomo`](https://github.com/snap-research/locomo) | Long multi-session conversations (`multi_hop`, `temporal`, `open_domain`, `single_hop`, adversarial abstention) |
+| `memory-agent-bench` | [`ai-hyz/MemoryAgentBench`](https://huggingface.co/datasets/ai-hyz/MemoryAgentBench) | Retrieval, test-time learning, long-range understanding, conflict resolution |
+| `stale` | [`STALEproj/STALE`](https://huggingface.co/datasets/STALEproj/STALE) | Implicit conflict and memory invalidation |
+| `membench` | [`mteb/MemBench`](https://huggingface.co/datasets/mteb/MemBench) | Factual vs reflective memory effectiveness and capacity |
+
+**Trade-offs & measurement boundaries**: Dual-layer isolation uses more aggregate hot slots across scopes (`100/192` vs flat `64/64` in `builtin`), and full `SessionStart` hook execution (`~2.6-2.9 ms` p95) trades a few milliseconds over raw file reads for redaction, budget enforcement, and `state.db` usage tracking. On `builtin` `implicit_invalidation` pairs (which deliberately use distinct `topic_key`s), pure lexical retrieval without running live Phase 2 semantic supersession reports `100%` contamination (overall `Contam@5 = 50.0%`); live consolidation resolves these via `ScopedPhase2Output.superseded_topics`.
+
+**Reproduce locally** (see [`SKILL.md`](.agents/skills/memory-bench/SKILL.md) for external dataset commands):
+
+```bash
+cargo build --release -p memory-bench
+./target/release/memory-bench --dataset-name builtin --scales 1000,10000 --queries-per-scale 120 --include-engram-cli
+```
+
 ## Configuration
 
 Most settings can be changed directly in **记忆 → 配置** (saved to `~/.agy-memory/config.json`, no Antigravity restart needed), including `auto_consolidate.cooldown_minutes` (`1-10080`, default `60`) and independent `phase2` gateway model / thinking / `reasoning_effort` (`low` | `medium` | `high`) options.

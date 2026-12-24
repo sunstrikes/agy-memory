@@ -26,3 +26,4 @@ tempfile = "3"
 thiserror = "2"
 walkdir = "2"
 codex-memory-core = { path = "crates/codex-memory-core" }
+agy-memory-cli = { path = "crates/agy-memory-cli" }

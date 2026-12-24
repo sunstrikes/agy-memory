@@ -104,6 +104,53 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 | **侧边栏面板（「记忆」）** | 内置于 Antigravity 左侧边栏的管理界面（无需额外常驻服务）：FTS5 搜索、置顶、软/硬删改记忆，面板内编辑与运维操作，浏览手册与 Git 历史，修改配置并支持热重启。 | 点击 Antigravity 左侧边栏 **记忆**（**记忆总览** / **双层手册** / **配置**）。 |
 | **自动更新** | 支持同时检查和更新 `agy-memory` 与 `engram`（支持 `stable` / `beta` 通道），校验失败或异常时自动回滚。 | 在 **记忆 → 配置** 一键操作，或运行 `agy-memory update`。 |
 
+## 性能对比（vs Codex v2）
+
+在隔离 release 基准测试（`crates/memory-bench`）中，`agy-memory` 对比 [`openai/codex@52baeae2`](https://github.com/openai/codex/tree/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories) Memory v2 本地基线（单层 `30d/64cap` Markdown 规则、`3153 B / 939 B / 3128 B` v2 模板、无 pin/引用留存、无 Engram 冷归档），在留存率、召回精度、显式冲突去污、跨仓拒答与 `SessionStart` Token 预算上均显著领先。
+
+### 核心实测数据（`--release`，`1k/10k` 规模）
+
+| 数据集与指标 | `codex-v2`（单层 30d/64） | `agy-memory`（`engram-fts5-direct`） | `agy-memory`（`engram-mcp-warm`） | 相对 `codex-v2` 提升 |
+|---|---:|---:|---:|---|
+| **`builtin`：热池 / 总可恢复留存率** | 65.7% / 65.7% | **88.6% / 100.0%** | **88.6% / 100.0%** | **+22.9 pp / +34.3 pp** |
+| **`builtin`：全局偏好 / 手册引用 / Pin 存活率** | 25.0% / 75.0% / 71.4% | **100.0% / 96.4% / 100.0%** | **100.0% / 96.4% / 100.0%** | **+75.0 / +21.4 / +28.6 pp** |
+| **`builtin`：召回 `Hit@1` / `Hit@5` / `MRR`** | 64.3% / 71.4% / 0.679 | **92.9% / 100.0% / 0.964** | 82.1% / **100.0%** / 0.911 | **+28.6 pp / +28.6 pp / +0.285** |
+| **`builtin`：`updated_conflict` `Contam@5`** | 100.0% | **0.0%** | **0.0%** | **-100.0 pp**（`topic_key` 覆盖） |
+| **`builtin`：跨仓负样本拒答率（`Abstention`）** | 50.0% | **100.0%** | 83.3% | **+50.0 pp**（`fts5-direct`） |
+| **`builtin`：`SessionStart` 注入 Token / `p95`** | 1939 tok / 0.005 ms | **1769 tok** / 2.62 ms | **1769 tok** / 2.62 ms | **-8.8% Token**（2500 硬上限） |
+| **`builtin`：`10k` 行 `Hit@5` / `MRR` / `p95`** | n/a（64 上限） | **100.0% / 0.966 / 0.78 ms** | **100.0% / 0.917 / 2.43 ms** | 10k 行 `< 3 ms`，召回零衰减 |
+| **`recall-eval`：`Hit@1` / `Hit@5` / `MRR`** | 10.0% / 28.0% / 0.163 | **14.0%** / 31.0% / 0.209 | 13.5% / **38.0% / 0.224** | **+4.0 pp `H@1` / +10.0 pp `H@5` / +0.061 `MRR`** |
+| **`recall-eval`：`SessionStart` 注入 Token / `p95`** | 2261 tok / 0.004 ms | **1444 tok** / 2.89 ms | **1444 tok** / 2.89 ms | **-36.1% Token**（2500 硬上限） |
+| **`recall-eval`：`10k` 行 `Hit@5` / `MRR` / `p95`** | n/a（64 上限） | 31.7% / **0.233** / **4.04 ms** | **33.3%** / 0.212 / 29.66 ms | 10k 噪声下保持稳定召回 |
+
+### 离线整理 Token 估算（`estimated_offline`，首轮 Prompt 输入）
+
+- **`builtin`（5 会话批次）**：`codex-v2` `8640 tok`，`agy-memory` 原生模式 `8734 tok`（`+1.1%`，靠每次 `SessionStart` 节省仅 **0.6 次会话**回本），`agy-memory-gateway-patch`（按需 `# Task Group` 选择性上下文）`9522 tok`（**5.2 次会话**回本，且单轮 JSON Patch 省去多轮整文件重写）。
+- **`recall-eval`（32 KB `MEMORY.md`）**：`codex-v2` `39796 tok`，`agy-memory` 原生模式 **`39497 tok`**（`-0.8%`，整理与启动注入双省），`agy-memory-gateway-patch` `40967 tok`（**1.4 次会话**回本）。
+
+### 支持的评测数据集
+
+基准工具（`crates/memory-bench`）与转换脚本（[`fetch_and_convert.py`](.agents/skills/memory-bench/scripts/fetch_and_convert.py)）支持内置双语套件与 6 个主流记忆评测集（外置数据下载至 `~/.cache/agy-memory-bench/`，不入库；字段映射与口径说明见 [`datasets.md`](.agents/skills/memory-bench/references/datasets.md)）：
+
+| 数据集 | 上游来源 | 核心评测维度 |
+|---|---|---|
+| `builtin` | `crates/memory-bench/src/dataset.rs` | 双层与引用驱逐、`v1->v2->v3` 显式冲突、独立 `topic_key` 隐式失效、全局偏好、`>30d` 冷归档、跨仓拒答（中英双语，126 条记录 / 34 条查询） |
+| `recall-eval` | [`huggingface/recall-eval`](https://huggingface.co/datasets/huggingface/recall-eval) | 真实编码 Agent 对话轨迹（`funes-memory`、`sharegpt`、`swe-chat`；EN/ZH/PT；上表实测 139 会话 / 200 查询） |
+| `longmemeval` | [`xiaowu0162/longmemeval-cleaned`](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned) | 长周期信息抽取、多会话推理、时序推理、知识更新、不可回答拒答 |
+| `locomo` | [`snap-research/locomo`](https://github.com/snap-research/locomo) | 超长多会话对话（`multi_hop`、`temporal`、`open_domain`、`single_hop` 与对抗拒答） |
+| `memory-agent-bench` | [`ai-hyz/MemoryAgentBench`](https://huggingface.co/datasets/ai-hyz/MemoryAgentBench) | 精确检索、测试时学习、长程理解、冲突解决与选择性遗忘 |
+| `stale` | [`STALEproj/STALE`](https://huggingface.co/datasets/STALEproj/STALE) | 隐式冲突与记忆失效判定 |
+| `membench` | [`mteb/MemBench`](https://huggingface.co/datasets/mteb/MemBench) | 事实型与反思型记忆的有效性、效率与容量 |
+
+**权衡与口径说明**：双层隔离会占用更多跨 scope 总热池槽位（`builtin` 为 `100/192` vs 单层 `64/64`），完整 `SessionStart` hook（`p95` 约 `2.6-2.9 ms`）相比纯文件读取多消耗约 2-3 ms 用于脱敏、预算截断与 `state.db` 热度记账；`builtin` 中 `implicit_invalidation` 刻意使用不同 `topic_key`，在不调用在线 LLM 的离线纯词法检索阶段污染率仍为 `100%`（综合 `Contam@5 = 50.0%`），在线整理时通过 `ScopedPhase2Output.superseded_topics` 执行非 pin 软删除闭环。
+
+**本地复现命令**（外置数据集拉取与运行方式见 [`SKILL.md`](.agents/skills/memory-bench/SKILL.md)）：
+
+```bash
+cargo build --release -p memory-bench
+./target/release/memory-bench --dataset-name builtin --scales 1000,10000 --queries-per-scale 120 --include-engram-cli
+```
+
 ## 配置
 
 绝大多数选项都可以直接在 **记忆 → 配置** 中修改（保存到 `~/.agy-memory/config.json`，无需重启 Antigravity），包括 `auto_consolidate.cooldown_minutes`（`1-10080`，默认 `60`）以及独立的 `phase2` 网关模型、思考开关和 `reasoning_effort`（`low` | `medium` | `high`）。

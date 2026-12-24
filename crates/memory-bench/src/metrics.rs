@@ -30,6 +30,10 @@ pub fn safe_ratio(num: usize, den: usize) -> f64 {
     }
 }
 
+pub fn opt_ratio(num: usize, den: usize) -> Option<f64> {
+    (den > 0).then(|| num as f64 / den as f64)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LatencySummary {
     pub samples: usize,
@@ -56,18 +60,22 @@ pub struct EvictionMetrics {
     pub variant: String,
     pub policy_desc: String,
     pub total_records: usize,
+    /// Total hot slot budget across all active pools (`64` flat vs `scopes * 64` dual-layer).
+    pub max_hot_slots: usize,
     pub selected_count: usize,
     pub pruned_count: usize,
     pub inactive_pruned: usize,
     pub overflow_pruned: usize,
     /// Future-needed memories retained inside the hot `selected` set.
     pub hot_retention_recall: f64,
-    /// Future-needed memories reachable via hot `selected` OR cold archive (Engram).
+    /// Future-needed memories retained in hot `selected` OR surviving in the deduplicated cold archive.
     pub total_recoverable_recall: f64,
     /// Fraction of hot-evicted records that are genuinely stale/unused/superseded.
     pub eviction_precision: f64,
     /// Fraction of pinned/durable rules still surviving in hot `selected`.
     pub pinned_survival_rate: f64,
+    /// Fraction of handbook-cited entries still surviving in hot `selected`.
+    pub cited_survival_rate: Option<f64>,
     /// Fraction of cross-repo global preferences still surviving in hot `selected`.
     pub global_pref_survival_rate: f64,
     /// Fraction of superseded records still occupying active `selected` slots.
@@ -82,11 +90,16 @@ pub struct EvictionMetrics {
 pub struct CategoryBreakdown {
     pub category: String,
     pub count: usize,
+    pub queries_positive: usize,
+    pub queries_with_stale: usize,
+    pub queries_negative: usize,
     pub hit_at_1: f64,
     pub hit_at_5: f64,
     pub mrr: f64,
-    pub contamination_at_5: f64,
-    pub abstention_acc: f64,
+    /// Fraction of queries *with non-empty `stale_ids`* whose top-5 contains a stale ID (`None` if 0).
+    pub contamination_at_5: Option<f64>,
+    /// Fraction of negative queries returning zero hits (`None` if 0 negative queries).
+    pub abstention_acc: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -95,24 +108,28 @@ pub struct RecallMetrics {
     pub backend: String,
     pub db_rows: usize,
     pub queries_positive: usize,
+    pub queries_with_stale: usize,
     pub queries_negative: usize,
     pub hit_at_1: f64,
     pub hit_at_5: f64,
     pub mrr: f64,
-    /// Fraction of positive queries whose top-5 contains at least one superseded/stale ID (StaleBench).
-    pub contamination_at_5: f64,
-    /// Fraction of negative/out-of-scope queries that correctly returned zero active hits.
-    pub abstention_acc: f64,
+    /// Fraction of positive queries *that have `stale_ids`* whose top-5 contains at least one stale ID.
+    pub contamination_at_5: Option<f64>,
+    /// Fraction of negative/out-of-scope queries that correctly returned zero active hits (`None` if 0).
+    pub abstention_acc: Option<f64>,
     pub reply_tokens_p50: f64,
     pub reply_tokens_p95: f64,
     pub latency: LatencySummary,
     pub by_category: Vec<CategoryBreakdown>,
+    pub by_language: Vec<CategoryBreakdown>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryEval {
     pub category: String,
+    pub language: String,
     pub is_negative: bool,
+    pub has_stale_candidates: bool,
     pub rank: Option<usize>,
     pub contaminated_top5: bool,
     pub returned_any: bool,
@@ -133,77 +150,101 @@ impl QueryEval {
     }
 }
 
+struct SliceStats {
+    queries_positive: usize,
+    queries_with_stale: usize,
+    queries_negative: usize,
+    hit_at_1: f64,
+    hit_at_5: f64,
+    mrr: f64,
+    contamination_at_5: Option<f64>,
+    abstention_acc: Option<f64>,
+}
+
+fn summarize_slice(evals: &[&QueryEval]) -> SliceStats {
+    let pos: Vec<&&QueryEval> = evals.iter().filter(|e| !e.is_negative).collect();
+    let stale_pos: Vec<&&&QueryEval> = pos.iter().filter(|e| e.has_stale_candidates).collect();
+    let neg: Vec<&&QueryEval> = evals.iter().filter(|e| e.is_negative).collect();
+    let pos_n = pos.len();
+    let stale_n = stale_pos.len();
+    let neg_n = neg.len();
+
+    let mrr = if pos_n == 0 {
+        0.0
+    } else {
+        pos.iter().map(|e| e.reciprocal_rank()).sum::<f64>() / pos_n as f64
+    };
+
+    SliceStats {
+        queries_positive: pos_n,
+        queries_with_stale: stale_n,
+        queries_negative: neg_n,
+        hit_at_1: safe_ratio(pos.iter().filter(|e| e.hit_at(1)).count(), pos_n),
+        hit_at_5: safe_ratio(pos.iter().filter(|e| e.hit_at(5)).count(), pos_n),
+        mrr,
+        contamination_at_5: opt_ratio(
+            stale_pos.iter().filter(|e| e.contaminated_top5).count(),
+            stale_n,
+        ),
+        abstention_acc: opt_ratio(neg.iter().filter(|e| !e.returned_any).count(), neg_n),
+    }
+}
+
+fn group_breakdowns<F>(evals: &[QueryEval], key_fn: F) -> Vec<CategoryBreakdown>
+where
+    F: Fn(&QueryEval) -> &str,
+{
+    let mut keys: Vec<String> = evals.iter().map(|e| key_fn(e).to_string()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .map(|k| {
+            let sub: Vec<&QueryEval> = evals.iter().filter(|e| key_fn(e) == k).collect();
+            let st = summarize_slice(&sub);
+            CategoryBreakdown {
+                category: k,
+                count: sub.len(),
+                queries_positive: st.queries_positive,
+                queries_with_stale: st.queries_with_stale,
+                queries_negative: st.queries_negative,
+                hit_at_1: st.hit_at_1,
+                hit_at_5: st.hit_at_5,
+                mrr: st.mrr,
+                contamination_at_5: st.contamination_at_5,
+                abstention_acc: st.abstention_acc,
+            }
+        })
+        .collect()
+}
+
 pub fn aggregate_recall(
     variant: &str,
     backend: &str,
     db_rows: usize,
     evals: &[QueryEval],
 ) -> RecallMetrics {
-    let pos: Vec<&QueryEval> = evals.iter().filter(|e| !e.is_negative).collect();
-    let neg: Vec<&QueryEval> = evals.iter().filter(|e| e.is_negative).collect();
-    let pos_n = pos.len();
-    let neg_n = neg.len();
-
-    let hit1 = safe_ratio(pos.iter().filter(|e| e.hit_at(1)).count(), pos_n);
-    let hit5 = safe_ratio(pos.iter().filter(|e| e.hit_at(5)).count(), pos_n);
-    let mrr = if pos_n == 0 {
-        0.0
-    } else {
-        pos.iter().map(|e| e.reciprocal_rank()).sum::<f64>() / pos_n as f64
-    };
-    let contam5 = safe_ratio(pos.iter().filter(|e| e.contaminated_top5).count(), pos_n);
-    let abst = safe_ratio(neg.iter().filter(|e| !e.returned_any).count(), neg_n);
-
+    let refs: Vec<&QueryEval> = evals.iter().collect();
+    let st = summarize_slice(&refs);
     let tokens: Vec<f64> = evals.iter().map(|e| e.reply_tokens as f64).collect();
     let lats: Vec<f64> = evals.iter().map(|e| e.latency_ms).collect();
-
-    let mut categories: Vec<String> = evals.iter().map(|e| e.category.clone()).collect();
-    categories.sort();
-    categories.dedup();
-    let by_category = categories
-        .into_iter()
-        .map(|cat| {
-            let sub: Vec<&QueryEval> = evals.iter().filter(|e| e.category == cat).collect();
-            let sub_pos: Vec<&&QueryEval> = sub.iter().filter(|e| !e.is_negative).collect();
-            let sub_neg: Vec<&&QueryEval> = sub.iter().filter(|e| e.is_negative).collect();
-            let sub_mrr = if sub_pos.is_empty() {
-                0.0
-            } else {
-                sub_pos.iter().map(|e| e.reciprocal_rank()).sum::<f64>() / sub_pos.len() as f64
-            };
-            CategoryBreakdown {
-                category: cat,
-                count: sub.len(),
-                hit_at_1: safe_ratio(sub_pos.iter().filter(|e| e.hit_at(1)).count(), sub_pos.len()),
-                hit_at_5: safe_ratio(sub_pos.iter().filter(|e| e.hit_at(5)).count(), sub_pos.len()),
-                mrr: sub_mrr,
-                contamination_at_5: safe_ratio(
-                    sub_pos.iter().filter(|e| e.contaminated_top5).count(),
-                    sub_pos.len(),
-                ),
-                abstention_acc: safe_ratio(
-                    sub_neg.iter().filter(|e| !e.returned_any).count(),
-                    sub_neg.len(),
-                ),
-            }
-        })
-        .collect();
 
     RecallMetrics {
         variant: variant.to_string(),
         backend: backend.to_string(),
         db_rows,
-        queries_positive: pos_n,
-        queries_negative: neg_n,
-        hit_at_1: hit1,
-        hit_at_5: hit5,
-        mrr,
-        contamination_at_5: contam5,
-        abstention_acc: abst,
+        queries_positive: st.queries_positive,
+        queries_with_stale: st.queries_with_stale,
+        queries_negative: st.queries_negative,
+        hit_at_1: st.hit_at_1,
+        hit_at_5: st.hit_at_5,
+        mrr: st.mrr,
+        contamination_at_5: st.contamination_at_5,
+        abstention_acc: st.abstention_acc,
         reply_tokens_p50: percentile(&tokens, 50.0),
         reply_tokens_p95: percentile(&tokens, 95.0),
         latency: LatencySummary::from_ms(&lats),
-        by_category,
+        by_category: group_breakdowns(evals, |e| e.category.as_str()),
+        by_language: group_breakdowns(evals, |e| e.language.as_str()),
     }
 }
 
@@ -213,6 +254,8 @@ pub struct SessionStartMetrics {
     pub injected_tokens: usize,
     pub budget_cap_tokens: Option<usize>,
     pub budget_utilization: Option<f64>,
+    pub memory_md_bytes: usize,
+    pub memory_md_cap_bytes: Option<usize>,
     pub truncated: bool,
     pub latency: LatencySummary,
 }
@@ -253,6 +296,8 @@ pub struct ScaleLatencyRow {
     pub backend: String,
     pub db_rows: usize,
     pub query_count: usize,
+    pub hit_at_5: f64,
+    pub mrr: f64,
     pub reply_tokens_p50: f64,
     pub latency: LatencySummary,
 }
@@ -278,7 +323,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percentile_and_aggregation_behave_accurately() {
+    fn percentile_and_aggregation_use_stale_denominator_and_opt_abstention() {
         let vals = vec![10.0, 20.0, 30.0, 40.0, 100.0];
         assert_eq!(percentile(&vals, 50.0), 30.0);
         assert_eq!(percentile(&vals, 95.0), 100.0);
@@ -286,7 +331,9 @@ mod tests {
         let evals = vec![
             QueryEval {
                 category: "decision".into(),
+                language: "en".into(),
                 is_negative: false,
+                has_stale_candidates: false,
                 rank: Some(1),
                 contaminated_top5: false,
                 returned_any: true,
@@ -295,7 +342,9 @@ mod tests {
             },
             QueryEval {
                 category: "updated_conflict".into(),
+                language: "zh".into(),
                 is_negative: false,
+                has_stale_candidates: true,
                 rank: Some(2),
                 contaminated_top5: true,
                 returned_any: true,
@@ -304,7 +353,9 @@ mod tests {
             },
             QueryEval {
                 category: "negative_abstention".into(),
+                language: "en".into(),
                 is_negative: true,
+                has_stale_candidates: false,
                 rank: None,
                 contaminated_top5: false,
                 returned_any: false,
@@ -316,8 +367,16 @@ mod tests {
         assert!((m.hit_at_1 - 0.5).abs() < 1e-9);
         assert!((m.hit_at_5 - 1.0).abs() < 1e-9);
         assert!((m.mrr - 0.75).abs() < 1e-9);
-        assert!((m.contamination_at_5 - 0.5).abs() < 1e-9);
-        assert!((m.abstention_acc - 1.0).abs() < 1e-9);
+        // Only 1 query has stale_ids and it was contaminated => 100%, not diluted by `decision`!
+        assert_eq!(m.queries_with_stale, 1);
+        assert!((m.contamination_at_5.unwrap() - 1.0).abs() < 1e-9);
+        assert!((m.abstention_acc.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(m.by_language.len(), 2);
+
+        // No negative / stale queries => None (rendered as `n/a`), never misleading `0.0%`.
+        let only_dec = aggregate_recall("v", "b", 10, &evals[..1]);
+        assert_eq!(only_dec.contamination_at_5, None);
+        assert_eq!(only_dec.abstention_acc, None);
     }
 
     #[test]

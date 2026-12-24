@@ -7,50 +7,119 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use crate::metrics::BenchmarkReport;
+use crate::metrics::{BenchmarkReport, CategoryBreakdown};
+
+fn fmt_opt_pct(val: Option<f64>, decimals: usize) -> String {
+    match val {
+        Some(v) => format!("{:.prec$}%", v * 100.0, prec = decimals),
+        None => "n/a".into(),
+    }
+}
+
+fn fmt_category_cell(c: Option<&CategoryBreakdown>) -> String {
+    let Some(c) = c else {
+        return "n/a".into();
+    };
+    if c.queries_positive == 0 && c.queries_negative > 0 {
+        return format!("abst {}", fmt_opt_pct(c.abstention_acc, 0));
+    }
+    let mut parts = vec![format!("H@5 {:.0}%", c.hit_at_5 * 100.0)];
+    if let Some(contam) = c.contamination_at_5 {
+        parts.push(format!("C@5 {:.0}%", contam * 100.0));
+    }
+    if let Some(abst) = c.abstention_acc {
+        parts.push(format!("abst {:.0}%", abst * 100.0));
+    }
+    parts.join(" / ")
+}
+
+fn ordered_categories(report: &BenchmarkReport) -> Vec<String> {
+    let preferred = [
+        "global_pref",
+        "decision",
+        "updated_conflict",
+        "implicit_invalidation",
+        "cold_archived",
+        "negative_abstention",
+    ];
+    let mut all: Vec<String> = report
+        .recall
+        .iter()
+        .flat_map(|r| r.by_category.iter().map(|c| c.category.clone()))
+        .collect();
+    all.sort();
+    all.dedup();
+
+    let mut ordered = Vec::with_capacity(all.len());
+    for p in preferred {
+        if let Some(pos) = all.iter().position(|c| c == p) {
+            ordered.push(all.remove(pos));
+        }
+    }
+    ordered.extend(all);
+    ordered
+}
+
+fn ordered_languages(report: &BenchmarkReport) -> Vec<String> {
+    let mut langs: Vec<String> = report
+        .recall
+        .iter()
+        .flat_map(|r| r.by_language.iter().map(|c| c.category.clone()))
+        .collect();
+    langs.sort();
+    langs.dedup();
+    langs
+}
 
 pub fn render_markdown(report: &BenchmarkReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# agy-memory vs codex-native Benchmark");
+    let _ = writeln!(out, "# agy-memory (main) vs codex-v2 Benchmark");
     let _ = writeln!(out, "- dataset: `{}`", report.dataset_name);
     let _ = writeln!(out, "- generated_at: `{}`", report.generated_at);
     let _ = writeln!(out, "- reference_now: `{}`", report.reference_now);
     let _ = writeln!(out, "- token_mode: `{}`", report.token_mode);
     let _ = writeln!(out, "- baseline_note: {}\n", report.baseline_note);
 
-    let _ = writeln!(out, "## 1. Eviction & Selection Replay (Layer 1 — deterministic)");
-    let _ = writeln!(
-        out,
-        "| variant | sel | pruned | hot_recall | total_recall | evict_prec | pin_surv | global_surv | stale_in_sel | hot_tok | cold_tok |"
-    );
-    let _ = writeln!(
-        out,
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-    );
-    for e in &report.eviction {
+    if !report.eviction.is_empty() {
+        let _ = writeln!(out, "## 1. Eviction & Selection Replay (Layer 1 — deterministic)");
         let _ = writeln!(
             out,
-            "| `{}` | {} | {} | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {} | {} |",
-            e.variant,
-            e.selected_count,
-            e.pruned_count,
-            e.hot_retention_recall * 100.0,
-            e.total_recoverable_recall * 100.0,
-            e.eviction_precision * 100.0,
-            e.pinned_survival_rate * 100.0,
-            e.global_pref_survival_rate * 100.0,
-            e.stale_contamination_rate * 100.0,
-            e.active_pool_tokens,
-            e.cold_archive_tokens,
+            "| variant | sel/slots | pruned | hot_recall | total_recall | evict_prec | pin_surv | cited_surv | global_surv | stale_in_sel | hot_tok | cold_tok |"
         );
+        let _ = writeln!(
+            out,
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        );
+        for e in &report.eviction {
+            let _ = writeln!(
+                out,
+                "| `{}` | {}/{} | {} | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {} | {:.1}% | {:.1}% | {} | {} |",
+                e.variant,
+                e.selected_count,
+                e.max_hot_slots,
+                e.pruned_count,
+                e.hot_retention_recall * 100.0,
+                e.total_recoverable_recall * 100.0,
+                e.eviction_precision * 100.0,
+                e.pinned_survival_rate * 100.0,
+                fmt_opt_pct(e.cited_survival_rate, 1),
+                e.global_pref_survival_rate * 100.0,
+                e.stale_contamination_rate * 100.0,
+                e.active_pool_tokens,
+                e.cold_archive_tokens,
+            );
+        }
     }
 
     let _ = writeln!(out, "\n## 2. SessionStart Injection Tokens & Latency");
     let _ = writeln!(
         out,
-        "| variant | injected_tok | cap_tok | util | truncated | p50_ms | p95_ms | p99_ms |"
+        "| variant | injected_tok | cap_tok | util | mem_bytes | mem_cap | truncated | p50_ms | p95_ms | p99_ms |"
     );
-    let _ = writeln!(out, "| :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: |");
+    let _ = writeln!(
+        out,
+        "| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |"
+    );
     for s in &report.session_start {
         let cap = s
             .budget_cap_tokens
@@ -60,13 +129,19 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
             .budget_utilization
             .map(|u| format!("{:.1}%", u * 100.0))
             .unwrap_or_else(|| "n/a".into());
+        let mem_cap = s
+            .memory_md_cap_bytes
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "none".into());
         let _ = writeln!(
             out,
-            "| `{}` | {} | {} | {} | {} | {:.3} | {:.3} | {:.3} |",
+            "| `{}` | {} | {} | {} | {} | {} | {} | {:.3} | {:.3} | {:.3} |",
             s.variant,
             s.injected_tokens,
             cap,
             util,
+            s.memory_md_bytes,
+            mem_cap,
             if s.truncated { "yes" } else { "no" },
             s.latency.p50_ms,
             s.latency.p95_ms,
@@ -86,15 +161,15 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
     for r in &report.recall {
         let _ = writeln!(
             out,
-            "| `{}` | `{}` | {} | {:.1}% | {:.1}% | {:.3} | {:.1}% | {:.1}% | {:.0} | {:.0} | {:.3} | {:.3} |",
+            "| `{}` | `{}` | {} | {:.1}% | {:.1}% | {:.3} | {} | {} | {:.0} | {:.0} | {:.3} | {:.3} |",
             r.variant,
             r.backend,
             r.db_rows,
             r.hit_at_1 * 100.0,
             r.hit_at_5 * 100.0,
             r.mrr,
-            r.contamination_at_5 * 100.0,
-            r.abstention_acc * 100.0,
+            fmt_opt_pct(r.contamination_at_5, 1),
+            fmt_opt_pct(r.abstention_acc, 1),
             r.reply_tokens_p50,
             r.reply_tokens_p95,
             r.latency.p50_ms,
@@ -102,53 +177,68 @@ pub fn render_markdown(report: &BenchmarkReport) -> String {
         );
     }
 
-    let _ = writeln!(out, "\n### Per-Category Breakdown (Hit@5 / Contam@5 / Abstention)");
-    let _ = writeln!(
-        out,
-        "| variant | backend | decision | updated_conflict | implicit_invalidation | cold_archived | negative_abstention |"
-    );
-    let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |");
-    for r in &report.recall {
-        let cell = |name: &str, is_neg: bool, has_stale: bool| -> String {
-            match r.by_category.iter().find(|c| c.category == name) {
-                None => "n/a".into(),
-                Some(c) if is_neg => format!("abst {:.0}%", c.abstention_acc * 100.0),
-                Some(c) if has_stale => format!(
-                    "H@5 {:.0}% / C@5 {:.0}%",
-                    c.hit_at_5 * 100.0,
-                    c.contamination_at_5 * 100.0
-                ),
-                Some(c) => format!("H@5 {:.0}%", c.hit_at_5 * 100.0),
+    let categories = ordered_categories(report);
+    if !categories.is_empty() {
+        let _ = writeln!(out, "\n### Per-Category Breakdown (Hit@5 / Contam@5 / Abstention)");
+        let mut header = String::from("| variant | backend |");
+        let mut sep = String::from("| :--- | :--- |");
+        for cat in &categories {
+            let _ = write!(header, " {cat} |");
+            sep.push_str(" :--- |");
+        }
+        let _ = writeln!(out, "{header}");
+        let _ = writeln!(out, "{sep}");
+        for r in &report.recall {
+            let mut row = format!("| `{}` | `{}` |", r.variant, r.backend);
+            for cat in &categories {
+                let c = r.by_category.iter().find(|x| x.category == *cat);
+                let _ = write!(row, " {} |", fmt_category_cell(c));
             }
-        };
-        let _ = writeln!(
-            out,
-            "| `{}` | `{}` | {} | {} | {} | {} | {} |",
-            r.variant,
-            r.backend,
-            cell("decision", false, false),
-            cell("updated_conflict", false, true),
-            cell("implicit_invalidation", false, true),
-            cell("cold_archived", false, false),
-            cell("negative_abstention", true, false),
-        );
+            let _ = writeln!(out, "{row}");
+        }
+    }
+
+    let langs = ordered_languages(report);
+    if langs.len() >= 2 {
+        let _ = writeln!(out, "\n### Per-Language Breakdown (Hit@5 / Contam@5 / Abstention)");
+        let mut header = String::from("| variant | backend |");
+        let mut sep = String::from("| :--- | :--- |");
+        for lang in &langs {
+            let _ = write!(header, " {lang} |");
+            sep.push_str(" :--- |");
+        }
+        let _ = writeln!(out, "{header}");
+        let _ = writeln!(out, "{sep}");
+        for r in &report.recall {
+            let mut row = format!("| `{}` | `{}` |", r.variant, r.backend);
+            for lang in &langs {
+                let c = r.by_language.iter().find(|x| x.category == *lang);
+                let _ = write!(row, " {} |", fmt_category_cell(c));
+            }
+            let _ = writeln!(out, "{row}");
+        }
     }
 
     if !report.scale_latency.is_empty() {
-        let _ = writeln!(out, "\n## 4. Recall Latency Scale Sweep");
+        let _ = writeln!(out, "\n## 4. Recall Latency & Stability Scale Sweep");
         let _ = writeln!(
             out,
-            "| variant | backend | db_rows | queries | q_tok_p50 | p50_ms | p95_ms | p99_ms |"
+            "| variant | backend | db_rows | queries | hit@5 | mrr | q_tok_p50 | p50_ms | p95_ms | p99_ms |"
         );
-        let _ = writeln!(out, "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+        let _ = writeln!(
+            out,
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        );
         for s in &report.scale_latency {
             let _ = writeln!(
                 out,
-                "| `{}` | `{}` | {} | {} | {:.0} | {:.3} | {:.3} | {:.3} |",
+                "| `{}` | `{}` | {} | {} | {:.1}% | {:.3} | {:.0} | {:.3} | {:.3} | {:.3} |",
                 s.variant,
                 s.backend,
                 s.db_rows,
                 s.query_count,
+                s.hit_at_5 * 100.0,
+                s.mrr,
                 s.reply_tokens_p50,
                 s.latency.p50_ms,
                 s.latency.p95_ms,
@@ -224,6 +314,7 @@ pub fn append_jsonl(path: &Path, report: &BenchmarkReport) -> Result<()> {
             "hit@5": r.hit_at_5,
             "mrr": r.mrr,
             "contam@5": r.contamination_at_5,
+            "queries_with_stale": r.queries_with_stale,
             "abstention_acc": r.abstention_acc,
             "ss_tok": ss.map(|x| x.injected_tokens),
             "q_tok_p50": r.reply_tokens_p50,

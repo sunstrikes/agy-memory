@@ -24,7 +24,9 @@ pub use extensions::{
     seed_ad_hoc_extension,
 };
 pub use patch::{
-    MemoryPatchOp, ScopedPhase2Output, apply_memory_md_patches, scoped_phase2_output_schema,
+    MemoryGroupSection, MemoryPatchOp, ScopedPhase2Output, SelectiveMemoryContext,
+    apply_memory_md_patches, build_selective_memory_context, parse_task_group_sections,
+    scoped_phase2_output_schema,
 };
 pub use phase1_output::{Phase1Output, Stage1Record, phase1_output_schema};
 pub use prompts::{
