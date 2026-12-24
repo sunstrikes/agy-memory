@@ -10,11 +10,13 @@ use crate::redact::estimate_tokens;
 use crate::workspace::{
     WORKSPACE_DIFF_FILENAME, ensure_default_gitignore, remove_memory_symlinks,
 };
+use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 const ROLLOUT_SUMMARIES_SUBDIR: &str = "rollout_summaries";
 const RAW_MEMORIES_FILENAME: &str = "raw_memories.md";
@@ -26,6 +28,15 @@ const ROLLOUT_SLUG_MAX_LEN: usize = 60;
 const SHORT_HASH_ALPHABET: &[u8; 62] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const TRUNCATION_NOTICE: &str = "\n[... truncated to fit budget ...]\n";
+const GLOBAL_SIGNAL_TRUNCATION_NOTICE: &str = "\n[... truncated ...]\n";
+
+/// Hard UTF-8 byte ceiling for concise cross-project `global/rollout_summaries/*.md` files.
+pub const DEFAULT_GLOBAL_SIGNAL_MAX_BYTES: usize = 2_048;
+
+static CITED_ROLLOUT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"rollout_summaries/([^\s/\\`'"()\[\]{}<>,:;#]+)"#)
+        .expect("valid cited rollout filename regex")
+});
 
 /// Required level-2 headings for strict `memory_summary.md` validation (mirrors Codex V2).
 pub const REQUIRED_SUMMARY_HEADINGS: &[&str] = &[
@@ -199,6 +210,112 @@ pub fn rebuild_raw_memories_file(
     let body = render_raw_memories(records, max_records);
     fs::write(&path, body).map_err(|e| CoreError::io(&path, e))?;
     Ok(path)
+}
+
+/// Deletes legacy `<scope_root>/raw_memories.md` if present; returns `Ok(true)` if removed.
+pub fn remove_obsolete_raw_memories(scope_root: &Path) -> Result<bool, CoreError> {
+    let path = scope_root.join(RAW_MEMORIES_FILENAME);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CoreError::io(&path, err)),
+    }
+}
+
+/// Renders a compact cross-project global signal rollout (`<= 2048` UTF-8 bytes) using
+/// ONLY `record.raw_memory` (never copies the full project `rollout_summary`).
+pub fn render_global_signal_rollout(
+    record: &Stage1Record,
+    source_repo_id: Option<&str>,
+) -> String {
+    let repo_label = source_repo_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+
+    let mut header = String::new();
+    let _ = writeln!(header, "thread_id: {}", record.thread_id);
+    let _ = writeln!(header, "updated_at: {}", record.source_updated_at.to_rfc3339());
+    let _ = writeln!(header, "source_repo_id: {repo_label}");
+    let _ = writeln!(header, "cwd: {}", record.cwd.display());
+    let _ = writeln!(header);
+
+    if header.len() >= DEFAULT_GLOBAL_SIGNAL_MAX_BYTES {
+        let cut = prev_utf8_boundary(&header, DEFAULT_GLOBAL_SIGNAL_MAX_BYTES.saturating_sub(1));
+        let mut out = header[..cut].to_string();
+        if out.len() < DEFAULT_GLOBAL_SIGNAL_MAX_BYTES {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    let body = record.raw_memory.trim();
+    if body.is_empty() {
+        return header;
+    }
+
+    if header.len() + body.len() < DEFAULT_GLOBAL_SIGNAL_MAX_BYTES {
+        return format!("{header}{body}\n");
+    }
+
+    let available = DEFAULT_GLOBAL_SIGNAL_MAX_BYTES - header.len();
+    if available > GLOBAL_SIGNAL_TRUNCATION_NOTICE.len() + 4 {
+        let body_budget = available - GLOBAL_SIGNAL_TRUNCATION_NOTICE.len();
+        let cut = prev_utf8_boundary(body, body_budget);
+        format!("{header}{}{GLOBAL_SIGNAL_TRUNCATION_NOTICE}", &body[..cut])
+    } else {
+        let body_budget = available.saturating_sub(1);
+        let cut = prev_utf8_boundary(body, body_budget);
+        format!("{header}{}\n", &body[..cut])
+    }
+}
+
+/// Extracts `<filename>.md` entries referenced via `rollout_summaries/<filename>.md`
+/// inside `MEMORY.md`, stripping trailing Markdown/prose punctuation.
+pub fn extract_cited_rollout_filenames(memory_md: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for caps in CITED_ROLLOUT_RE.captures_iter(memory_md) {
+        let raw = &caps[1];
+        let trimmed = raw.trim_end_matches(['.', '*']);
+        if trimmed.len() <= 3
+            || !trimmed.ends_with(".md")
+            || trimmed.starts_with('.')
+            || trimmed.contains("..")
+            || trimmed.contains('*')
+            || trimmed.contains('?')
+        {
+            continue;
+        }
+        out.insert(trimmed.to_string());
+    }
+    out
+}
+
+/// Strictly validates a `MEMORY.md` handbook: must be non-empty and `content.len() <= max_bytes`.
+pub fn validate_memory_handbook_strict(content: &str, max_bytes: usize) -> Result<(), CoreError> {
+    if content.trim().is_empty() {
+        return Err(CoreError::Validation(
+            "MEMORY.md must be non-empty".to_string(),
+        ));
+    }
+    if content.len() > max_bytes {
+        return Err(CoreError::Validation(format!(
+            "MEMORY.md exceeds byte cap: {} bytes (max {max_bytes} bytes)",
+            content.len()
+        )));
+    }
+    Ok(())
+}
+
+fn prev_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 /// Writes canonical rollout summary files under `<scope_root>/rollout_summaries/` for the
@@ -606,5 +723,72 @@ mod tests {
         paths.ensure_root_layout().unwrap();
         let second = fs::read_to_string(root.join(".gitignore")).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn validate_memory_handbook_strict_checks_non_empty_and_byte_cap() {
+        assert!(validate_memory_handbook_strict("# Task Group: Demo\n- ok\n", 100).is_ok());
+        assert!(validate_memory_handbook_strict("   \n\t", 100).is_err());
+        let over = "中".repeat(10); // 30 UTF-8 bytes
+        assert!(validate_memory_handbook_strict(&over, 30).is_ok());
+        let err = validate_memory_handbook_strict(&over, 29).unwrap_err().to_string();
+        assert!(err.contains("30 bytes") && err.contains("max 29 bytes"), "{err}");
+    }
+
+    #[test]
+    fn remove_obsolete_raw_memories_returns_true_only_when_deleted() {
+        let dir = TempDir::new().unwrap();
+        let scope = dir.path().join("global");
+        fs::create_dir_all(&scope).unwrap();
+        assert!(!remove_obsolete_raw_memories(&scope).unwrap());
+        fs::write(scope.join("raw_memories.md"), "legacy").unwrap();
+        assert!(remove_obsolete_raw_memories(&scope).unwrap());
+        assert!(!scope.join("raw_memories.md").exists());
+        assert!(!remove_obsolete_raw_memories(&scope).unwrap());
+    }
+
+    #[test]
+    fn render_global_signal_rollout_bounds_utf8_and_excludes_rollout_summary() {
+        let mut rec = sample_record("conv-global", Some("prefs"));
+        rec.rollout_summary = "MUST_NOT_APPEAR_FULL_PROJECT_SUMMARY".to_string();
+        rec.raw_memory = format!("中文偏好 {}", "优".repeat(1200));
+
+        let rendered = render_global_signal_rollout(&rec, Some("demo__1234abcd"));
+        assert!(rendered.len() <= DEFAULT_GLOBAL_SIGNAL_MAX_BYTES);
+        assert!(rendered.contains("thread_id: conv-global"));
+        assert!(rendered.contains("updated_at: 2026-05-10T09:30:00+00:00"));
+        assert!(rendered.contains("source_repo_id: demo__1234abcd"));
+        assert!(rendered.contains("cwd: /workspace/project"));
+        assert!(rendered.contains("[... truncated ...]"));
+        assert!(!rendered.contains("MUST_NOT_APPEAR_FULL_PROJECT_SUMMARY"));
+
+        // Short signal with None repo_id fits intact.
+        rec.raw_memory = "Prefers concise diffs.".to_string();
+        let short = render_global_signal_rollout(&rec, None);
+        assert!(short.contains("source_repo_id: none"));
+        assert!(short.contains("Prefers concise diffs."));
+        assert!(!short.contains("truncated"));
+    }
+
+    #[test]
+    fn extract_cited_rollout_filenames_strips_punctuation_and_ignores_globs() {
+        let md = "\
+See (rollout_summaries/2026-05-10_a-Ab12.md), `rollout_summaries/2026-05-10_b-Cd34.md`,
+[link](projects/demo/rollout_summaries/2026-05-10_c.md):12-20,
+and [ref rollout_summaries/2026-05-10_d.md]. Trailing dot rollout_summaries/2026-05-10_e.md.
+Ignore rollout_summaries/*.md and rollout_summaries/<file>.md and rollout_summaries/../bad.md.
+";
+        let cited = extract_cited_rollout_filenames(md);
+        let expected: HashSet<String> = [
+            "2026-05-10_a-Ab12.md",
+            "2026-05-10_b-Cd34.md",
+            "2026-05-10_c.md",
+            "2026-05-10_d.md",
+            "2026-05-10_e.md",
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(cited, expected);
     }
 }

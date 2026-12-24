@@ -23,4 +23,4 @@ Return one JSON object (or a JSON array when given a multi-unit `<phase1_unit>` 
   - `# <one-sentence summary>` + brief `Rollout context` (cwd/branch/objective)
   - `## Task <n>: <name>` with `Outcome: <success|partial|fail|uncertain>`, concrete `Preference signals` (with short quote & scope when present), `Key facts / commands / paths`, `Failures & prevention`, and exact safe `References`.
 - `raw_memory` (string, required): **ultra-compact** 2–5 one-line index bullets (keywords, task outcome, key command/path/shield) for project indexing — **do NOT duplicate `rollout_summary` prose** (use `""` when nothing project-scoped applies).
-- `global_raw_memory` (string, optional): strictly cross-project user operating preferences, communication habits, or machine/tooling rules for `global/` (compact bullets; `""` if none).
+- `global_raw_memory` (string, optional): strictly concise cross-project user operating preferences, communication habits, or machine/tooling rules for `global/` (`<= 2 KB` / 2048 UTF-8 bytes; compact bullets only — **do NOT duplicate the full project `rollout_summary`**; `""` if none).

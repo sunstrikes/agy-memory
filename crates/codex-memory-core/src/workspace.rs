@@ -5,7 +5,10 @@
 
 use crate::error::CoreError;
 use crate::prompts::TokenBudgets;
-use crate::storage::validate_memory_summary_strict;
+use crate::storage::{
+    extract_cited_rollout_filenames, validate_memory_handbook_strict,
+    validate_memory_summary_strict,
+};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -408,8 +411,9 @@ pub fn reset_git_repository(root: &Path, message: &str) -> Result<Option<String>
     current_head_sha(root)
 }
 
-/// Restores `global/` and `projects/` to the last committed baseline, removing any
-/// untracked non-ignored files inside those trees without touching gitignored state files.
+/// Restores `global/`, `projects/`, and tracked `extensions/` to the last committed
+/// baseline, preserves valid `extensions/ad_hoc/` notes and runtime files, and removes
+/// untracked/disallowed files or directories (such as `skills/` or stray root files).
 pub fn restore_git_baseline(root: &Path) -> Result<(), CoreError> {
     if !is_own_valid_git_repo(root) || current_head_sha(root)?.is_none() {
         return Ok(());
@@ -418,66 +422,253 @@ pub fn restore_git_baseline(root: &Path) -> Result<(), CoreError> {
     remove_memory_symlinks(root)?;
 
     for dir_name in ["global", "projects"] {
-        let tracked_exists = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["ls-tree", "--name-only", "HEAD", "--", dir_name])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .map_err(CoreError::io_plain)?;
-        let has_tracked = tracked_exists.status.success()
-            && !String::from_utf8_lossy(&tracked_exists.stdout).trim().is_empty();
-        if has_tracked {
-            run_git(root, &["checkout", "HEAD", "--", dir_name])?;
-        }
+        restore_tracked_path(root, dir_name)?;
         if root.join(dir_name).exists() {
             run_git(root, &["clean", "-fd", "--", dir_name])?;
+        }
+    }
+
+    restore_extensions_preserving_ad_hoc(root)?;
+    cleanup_disallowed_root_entries(root)?;
+    Ok(())
+}
+
+fn restore_tracked_path(root: &Path, rel_path: &str) -> Result<bool, CoreError> {
+    let tracked_exists = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-tree", "--name-only", "HEAD", "--", rel_path])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(CoreError::io_plain)?;
+    let has_tracked = tracked_exists.status.success()
+        && !String::from_utf8_lossy(&tracked_exists.stdout).trim().is_empty();
+    if has_tracked {
+        run_git(root, &["checkout", "HEAD", "--", rel_path])?;
+    }
+    Ok(has_tracked)
+}
+
+fn restore_extensions_preserving_ad_hoc(root: &Path) -> Result<(), CoreError> {
+    restore_tracked_path(root, "extensions")?;
+    let ext_root = root.join("extensions");
+    if !ext_root.exists() {
+        return Ok(());
+    }
+
+    let untracked = run_git(
+        root,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "extensions",
+        ],
+    )?;
+    for raw in untracked.lines() {
+        let rel = unquote_git_path(raw);
+        if rel.is_empty() || is_preserved_ad_hoc_path(&rel) {
+            continue;
+        }
+        let full = root.join(&rel);
+        match fs::remove_file(&full) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CoreError::io(&full, err)),
+        }
+    }
+
+    prune_empty_dirs_preserving(&ext_root, &ext_root.join("ad_hoc").join("notes"))?;
+    Ok(())
+}
+
+fn prune_empty_dirs_preserving(dir: &Path, preserve_dir: &Path) -> Result<bool, CoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(err) => return Err(CoreError::io(dir, err)),
+    };
+    let mut has_remaining = false;
+    for entry in entries {
+        let entry = entry.map_err(|e| CoreError::io(dir, e))?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| CoreError::io(&path, e))?;
+        if file_type.is_dir() {
+            let empty = prune_empty_dirs_preserving(&path, preserve_dir)?;
+            if empty && path != preserve_dir {
+                match fs::remove_dir(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(CoreError::io(&path, err)),
+                }
+            } else {
+                has_remaining = true;
+            }
+        } else {
+            has_remaining = true;
+        }
+    }
+    Ok(!has_remaining)
+}
+
+fn cleanup_disallowed_root_entries(root: &Path) -> Result<(), CoreError> {
+    let entries = fs::read_dir(root).map_err(|e| CoreError::io(root, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| CoreError::io(root, e))?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(
+            file_name.as_str(),
+            ".git" | ".gitignore" | "global" | "projects" | "extensions"
+        ) || is_preserved_runtime_entry(&file_name)
+            || is_git_ignored(root, &file_name)?
+        {
+            continue;
+        }
+        if restore_tracked_path(root, &file_name)? {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| CoreError::io(&path, e))?;
+        if file_type.is_dir() {
+            fs::remove_dir_all(&path).map_err(|e| CoreError::io(&path, e))?;
+        } else {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(CoreError::io(&path, err)),
+            }
         }
     }
     Ok(())
 }
 
-/// Checks whether a workspace-relative path is allowed to be modified by Phase 2.
-fn is_whitelisted_handbook_path(rel_path: &str) -> Option<Option<String>> {
-    if rel_path == ".gitignore" {
-        return Some(None);
-    }
+fn is_preserved_runtime_entry(name: &str) -> bool {
+    name == ".staging"
+        || name.starts_with("state.db")
+        || name.starts_with("config.json")
+        || name.starts_with("update-state.json")
+        || name == "update.lock"
+        || name.ends_with(".lock")
+}
+
+fn is_git_ignored(root: &Path, rel_path: &str) -> Result<bool, CoreError> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "-q", "--", rel_path])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .map_err(CoreError::io_plain)?;
+    Ok(status.success())
+}
+
+fn is_safe_segment(seg: &str) -> bool {
+    !seg.is_empty() && seg != "." && seg != ".." && !seg.contains('\\') && !seg.contains('\0')
+}
+
+fn is_preserved_ad_hoc_path(rel_path: &str) -> bool {
     let parts: Vec<&str> = rel_path.split('/').collect();
     match parts.as_slice() {
-        ["global", name] if matches!(*name, "memory_summary.md" | "MEMORY.md" | "raw_memories.md") => {
-            Some(Some("global".to_string()))
+        ["extensions", "ad_hoc", "instructions.md"] => true,
+        ["extensions", "ad_hoc", "notes", name] => {
+            is_safe_segment(name) && name.ends_with(".md")
         }
-        ["global", "rollout_summaries", name] if name.ends_with(".md") => {
-            Some(Some("global".to_string()))
-        }
-        ["projects", scope, name]
-            if !scope.is_empty()
-                && *scope != "."
-                && *scope != ".."
-                && matches!(*name, "memory_summary.md" | "MEMORY.md" | "raw_memories.md") =>
-        {
-            Some(Some((*scope).to_string()))
-        }
-        ["projects", scope, "rollout_summaries", name]
-            if !scope.is_empty() && *scope != "." && *scope != ".." && name.ends_with(".md") =>
-        {
-            Some(Some((*scope).to_string()))
+        _ => false,
+    }
+}
+
+fn legacy_raw_memories_scope(rel_path: &str) -> Option<String> {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    match parts.as_slice() {
+        ["global", "raw_memories.md"] => Some("global".to_string()),
+        ["projects", scope, "raw_memories.md"] if is_safe_segment(scope) => {
+            Some((*scope).to_string())
         }
         _ => None,
     }
 }
 
-/// Strictly validates the consolidated workspace before baseline reset:
-/// 1. Rejects (after removing) any symbolic links inside `root`.
-/// 2. Rejects any changed path outside the dual-layer handbook whitelist (blocks `skills/`, stray files).
-/// 3. For every active scope, requires `MEMORY.md` to exist and be non-empty when the scope has
-///    summary/handbook content, and validates `memory_summary.md` against `v1`, all 4 headings,
-///    and exact token/char budgets (never silently truncates).
+/// Checks whether a workspace-relative path is allowed to be changed by Phase 2.
+fn is_whitelisted_handbook_path(rel_path: &str, status: ChangeStatus) -> Option<Option<String>> {
+    if rel_path == ".gitignore" {
+        return Some(None);
+    }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    match parts.as_slice() {
+        ["global", "memory_summary.md" | "MEMORY.md"] => Some(Some("global".to_string())),
+        ["global", "raw_memories.md"] if status == ChangeStatus::Deleted => {
+            Some(Some("global".to_string()))
+        }
+        ["global", "rollout_summaries", name] if is_safe_segment(name) && name.ends_with(".md") => {
+            Some(Some("global".to_string()))
+        }
+        ["projects", scope, "memory_summary.md" | "MEMORY.md"] if is_safe_segment(scope) => {
+            Some(Some((*scope).to_string()))
+        }
+        ["projects", scope, "raw_memories.md"]
+            if is_safe_segment(scope) && status == ChangeStatus::Deleted =>
+        {
+            Some(Some((*scope).to_string()))
+        }
+        ["projects", scope, "rollout_summaries", name]
+            if is_safe_segment(scope) && is_safe_segment(name) && name.ends_with(".md") =>
+        {
+            Some(Some((*scope).to_string()))
+        }
+        ["extensions", ext, "instructions.md"] if is_safe_segment(ext) => Some(None),
+        ["extensions", "ad_hoc", "notes", name]
+            if is_safe_segment(name) && name.ends_with(".md") =>
+        {
+            Some(None)
+        }
+        ["extensions", ext, "resources", name]
+            if is_safe_segment(ext) && is_safe_segment(name) && name.ends_with(".md") =>
+        {
+            Some(None)
+        }
+        _ => None,
+    }
+}
+
+/// Validates the consolidated workspace before baseline reset.
+///
+/// Temporary Wave 1 compatibility wrapper: allows legacy `raw_memories.md` additions/updates
+/// while `crates/agy-memory-cli` still calls `rebuild_raw_memories_file` until Wave 2
+/// migrates it to [`validate_consolidation_workspace_strict`].
 pub fn validate_consolidation_workspace(
     root: &Path,
     repo_id: &str,
     budgets: TokenBudgets,
     extra_scopes: &[String],
+) -> Result<(), CoreError> {
+    validate_consolidation_workspace_inner(root, repo_id, budgets, extra_scopes, true)
+}
+
+/// Strictly validates the consolidated workspace before baseline reset:
+/// 1. Rejects (after removing) any symbolic links inside `root`.
+/// 2. Rejects any changed path outside the dual-layer handbook & extension whitelist
+///    (blocks `skills/`, stray files, and added/modified legacy `raw_memories.md`;
+///    permits `raw_memories.md` only as `Deleted` cleanup).
+/// 3. For every active scope, enforces `MEMORY.md` byte caps (`global <= 24 KB`,
+///    `project <= 32 KB`), verifies cited `rollout_summaries/<file>.md` exist on disk
+///    when `MEMORY.md` changed, and validates `memory_summary.md` against `v1`, all 4
+///    headings, and exact token/char budgets (never silently truncates).
+pub fn validate_consolidation_workspace_strict(
+    root: &Path,
+    repo_id: &str,
+    budgets: TokenBudgets,
+    extra_scopes: &[String],
+) -> Result<(), CoreError> {
+    validate_consolidation_workspace_inner(root, repo_id, budgets, extra_scopes, false)
+}
+
+fn validate_consolidation_workspace_inner(
+    root: &Path,
+    repo_id: &str,
+    budgets: TokenBudgets,
+    extra_scopes: &[String],
+    allow_legacy_raw_memories: bool,
 ) -> Result<(), CoreError> {
     let removed_symlinks = remove_memory_symlinks(root)?;
     if removed_symlinks > 0 {
@@ -498,21 +689,27 @@ pub fn validate_consolidation_workspace(
             expected_scopes.insert(s.to_string());
         }
     }
-    let mut scopes = expected_scopes.clone();
+    let mut scopes = expected_scopes;
 
     let mut scope_has_handbook_changes: BTreeSet<String> = BTreeSet::new();
-    let mut scope_has_raw_changes: BTreeSet<String> = BTreeSet::new();
+    let mut scope_has_memory_md_changes: BTreeSet<String> = BTreeSet::new();
     for change in &diff.changes {
-        match is_whitelisted_handbook_path(&change.path) {
+        let whitelist_hit = match is_whitelisted_handbook_path(&change.path, change.status) {
+            Some(hit) => Some(hit),
+            None if allow_legacy_raw_memories => {
+                legacy_raw_memories_scope(&change.path).map(Some)
+            }
+            None => None,
+        };
+        match whitelist_hit {
             Some(Some(scope)) => {
                 scopes.insert(scope.clone());
                 if change.status != ChangeStatus::Deleted {
-                    if change.path.ends_with("/MEMORY.md")
-                        || change.path.ends_with("/memory_summary.md")
-                    {
+                    if change.path.ends_with("/MEMORY.md") {
+                        scope_has_handbook_changes.insert(scope.clone());
+                        scope_has_memory_md_changes.insert(scope);
+                    } else if change.path.ends_with("/memory_summary.md") {
                         scope_has_handbook_changes.insert(scope);
-                    } else if change.path.ends_with("/raw_memories.md") {
-                        scope_has_raw_changes.insert(scope);
                     }
                 }
             }
@@ -536,29 +733,48 @@ pub fn validate_consolidation_workspace(
         let summary_path = scope_dir.join("memory_summary.md");
         let memory_path = scope_dir.join("MEMORY.md");
         let has_handbook_change = scope_has_handbook_changes.contains(&scope);
-        let has_expected_raw_change =
-            expected_scopes.contains(&scope) && scope_has_raw_changes.contains(&scope);
-        let must_exist = has_handbook_change
-            || has_expected_raw_change
-            || summary_path.exists()
-            || memory_path.exists();
+        let must_exist = has_handbook_change || summary_path.exists() || memory_path.exists();
         if !must_exist {
             continue;
         }
 
+        let (max_tokens, max_chars, max_memory_bytes) = if scope == "global" {
+            (
+                budgets.global_max_tokens,
+                budgets.global_max_chars,
+                budgets.global_memory_max_bytes,
+            )
+        } else {
+            (
+                budgets.project_max_tokens,
+                budgets.project_max_chars,
+                budgets.project_memory_max_bytes,
+            )
+        };
+
         match fs::read_to_string(&memory_path) {
-            Ok(mem) if !mem.trim().is_empty() => {}
-            Ok(_) => errors.push(format!("{scope}/MEMORY.md must be non-empty")),
+            Ok(mem) => {
+                if let Err(err) = validate_memory_handbook_strict(&mem, max_memory_bytes) {
+                    errors.push(format!("{scope}: {err}"));
+                }
+                if scope_has_memory_md_changes.contains(&scope) {
+                    let cited: BTreeSet<String> =
+                        extract_cited_rollout_filenames(&mem).into_iter().collect();
+                    let summaries_dir = scope_dir.join("rollout_summaries");
+                    for filename in cited {
+                        if !summaries_dir.join(&filename).is_file() {
+                            errors.push(format!(
+                                "{scope}/MEMORY.md cites missing rollout summary: rollout_summaries/{filename}"
+                            ));
+                        }
+                    }
+                }
+            }
             Err(_) => errors.push(format!("{scope}/MEMORY.md is missing")),
         }
 
         match fs::read_to_string(&summary_path) {
             Ok(summary) => {
-                let (max_tokens, max_chars) = if scope == "global" {
-                    (budgets.global_max_tokens, budgets.global_max_chars)
-                } else {
-                    (budgets.project_max_tokens, budgets.project_max_chars)
-                };
                 if let Err(err) = validate_memory_summary_strict(&summary, max_tokens, max_chars) {
                     errors.push(format!("{scope}: {err}"));
                 }
@@ -941,7 +1157,8 @@ mod tests {
         assert!(err.contains("skills/bad/SKILL.md"), "{err}");
         assert!(err.contains("missing required heading"), "{err}");
 
-        // Restore baseline rolls back global/memory_summary.md while leaving state.db untouched.
+        // Restore baseline rolls back global/memory_summary.md, removes disallowed skills/,
+        // and preserves state.db and all runtime files.
         fs::write(root.join("state.db"), "db-bytes").unwrap();
         restore_git_baseline(&root).unwrap();
         assert_eq!(
@@ -949,8 +1166,7 @@ mod tests {
             valid_summary
         );
         assert_eq!(fs::read_to_string(root.join("state.db")).unwrap(), "db-bytes");
-        // Clean up disallowed skills/ dir manually in test since restore targets global/ & projects/.
-        fs::remove_dir_all(root.join("skills")).unwrap();
+        assert!(!root.join("skills").exists(), "disallowed skills/ must be cleaned up");
         assert!(
             validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
                 .is_ok()
@@ -958,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_ignores_unrelated_raw_only_scope_but_enforces_active_and_handbook_changes() {
+    fn validate_allows_raw_memories_only_on_delete_and_checks_extensions_whitelist() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("agy-memory");
         ensure_git_repo(&root).unwrap();
@@ -971,29 +1187,57 @@ mod tests {
         fs::write(root.join("projects/legacy__00000000/raw_memories.md"), "old raw\n").unwrap();
         commit_baseline(&root, "baseline with legacy raw-only project").unwrap().unwrap();
 
-        // Unrelated raw-only project modification does not force missing handbooks.
+        // Modifying legacy raw_memories.md is rejected in strict mode, tolerated only in legacy Wave 1 wrapper.
         fs::write(root.join("projects/legacy__00000000/raw_memories.md"), "updated raw\n").unwrap();
-        assert!(
-            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
-                .is_ok()
-        );
-
-        // If the unrelated scope IS in repo_id or extra_scopes, missing handbooks must fail.
-        let active_err = validate_consolidation_workspace(
+        let mod_err = validate_consolidation_workspace_strict(
             &root,
-            "legacy__00000000",
+            "repo__12345678",
             TokenBudgets::default(),
             &[],
         )
         .unwrap_err()
         .to_string();
-        assert!(active_err.contains("legacy__00000000/MEMORY.md is missing"), "{active_err}");
+        assert!(mod_err.contains("projects/legacy__00000000/raw_memories.md"), "{mod_err}");
         assert!(
-            active_err.contains("legacy__00000000/memory_summary.md is missing"),
-            "{active_err}"
+            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+                .is_ok()
         );
 
-        // Any scope editing MEMORY.md without memory_summary.md must still fail.
+        // Deleting legacy raw_memories.md is allowed as cleanup.
+        fs::remove_file(root.join("projects/legacy__00000000/raw_memories.md")).unwrap();
+        assert!(
+            validate_consolidation_workspace_strict(
+                &root,
+                "repo__12345678",
+                TokenBudgets::default(),
+                &[],
+            )
+            .is_ok()
+        );
+
+        // Valid extensions paths pass; disallowed ones fail.
+        fs::create_dir_all(root.join("extensions/ad_hoc/notes")).unwrap();
+        fs::create_dir_all(root.join("extensions/custom/resources")).unwrap();
+        fs::write(root.join("extensions/ad_hoc/instructions.md"), "# ad hoc\n").unwrap();
+        fs::write(root.join("extensions/ad_hoc/notes/2026-12-24T00-00-00-n.md"), "note\n").unwrap();
+        fs::write(root.join("extensions/custom/instructions.md"), "# custom\n").unwrap();
+        fs::write(root.join("extensions/custom/resources/2026-12-24T00-00-00-r.md"), "res\n").unwrap();
+        assert!(
+            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+                .is_ok()
+        );
+
+        fs::write(root.join("extensions/ad_hoc/extra.md"), "nope\n").unwrap();
+        fs::create_dir_all(root.join("extensions/custom/notes")).unwrap();
+        fs::write(root.join("extensions/custom/notes/bad.md"), "nope\n").unwrap();
+        let ext_err =
+            validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
+                .unwrap_err()
+                .to_string();
+        assert!(ext_err.contains("extensions/ad_hoc/extra.md"), "{ext_err}");
+        assert!(ext_err.contains("extensions/custom/notes/bad.md"), "{ext_err}");
+
+        // Any scope editing MEMORY.md without memory_summary.md must fail.
         fs::write(root.join("projects/legacy__00000000/MEMORY.md"), "# Legacy\n").unwrap();
         let partial_err =
             validate_consolidation_workspace(&root, "repo__12345678", TokenBudgets::default(), &[])
@@ -1003,5 +1247,152 @@ mod tests {
             partial_err.contains("legacy__00000000/memory_summary.md is missing"),
             "{partial_err}"
         );
+    }
+
+    #[test]
+    fn validate_enforces_memory_byte_caps_and_cited_rollout_existence() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        ensure_git_repo(&root).unwrap();
+
+        let valid_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- Item\n";
+        fs::create_dir_all(root.join("global/rollout_summaries")).unwrap();
+        fs::create_dir_all(root.join("projects/demo__12345678/rollout_summaries")).unwrap();
+        fs::write(root.join("global/memory_summary.md"), valid_summary).unwrap();
+        fs::write(
+            root.join("global/MEMORY.md"),
+            "# Global\nSee rollout_summaries/2026-01-01_old.md\n",
+        )
+        .unwrap();
+        fs::write(root.join("projects/demo__12345678/memory_summary.md"), valid_summary).unwrap();
+        fs::write(root.join("projects/demo__12345678/MEMORY.md"), "# Demo\n").unwrap();
+        commit_baseline(&root, "baseline").unwrap().unwrap();
+
+        // Unchanged global/MEMORY.md citing an old absent file does not break validation.
+        assert!(
+            validate_consolidation_workspace(&root, "demo__12345678", TokenBudgets::default(), &[])
+                .is_ok()
+        );
+
+        // Changing MEMORY.md to cite a missing rollout summary fails validation.
+        fs::write(
+            root.join("projects/demo__12345678/MEMORY.md"),
+            "# Demo\nSee rollout_summaries/2026-12-24_missing.md\n",
+        )
+        .unwrap();
+        let cite_err =
+            validate_consolidation_workspace(&root, "demo__12345678", TokenBudgets::default(), &[])
+                .unwrap_err()
+                .to_string();
+        assert!(cite_err.contains("2026-12-24_missing.md"), "{cite_err}");
+
+        // Adding the cited rollout summary satisfies validation.
+        fs::write(
+            root.join("projects/demo__12345678/rollout_summaries/2026-12-24_missing.md"),
+            "summary\n",
+        )
+        .unwrap();
+        assert!(
+            validate_consolidation_workspace(&root, "demo__12345678", TokenBudgets::default(), &[])
+                .is_ok()
+        );
+
+        // Exceeding global 24 KB and project 32 KB byte caps fails validation.
+        let budgets = TokenBudgets::default();
+        fs::write(
+            root.join("global/MEMORY.md"),
+            "a".repeat(budgets.global_memory_max_bytes + 1),
+        )
+        .unwrap();
+        fs::write(
+            root.join("projects/demo__12345678/MEMORY.md"),
+            "b".repeat(budgets.project_memory_max_bytes + 1),
+        )
+        .unwrap();
+        let cap_err =
+            validate_consolidation_workspace(&root, "demo__12345678", budgets, &[])
+                .unwrap_err()
+                .to_string();
+        assert!(
+            cap_err.contains("global:") && cap_err.contains("exceeds byte cap: 24577 bytes"),
+            "{cap_err}"
+        );
+        assert!(
+            cap_err.contains("demo__12345678:")
+                && cap_err.contains("exceeds byte cap: 32769 bytes"),
+            "{cap_err}"
+        );
+    }
+
+    #[test]
+    fn restore_git_baseline_handles_extensions_ad_hoc_and_runtime_preservation() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        ensure_git_repo(&root).unwrap();
+
+        fs::create_dir_all(root.join("extensions/tracked")).unwrap();
+        fs::write(root.join("extensions/tracked/instructions.md"), "original\n").unwrap();
+        commit_baseline(&root, "baseline with tracked ext").unwrap().unwrap();
+
+        // Modify tracked extension, add valid ad_hoc note + instructions, add bad ext & root files.
+        fs::write(root.join("extensions/tracked/instructions.md"), "mutated\n").unwrap();
+        fs::create_dir_all(root.join("extensions/ad_hoc/notes")).unwrap();
+        fs::write(root.join("extensions/ad_hoc/instructions.md"), "ad hoc rules\n").unwrap();
+        fs::write(
+            root.join("extensions/ad_hoc/notes/2026-12-24T00-00-00-keep.md"),
+            "keep me\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("extensions/rogue")).unwrap();
+        fs::write(root.join("extensions/rogue/bad.sh"), "evil\n").unwrap();
+        fs::create_dir_all(root.join("skills/bad")).unwrap();
+        fs::write(root.join("skills/bad/SKILL.md"), "bad\n").unwrap();
+        fs::write(root.join("stray.txt"), "stray\n").unwrap();
+
+        // Runtime files matching DEFAULT_GITIGNORE_ENTRIES must all survive.
+        fs::create_dir_all(root.join(".staging/run1")).unwrap();
+        fs::write(root.join(".staging/run1/manifest.json"), "{}").unwrap();
+        fs::write(root.join("state.db"), "db").unwrap();
+        fs::write(root.join("state.db-wal"), "wal").unwrap();
+        fs::write(root.join("config.json"), "{}").unwrap();
+        fs::write(root.join("config.json.tmp"), "{}").unwrap();
+        fs::write(root.join("update-state.json"), "{}").unwrap();
+        fs::write(root.join("update.lock"), "").unwrap();
+        fs::write(root.join("custom.lock"), "").unwrap();
+
+        restore_git_baseline(&root).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("extensions/tracked/instructions.md")).unwrap(),
+            "original\n"
+        );
+        assert!(root.join("extensions/ad_hoc/instructions.md").is_file());
+        assert!(
+            root.join("extensions/ad_hoc/notes/2026-12-24T00-00-00-keep.md")
+                .is_file()
+        );
+        assert!(!root.join("extensions/rogue").exists());
+        assert!(!root.join("skills").exists());
+        assert!(!root.join("stray.txt").exists());
+        assert!(root.join(".git").is_dir());
+        assert!(root.join(".gitignore").is_file());
+        assert!(root.join(".staging/run1/manifest.json").is_file());
+        assert!(root.join("state.db").is_file());
+        assert!(root.join("state.db-wal").is_file());
+        assert!(root.join("config.json").is_file());
+        assert!(root.join("config.json.tmp").is_file());
+        assert!(root.join("update-state.json").is_file());
+        assert!(root.join("update.lock").is_file());
+        assert!(root.join("custom.lock").is_file());
+    }
+
+    #[test]
+    fn whitelist_rejects_traversal_under_extensions_and_projects() {
+        assert!(is_whitelisted_handbook_path("extensions/../x/instructions.md", ChangeStatus::Added).is_none());
+        assert!(is_whitelisted_handbook_path("extensions/ad_hoc/notes/sub/a.md", ChangeStatus::Added).is_none());
+        assert!(is_whitelisted_handbook_path("extensions/ad_hoc/notes/a.txt", ChangeStatus::Added).is_none());
+        assert!(is_whitelisted_handbook_path("projects/../global/MEMORY.md", ChangeStatus::Modified).is_none());
+        assert!(is_whitelisted_handbook_path("global/raw_memories.md", ChangeStatus::Added).is_none());
+        assert!(is_whitelisted_handbook_path("global/raw_memories.md", ChangeStatus::Deleted).is_some());
     }
 }

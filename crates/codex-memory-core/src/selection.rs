@@ -10,14 +10,18 @@
 //!   `pruned` so Phase 2 can demote them from Markdown handbooks (never from Engram DB).
 
 use crate::phase1_output::Stage1Record;
+use crate::storage::{extract_cited_rollout_filenames, rollout_summary_file_stem};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub const DEFAULT_MAX_UNUSED_DAYS: u32 = 30;
 pub const DEFAULT_GLOBAL_MAX_UNUSED_DAYS: u32 = 180;
+pub const DEFAULT_CITED_PROJECT_MAX_UNUSED_DAYS: u32 = 90;
+pub const DEFAULT_CITED_GLOBAL_MAX_UNUSED_DAYS: u32 = 365;
 pub const DEFAULT_MAX_SELECTED: usize = 64;
 
-/// Tunable limits for Phase 2 input selection.
+/// Tunable limits for Phase 2 input selection (legacy Wave 1 compatible shape).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectionPolicy {
     pub max_selected: usize,
@@ -31,6 +35,51 @@ impl Default for SelectionPolicy {
             max_unused_days: DEFAULT_MAX_UNUSED_DAYS,
         }
     }
+}
+
+/// Extended Phase 2 selection policy with separate inactivity windows for handbook-cited records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CitedSelectionPolicy {
+    pub max_selected: usize,
+    pub max_unused_days: u32,
+    pub cited_max_unused_days: Option<u32>,
+}
+
+impl Default for CitedSelectionPolicy {
+    fn default() -> Self {
+        Self {
+            max_selected: DEFAULT_MAX_SELECTED,
+            max_unused_days: DEFAULT_MAX_UNUSED_DAYS,
+            cited_max_unused_days: Some(DEFAULT_CITED_PROJECT_MAX_UNUSED_DAYS),
+        }
+    }
+}
+
+impl CitedSelectionPolicy {
+    /// Returns the default global-scope policy (180d uncited, 365d handbook-cited).
+    pub fn for_global() -> Self {
+        Self {
+            max_selected: DEFAULT_MAX_SELECTED,
+            max_unused_days: DEFAULT_GLOBAL_MAX_UNUSED_DAYS,
+            cited_max_unused_days: Some(DEFAULT_CITED_GLOBAL_MAX_UNUSED_DAYS),
+        }
+    }
+}
+
+/// Maps `rollout_summaries/<file>.md` citations inside `memory_md` to matching `thread_id`s.
+pub fn cited_thread_ids_from_handbook(
+    records: &[Stage1Record],
+    memory_md: &str,
+) -> HashSet<String> {
+    let cited_files = extract_cited_rollout_filenames(memory_md);
+    if cited_files.is_empty() {
+        return HashSet::new();
+    }
+    records
+        .iter()
+        .filter(|r| cited_files.contains(&format!("{}.md", rollout_summary_file_stem(r))))
+        .map(|r| r.thread_id.clone())
+        .collect()
 }
 
 /// Why a stage-1 record was excluded from the active Phase 2 selection.
@@ -69,17 +118,46 @@ impl SelectionResult {
     }
 }
 
-/// Selects and ranks Stage 1 records for Phase 2 consolidation.
+/// Selects and ranks Stage 1 records for Phase 2 consolidation without citation boosts.
 pub fn select_phase2_memories(
     records: &[Stage1Record],
     now: DateTime<Utc>,
     policy: SelectionPolicy,
 ) -> SelectionResult {
-    let cutoff = now - Duration::days(i64::from(policy.max_unused_days));
+    select_phase2_memories_with_citations(
+        records,
+        &HashSet::new(),
+        now,
+        CitedSelectionPolicy {
+            max_selected: policy.max_selected,
+            max_unused_days: policy.max_unused_days,
+            cited_max_unused_days: None,
+        },
+    )
+}
+
+/// Selects and ranks Stage 1 records for Phase 2 consolidation with handbook-cited retention.
+///
+/// Cited records (whose `thread_id` is in `cited_thread_ids`) use `policy.cited_max_unused_days`
+/// (when `Some`) for their inactivity cutoff. Sort order before `max_selected` cap:
+/// `pinned DESC -> cited DESC -> usage_count DESC -> effective_activity DESC -> source_updated_at DESC -> thread_id ASC`.
+pub fn select_phase2_memories_with_citations(
+    records: &[Stage1Record],
+    cited_thread_ids: &HashSet<String>,
+    now: DateTime<Utc>,
+    policy: CitedSelectionPolicy,
+) -> SelectionResult {
     let mut eligible = Vec::new();
     let mut pruned = Vec::new();
 
     for record in records {
+        let is_cited = cited_thread_ids.contains(&record.thread_id);
+        let unused_days = if is_cited {
+            policy.cited_max_unused_days.unwrap_or(policy.max_unused_days)
+        } else {
+            policy.max_unused_days
+        };
+        let cutoff = now - Duration::days(i64::from(unused_days));
         let effective_activity = effective_activity_at(record);
         if !record.pinned && effective_activity < cutoff {
             pruned.push(PrunedRecord {
@@ -87,31 +165,31 @@ pub fn select_phase2_memories(
                 reason: PruneReason::InactiveOverLimit,
             });
         } else {
-            eligible.push(record.clone());
+            eligible.push((is_cited, record.clone()));
         }
     }
 
-    eligible.sort_by(|a, b| {
+    eligible.sort_by(|(a_cited, a), (b_cited, b)| {
         b.pinned
             .cmp(&a.pinned)
+            .then_with(|| b_cited.cmp(a_cited))
             .then_with(|| b.usage_count.cmp(&a.usage_count))
             .then_with(|| effective_activity_at(b).cmp(&effective_activity_at(a)))
             .then_with(|| b.source_updated_at.cmp(&a.source_updated_at))
             .then_with(|| a.thread_id.cmp(&b.thread_id))
     });
 
-    let selected = if eligible.len() > policy.max_selected {
-        let overflow = eligible.split_off(policy.max_selected);
-        for record in overflow {
+    let mut selected = Vec::with_capacity(eligible.len().min(policy.max_selected));
+    for (idx, (_, record)) in eligible.into_iter().enumerate() {
+        if idx < policy.max_selected {
+            selected.push(record);
+        } else {
             pruned.push(PrunedRecord {
                 record,
                 reason: PruneReason::ExceededCapacity,
             });
         }
-        eligible
-    } else {
-        eligible
-    };
+    }
 
     SelectionResult { selected, pruned }
 }
@@ -254,5 +332,51 @@ mod tests {
         assert_eq!(res.pruned.len(), 1);
         assert_eq!(res.pruned[0].record.thread_id, "d-count0-newest");
         assert_eq!(res.pruned[0].reason, PruneReason::ExceededCapacity);
+    }
+
+    #[test]
+    fn cited_records_extend_retention_and_sort_after_pinned_before_usage() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let mut pinned_old = make_record("pinned", 500, 0, None, now);
+        pinned_old.pinned = true;
+        let records = vec![
+            pinned_old,
+            make_record("cited-80d", 80, 0, None, now),
+            make_record("cited-95d", 95, 0, None, now),
+            make_record("uncited-hot", 1, 50, Some(1), now),
+            make_record("uncited-40d", 40, 0, None, now),
+        ];
+        let cited = HashSet::from(["cited-80d".to_string(), "cited-95d".to_string()]);
+
+        let res = select_phase2_memories_with_citations(
+            &records,
+            &cited,
+            now,
+            CitedSelectionPolicy::default(),
+        );
+        let selected_ids: Vec<&str> = res.selected.iter().map(|r| r.thread_id.as_str()).collect();
+        assert_eq!(selected_ids, vec!["pinned", "cited-80d", "uncited-hot"]);
+        let mut pruned_ids = res.inactive_pruned_thread_ids();
+        pruned_ids.sort_unstable();
+        assert_eq!(pruned_ids, vec!["cited-95d", "uncited-40d"]);
+
+        // Global cited window retains up to 365 days.
+        let global_res = select_phase2_memories_with_citations(
+            &records,
+            &cited,
+            now,
+            CitedSelectionPolicy::for_global(),
+        );
+        assert!(global_res.selected.iter().any(|r| r.thread_id == "cited-95d"));
+    }
+
+    #[test]
+    fn cited_thread_ids_from_handbook_matches_rollout_stems() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let rec = make_record("conv-alpha", 1, 0, None, now);
+        let stem = rollout_summary_file_stem(&rec);
+        let md = format!("See `rollout_summaries/{stem}.md` for details.\n");
+        let cited = cited_thread_ids_from_handbook(&[rec], &md);
+        assert_eq!(cited, HashSet::from(["conv-alpha".to_string()]));
     }
 }
