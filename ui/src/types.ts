@@ -125,12 +125,36 @@ export type MemoryMutationAction =
   | 'soft_delete'
   | 'batch_soft_delete'
   | 'restore'
-  | 'hard_delete';
+  | 'hard_delete'
+  | 'create'
+  | 'update'
+  | 'forget';
 
 export interface MutateMemoryParams {
   action: MemoryMutationAction;
-  ids: number[];
+  ids?: number[];
   force_pinned?: boolean;
+  title?: string;
+  content?: string;
+  mem_type?: string;
+  project?: string;
+  scope?: string;
+  topic_key?: string;
+}
+
+export interface ForgetReport {
+  dry_run: boolean;
+  mode: string;
+  target: string;
+  matched_sessions: string[];
+  matched_stage1: [string, string][];
+  matched_rollouts: string[];
+  matched_engram_ids: number[];
+  deleted_sessions: number;
+  deleted_stage1: number;
+  deleted_rollouts: string[];
+  deleted_engram_ids: number[];
+  engram_errors: string[];
 }
 
 export interface MutateMemoryResponse {
@@ -138,7 +162,49 @@ export interface MutateMemoryResponse {
   affected: number;
   action: string;
   pinned_blocked_ids?: number[];
+  forget_report?: ForgetReport;
   message?: string;
+}
+
+export interface ActiveLeaseInfo {
+  run_id: string;
+  repo_id: string | null;
+  status: string;
+  started_at: string | null;
+  lease_expires_at: string | null;
+}
+
+export interface FailedSessionItem {
+  conversation_id: string;
+  repo_id: string | null;
+  fail_count: number;
+  retry_after: string | null;
+  last_error: string | null;
+}
+
+export interface OpsStatus {
+  active_lease: ActiveLeaseInfo | null;
+  failed_sessions: FailedSessionItem[];
+  backlog_global: number;
+  phase1_backend: string;
+  phase2_model: string;
+  gateway_url: string;
+  ad_hoc_notes_count: number;
+}
+
+export interface TriggerConsolidateResult {
+  ok: boolean;
+  started: boolean;
+  pid?: number;
+  active_lease?: ActiveLeaseInfo;
+  message: string;
+}
+
+export interface AdHocNoteItem {
+  filename: string;
+  created_at: string;
+  size_bytes: number;
+  content: string;
 }
 
 export interface HandbookScopeItem {
@@ -168,6 +234,8 @@ export interface HandbookMemoryMdDoc {
   exists: boolean;
   content: string;
   chars: number;
+  max_bytes?: number;
+  over_budget?: boolean;
   est_tokens: number;
   usage_count: number;
   last_usage: string | null;
@@ -213,6 +281,8 @@ export interface HandbooksResponse {
   memory_summary: HandbookSummaryDoc;
   memory_md: HandbookMemoryMdDoc;
   rollouts: RolloutSummaryItem[];
+  ad_hoc_notes?: AdHocNoteItem[];
+  ops?: OpsStatus;
   baseline: BaselineInfo | null;
   runs: ConsolidationRunItem[];
 }
@@ -228,11 +298,31 @@ export interface RolloutDetail {
   paired_engram_topic: string | null;
 }
 
-export type MutateHandbookParams = {
-  action: 'delete_rollout';
-  rel_path: string;
-  also_soft_delete_engram?: boolean;
-};
+export type MutateHandbookParams =
+  | {
+      action: 'delete_rollout';
+      rel_path: string;
+      also_soft_delete_engram?: boolean;
+    }
+  | {
+      action: 'save_handbook';
+      scope: string;
+      file: 'MEMORY.md' | 'memory_summary.md';
+      content: string;
+    }
+  | {
+      action: 'add_note';
+      slug: string;
+      content: string;
+    }
+  | {
+      action: 'delete_note';
+      filename: string;
+    }
+  | {
+      action: 'reset_scope';
+      scope: string;
+    };
 
 export interface MutateHandbookResponse {
   ok: boolean;
@@ -321,17 +411,27 @@ export interface GatewayProbeResult {
   error?: string | null;
 }
 
+export type Phase2ReasoningEffort = 'low' | 'medium' | 'high';
+
+export interface Phase2ConfigData {
+  gateway_model: string;
+  disable_thinking: boolean;
+  reasoning_effort: Phase2ReasoningEffort;
+}
+
 export interface ConfigData {
   auto_consolidate: {
     enabled: boolean;
     model: string;
     min_sessions: number;
     max_hours: number;
+    cooldown_minutes: number;
   };
   manual_consolidate: {
     model: string;
   };
   phase1: Phase1ConfigData;
+  phase2: Phase2ConfigData;
   update: UpdateConfigData;
 }
 
@@ -373,6 +473,7 @@ export const DEFAULT_CONFIG: ConfigData = {
     model: 'Gemini Helium (Low)',
     min_sessions: 5,
     max_hours: 24,
+    cooldown_minutes: 60,
   },
   manual_consolidate: {
     model: 'Gemini Helium (Medium)',
@@ -387,6 +488,11 @@ export const DEFAULT_CONFIG: ConfigData = {
     disable_thinking: true,
     concurrency: 6,
     fallback_to_native: true,
+  },
+  phase2: {
+    gateway_model: '',
+    disable_thinking: false,
+    reasoning_effort: 'medium',
   },
   update: {
     auto_enabled: true,

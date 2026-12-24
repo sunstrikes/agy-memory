@@ -15,6 +15,7 @@ import type {
   ListMemoriesResponse,
   MemoryDetail,
   MemoryListItem,
+  OpsStatus,
   OverviewData,
   RolloutDetail,
   RolloutSummaryItem,
@@ -38,6 +39,9 @@ class AgyMemoryApp {
 
   // Tab 1 state
   private overview: OverviewData | null = null;
+  private ops: OpsStatus | null = null;
+  private triggeringConsolidate = false;
+  private releasingLease = false;
   private listResponse: ListMemoriesResponse | null = null;
   private listLoading = false;
   private listError: string | null = null;
@@ -89,6 +93,18 @@ class AgyMemoryApp {
       onTogglePin: (detail) => {
         void this.handlePinToggle(detail.id, !detail.pinned);
       },
+      onUpdateMemory: async (detail, patch) => {
+        const res = await this.bridge.mutateMemory({
+          action: 'update',
+          ids: [detail.id],
+          title: patch.title,
+          mem_type: patch.mem_type,
+          content: patch.content,
+        });
+        if (!res.ok) throw new Error(res.message || '更新失败');
+        this.toast.show(res.message || `已更新记忆 #${detail.id}`, 'success');
+        await Promise.all([this.loadOverview(), this.loadMemories(), this.refreshDrawerIfMemory(detail.id)]);
+      },
       onSoftDeleteMemory: (detail) => {
         this.requestSoftDelete([
           {
@@ -133,6 +149,9 @@ class AgyMemoryApp {
             is_important: detail.is_important,
           },
         ]);
+      },
+      onForgetMemory: (detail) => {
+        this.confirmForgetMemory(detail);
       },
       onOpenPairedRollout: (relPath) => {
         void this.openRolloutDrawer(relPath);
@@ -217,6 +236,15 @@ class AgyMemoryApp {
       onBatchPin: (ids, pin) => {
         void this.executeBatchPin(ids, pin);
       },
+      onOpenCreateMemory: () => {
+        this.openCreateMemoryModal();
+      },
+      onTriggerConsolidate: () => {
+        void this.triggerConsolidate();
+      },
+      onReleaseLease: (runId) => {
+        void this.releaseLease(runId);
+      },
     });
 
     this.handbooksTab = new HandbooksTabView({
@@ -229,6 +257,27 @@ class AgyMemoryApp {
       },
       onDeleteRollout: (item) => {
         this.confirmDeleteRollout(item);
+      },
+      onSaveHandbook: async (scope, file, content) => {
+        const res = await this.bridge.mutateHandbook({ action: 'save_handbook', scope, file, content });
+        if (!res.ok) throw new Error(res.message || '保存失败');
+        this.toast.show(res.message, 'success', 4000);
+        await Promise.all([this.loadHandbooks(scope), this.loadOverview()]);
+      },
+      onAddNote: async (slug, content) => {
+        const res = await this.bridge.mutateHandbook({ action: 'add_note', slug, content });
+        if (!res.ok) throw new Error(res.message || '添加笔记失败');
+        this.toast.show(res.message, 'success', 3200);
+        await Promise.all([this.loadHandbooks(this.selectedScope), this.loadOps()]);
+      },
+      onDeleteNote: async (filename) => {
+        const res = await this.bridge.mutateHandbook({ action: 'delete_note', filename });
+        if (!res.ok) throw new Error(res.message || '删除笔记失败');
+        this.toast.show(res.message, 'success', 3200);
+        await Promise.all([this.loadHandbooks(this.selectedScope), this.loadOps()]);
+      },
+      onResetScope: (scope) => {
+        this.confirmResetScope(scope);
       },
     });
 
@@ -284,6 +333,7 @@ class AgyMemoryApp {
         } else {
           this.renderActiveTab();
         }
+        void this.loadOps();
       },
       onFallbackLoad: () => {
         void this.loadInitialFallback();
@@ -415,6 +465,9 @@ class AgyMemoryApp {
     if (this.activeTab === 'overview') {
       const vm = {
         overview: this.overview,
+        ops: this.ops,
+        triggeringConsolidate: this.triggeringConsolidate,
+        releasingLease: this.releasingLease,
         list: this.listResponse,
         listLoading: this.listLoading,
         listError: this.listError,
@@ -460,6 +513,7 @@ class AgyMemoryApp {
     }
     const tasks: Promise<void>[] = [];
     if (!this.overview) tasks.push(this.loadOverview());
+    if (!this.ops) tasks.push(this.loadOps());
     if (!this.listResponse && !this.listLoading) tasks.push(this.loadMemories());
     if (tasks.length > 0) await Promise.all(tasks);
   }
@@ -469,7 +523,7 @@ class AgyMemoryApp {
     this.setRefreshing(true);
     try {
       if (this.activeTab === 'overview') {
-        await Promise.all([this.loadOverview(), this.loadMemories()]);
+        await Promise.all([this.loadOverview(), this.loadOps(), this.loadMemories()]);
       } else if (this.activeTab === 'handbooks') {
         await this.loadHandbooks(this.selectedScope);
       } else {
@@ -479,6 +533,183 @@ class AgyMemoryApp {
     } finally {
       this.setRefreshing(false);
     }
+  }
+
+  private async loadOps(): Promise<void> {
+    try {
+      this.ops = await this.bridge.getOpsStatus();
+      if (this.activeTab === 'overview') this.renderActiveTab();
+    } catch {
+      // keep overview usable if ops probe fails on older server
+    }
+  }
+
+  private async triggerConsolidate(): Promise<void> {
+    this.triggeringConsolidate = true;
+    if (this.activeTab === 'overview') this.renderActiveTab();
+    try {
+      const res = await this.bridge.triggerConsolidate();
+      this.toast.show(res.message, res.started ? 'success' : 'warning', 4500);
+      await this.loadOps();
+    } catch (err) {
+      this.toast.show(err instanceof Error ? err.message : String(err), 'error', 5000);
+    } finally {
+      this.triggeringConsolidate = false;
+      if (this.activeTab === 'overview') this.renderActiveTab();
+    }
+  }
+
+  private async releaseLease(runId: string): Promise<void> {
+    this.releasingLease = true;
+    if (this.activeTab === 'overview') this.renderActiveTab();
+    try {
+      await this.bridge.releaseLease(runId);
+      this.toast.show(`已释放租约 ${runId}`, 'success', 3200);
+      await Promise.all([this.loadOps(), this.loadOverview()]);
+    } catch (err) {
+      this.toast.show(`释放租约失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5000);
+    } finally {
+      this.releasingLease = false;
+      if (this.activeTab === 'overview') this.renderActiveTab();
+    }
+  }
+
+  private openCreateMemoryModal(): void {
+    const defProj = this.filter.project || 'global';
+    this.modal.open({
+      title: '新建记忆',
+      bodyHtml: `
+        <div class="field-stack">
+          <label class="field-label" for="cm-title">标题 *</label>
+          <input id="cm-title" type="text" class="text-input" data-cm-title placeholder="简明总结" />
+        </div>
+        <div class="form-grid-2">
+          <div class="field-stack">
+            <label class="field-label" for="cm-type">类型</label>
+            <select id="cm-type" class="select-input" data-cm-type>
+              <option value="manual">manual</option>
+              <option value="decision">decision</option>
+              <option value="architecture">architecture</option>
+              <option value="preference">preference</option>
+              <option value="bugfix">bugfix</option>
+              <option value="pattern">pattern</option>
+              <option value="discovery">discovery</option>
+            </select>
+          </div>
+          <div class="field-stack">
+            <label class="field-label" for="cm-scope">作用域</label>
+            <select id="cm-scope" class="select-input" data-cm-scope>
+              <option value="project">project</option>
+              <option value="personal">personal</option>
+              <option value="global">global</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="field-stack">
+            <label class="field-label" for="cm-proj">项目</label>
+            <input id="cm-proj" type="text" class="text-input mono" data-cm-proj value="${escapeHtml(defProj)}" />
+          </div>
+          <div class="field-stack">
+            <label class="field-label" for="cm-topic">topic_key（可选）</label>
+            <input id="cm-topic" type="text" class="text-input mono" data-cm-topic placeholder="如 adr/cache" />
+          </div>
+        </div>
+        <div class="field-stack">
+          <label class="field-label" for="cm-content">正文 *</label>
+          <textarea id="cm-content" class="textarea" data-cm-content placeholder="填写记忆正文（保存时自动脱敏）"></textarea>
+        </div>
+        <div data-cm-err></div>
+      `,
+      actions: [
+        { id: 'cancel', label: '取消' },
+        { id: 'save', label: '创建记忆', variant: 'primary' },
+      ],
+      onAction: async (id, dlg) => {
+        if (id !== 'save') return;
+        const title = dlg.querySelector<HTMLInputElement>('[data-cm-title]')?.value.trim() ?? '';
+        const content = dlg.querySelector<HTMLTextAreaElement>('[data-cm-content]')?.value ?? '';
+        const errEl = dlg.querySelector<HTMLElement>('[data-cm-err]');
+        if (!title || !content.trim()) {
+          if (errEl) errEl.innerHTML = `<div class="banner banner-danger" style="margin:0;">标题和正文不能为空</div>`;
+          return true;
+        }
+        try {
+          const res = await this.bridge.mutateMemory({
+            action: 'create',
+            title,
+            content,
+            mem_type: dlg.querySelector<HTMLSelectElement>('[data-cm-type]')?.value || 'manual',
+            scope: dlg.querySelector<HTMLSelectElement>('[data-cm-scope]')?.value || 'project',
+            project: dlg.querySelector<HTMLInputElement>('[data-cm-proj]')?.value.trim() || 'global',
+            topic_key: dlg.querySelector<HTMLInputElement>('[data-cm-topic]')?.value.trim() || undefined,
+          });
+          if (!res.ok) throw new Error(res.message || '创建失败');
+          this.toast.show(res.message || '已创建记忆', 'success');
+          await Promise.all([this.loadOverview(), this.loadMemories()]);
+        } catch (err) {
+          if (errEl) {
+            errEl.innerHTML = `<div class="banner banner-danger" style="margin:0;">${escapeHtml(
+              err instanceof Error ? err.message : String(err),
+            )}</div>`;
+          }
+          return true;
+        }
+      },
+    });
+  }
+
+  private confirmForgetMemory(detail: MemoryDetail): void {
+    this.modal.open({
+      title: '彻底遗忘记忆',
+      icon: ICONS.warning,
+      bodyHtml: `
+        <p style="margin:0;">确定彻底遗忘 <span class="mono">#${detail.id}</span>（${escapeHtml(
+          detail.title,
+        )}）吗？</p>
+        <p style="margin:0;" class="muted">将跨存储清除 <span class="mono">engram.db</span>、<span class="mono">state.db</span> 及关联 <span class="mono">rollout_summaries/</span> 文件，<strong>无法恢复</strong>。</p>
+      `,
+      actions: [
+        { id: 'cancel', label: '取消' },
+        { id: 'forget', label: '确认彻底遗忘', variant: 'danger' },
+      ],
+      onAction: async (choice) => {
+        if (choice !== 'forget') return;
+        try {
+          const res = await this.bridge.mutateMemory({ action: 'forget', ids: [detail.id] });
+          this.toast.show(res.message || '已执行彻底遗忘', res.ok ? 'success' : 'warning', 4500);
+          if (res.ok) this.drawer.close();
+          await Promise.all([this.loadOverview(), this.loadMemories(), this.loadOps()]);
+        } catch (err) {
+          this.toast.show(err instanceof Error ? err.message : String(err), 'error', 5000);
+        }
+      },
+    });
+  }
+
+  private confirmResetScope(scope: string): void {
+    this.modal.open({
+      title: `重置作用域：${scope}`,
+      icon: ICONS.warning,
+      bodyHtml: `
+        <p style="margin:0;">确定重置作用域 <span class="mono">${escapeHtml(scope)}</span> 吗？</p>
+        <p style="margin:0;" class="muted">将清空该作用域的 <span class="mono">MEMORY.md</span>、<span class="mono">memory_summary.md</span>、<span class="mono">rollout_summaries/</span>、<span class="mono">stage1_outputs</span>、会话水位及对应 Engram 归档，<strong>无法恢复</strong>。</p>
+      `,
+      actions: [
+        { id: 'cancel', label: '取消' },
+        { id: 'reset', label: '确认重置', variant: 'danger' },
+      ],
+      onAction: async (choice) => {
+        if (choice !== 'reset') return;
+        try {
+          const res = await this.bridge.mutateHandbook({ action: 'reset_scope', scope });
+          this.toast.show(res.message, res.ok ? 'success' : 'warning', 4500);
+          await Promise.all([this.loadHandbooks('global'), this.loadOverview(), this.loadOps()]);
+        } catch (err) {
+          this.toast.show(err instanceof Error ? err.message : String(err), 'error', 5000);
+        }
+      },
+    });
   }
 
   private async loadOverview(): Promise<void> {
@@ -791,6 +1022,7 @@ class AgyMemoryApp {
       const res = await this.bridge.getHandbooks(scope);
       this.handbooks = res;
       this.selectedScope = res.selected_scope;
+      if (res.ops) this.ops = res.ops;
       this.handbooksLoading = false;
       if (this.activeTab === 'handbooks') this.renderActiveTab();
     } catch (err) {
@@ -890,6 +1122,7 @@ class AgyMemoryApp {
         4500,
       );
       void this.loadOverview();
+      void this.loadOps();
     } catch (err) {
       this.configSaving = false;
       if (this.activeTab === 'config') this.renderActiveTab();

@@ -2,6 +2,7 @@ import type {
   ListMemoriesResponse,
   MemoryListItem,
   MemorySortBy,
+  OpsStatus,
   OverviewData,
   SummaryHealth,
 } from '../types';
@@ -41,10 +42,16 @@ export interface OverviewTabCallbacks {
   onRestore: (ids: number[]) => void;
   onHardDelete: (items: MemoryListItem[]) => void;
   onBatchPin: (ids: number[], pin: boolean) => void;
+  onOpenCreateMemory: () => void;
+  onTriggerConsolidate: () => void;
+  onReleaseLease: (runId: string) => void;
 }
 
 export interface OverviewViewModel {
   overview: OverviewData | null;
+  ops: OpsStatus | null;
+  triggeringConsolidate: boolean;
+  releasingLease: boolean;
   list: ListMemoriesResponse | null;
   listLoading: boolean;
   listError: string | null;
@@ -71,6 +78,7 @@ function pickSummaryBars(summaries: SummaryHealth[]): SummaryHealth[] {
 export class OverviewTabView {
   private container: HTMLElement | null = null;
   private kpiEl: HTMLElement | null = null;
+  private opsEl: HTMLElement | null = null;
   private toolbarMetaEl: HTMLElement | null = null;
   private bulkEl: HTMLElement | null = null;
   private tableEl: HTMLElement | null = null;
@@ -92,6 +100,8 @@ export class OverviewTabView {
   private currentLimit = 25;
   private lastKpiOverview: OverviewData | null | undefined = undefined;
   private lastKpiProject = '';
+  private failedDrawerOpen = false;
+  private lastOpsVm: { ops: OpsStatus | null; trig: boolean; rel: boolean; open: boolean } | null = null;
 
   constructor(callbacks: OverviewTabCallbacks) {
     this.callbacks = callbacks;
@@ -101,8 +111,10 @@ export class OverviewTabView {
     this.container = container;
     this.lastKpiOverview = undefined;
     this.lastKpiProject = '';
+    this.lastOpsVm = null;
     this.container.innerHTML = `
       <div data-ov-kpi></div>
+      <div data-ov-ops></div>
       <div class="toolbar" data-ov-toolbar>
         <div class="search-box">
           <span class="search-icon">${ICONS.search}</span>
@@ -125,12 +137,14 @@ export class OverviewTabView {
           <option value="created">最新存入</option>
           <option value="updated">最近更新</option>
         </select>
+        <button type="button" class="btn btn-primary" data-ov-create>+ 新建记忆</button>
       </div>
       <div data-ov-bulk></div>
       <div class="panel" data-ov-table></div>
     `;
 
     this.kpiEl = this.container.querySelector('[data-ov-kpi]');
+    this.opsEl = this.container.querySelector('[data-ov-ops]');
     this.toolbarMetaEl = this.container.querySelector('[data-ov-trash-label]');
     this.bulkEl = this.container.querySelector('[data-ov-bulk]');
     this.tableEl = this.container.querySelector('[data-ov-table]');
@@ -180,6 +194,31 @@ export class OverviewTabView {
     this.trashBtn?.addEventListener('click', () => {
       const active = this.trashBtn?.classList.contains('active-danger') ?? false;
       this.callbacks.onFilterChange({ deleted_only: !active }, true);
+    });
+
+    this.container.querySelector('[data-ov-create]')?.addEventListener('click', () => {
+      this.callbacks.onOpenCreateMemory();
+    });
+
+    this.opsEl?.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-ops-trigger]')) {
+        this.callbacks.onTriggerConsolidate();
+        return;
+      }
+      const relBtn = target?.closest<HTMLButtonElement>('[data-ops-release]');
+      if (relBtn?.dataset.opsRelease) {
+        this.callbacks.onReleaseLease(relBtn.dataset.opsRelease);
+        return;
+      }
+      if (target?.closest('[data-ops-failed-toggle]')) {
+        this.failedDrawerOpen = !this.failedDrawerOpen;
+        this.renderOps(this.lastOpsVm ? {
+          ops: this.lastOpsVm.ops,
+          triggeringConsolidate: this.lastOpsVm.trig,
+          releasingLease: this.lastOpsVm.rel,
+        } as OverviewViewModel : null);
+      }
     });
 
     // Event delegation avoids allocating ~150 per-row listeners on every render.
@@ -311,9 +350,76 @@ export class OverviewTabView {
     this.currentItemById = new Map(this.currentItems.map((it) => [it.id, it]));
     this.currentSelectedIds = vm.selectedIds;
     this.renderKpis(vm);
+    this.renderOps(vm);
     this.syncToolbar(vm);
     this.renderBulkBar(vm);
     this.renderTable(vm);
+  }
+
+  private renderOps(vm: OverviewViewModel | null): void {
+    if (!this.opsEl || !vm) return;
+    const ops = vm.ops;
+    const trig = vm.triggeringConsolidate;
+    const rel = vm.releasingLease;
+    if (
+      this.lastOpsVm &&
+      this.lastOpsVm.ops === ops &&
+      this.lastOpsVm.trig === trig &&
+      this.lastOpsVm.rel === rel &&
+      this.lastOpsVm.open === this.failedDrawerOpen
+    ) {
+      return;
+    }
+    this.lastOpsVm = { ops, trig, rel, open: this.failedDrawerOpen };
+    if (!ops) {
+      this.opsEl.innerHTML = '';
+      return;
+    }
+    const isGateway = ops.phase1_backend === 'gateway';
+    const lease = ops.active_lease;
+    const failed = ops.failed_sessions;
+    const triggerDisabled = !isGateway || Boolean(lease) || trig;
+    const triggerTitle = !isGateway
+      ? 'native 模式请在聊天中使用 /consolidate-memory'
+      : lease
+        ? '当前已有运行中的整理任务'
+        : '在后台启动 agy-memory consolidate auto';
+
+    this.opsEl.innerHTML = `
+      <div class="ops-bar">
+        <span class="badge ${ops.backlog_global > 0 ? 'badge-warning' : 'badge-neutral'}">全局积压 ${formatNumber(ops.backlog_global)}</span>
+        <span class="badge badge-neutral mono">${escapeHtml(ops.phase1_backend)} · P2: ${escapeHtml(ops.phase2_model || '—')}</span>
+        ${
+          lease
+            ? `<span class="badge badge-info mono" title="到期: ${escapeHtml(lease.lease_expires_at || '')}">租约 ${escapeHtml(lease.run_id)} (${escapeHtml(lease.status)})</span>
+               <button type="button" class="btn btn-sm btn-warning" data-ops-release="${escapeHtml(lease.run_id)}" ${rel ? 'disabled' : ''}>${rel ? '释放中…' : '释放租约'}</button>`
+            : `<span class="badge badge-success">无活动租约</span>`
+        }
+        ${
+          failed.length > 0
+            ? `<button type="button" class="btn btn-sm btn-danger" data-ops-failed-toggle>失败会话 (${failed.length}) ${this.failedDrawerOpen ? '▴' : '▾'}</button>`
+            : ''
+        }
+        <span class="toolbar-spacer"></span>
+        <button type="button" class="btn btn-sm ${isGateway && !lease ? 'btn-primary' : ''}" data-ops-trigger ${triggerDisabled ? 'disabled' : ''} title="${escapeHtml(triggerTitle)}">
+          ${trig ? '启动中…' : '立即整理'}
+        </button>
+      </div>
+      ${
+        failed.length > 0 && this.failedDrawerOpen
+          ? `<div class="ops-failed-panel">
+              ${failed
+                .map(
+                  (f) => `<div class="ops-failed-row">
+                    <span><span class="mono">${escapeHtml(f.conversation_id)}</span> · ${escapeHtml(f.repo_id || 'global')} · 失败 ${f.fail_count} 次</span>
+                    <span class="muted" title="${escapeHtml(f.last_error || '')}">${escapeHtml((f.last_error || '').slice(0, 80))}</span>
+                  </div>`,
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+    `;
   }
 
   private renderKpis(vm: OverviewViewModel): void {

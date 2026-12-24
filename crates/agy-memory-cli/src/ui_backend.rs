@@ -2,34 +2,46 @@
 //!
 //! Read operations strictly open `engram.db` and `state.db` in read-only mode
 //! (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`) and never modify disk
-//! state. Write operations use short `IMMEDIATE` SQLite transactions with
-//! `PRAGMA busy_timeout = 5000` and `PRAGMA foreign_keys = ON`, relying on
-//! Engram's own `observations_fts` triggers to keep FTS5 indexes consistent.
+//! state. Memory deletions and topic-keyed creates/updates delegate to the
+//! `engram` CLI so Engram v3 tombstones and sync mutations stay intact; pin
+//! toggles and non-topic metadata edits use short `IMMEDIATE` SQLite
+//! transactions with `PRAGMA busy_timeout = 5000` and `PRAGMA foreign_keys = ON`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
+use codex_memory_core::extensions::{add_ad_hoc_note, list_ad_hoc_notes, remove_ad_hoc_note};
 use codex_memory_core::prompts::{
-    DEFAULT_GLOBAL_MAX_CHARS, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS, DEFAULT_PROJECT_MAX_TOKENS,
+    DEFAULT_GLOBAL_MAX_CHARS, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_GLOBAL_MEMORY_MAX_BYTES,
+    DEFAULT_PROJECT_MAX_CHARS, DEFAULT_PROJECT_MAX_TOKENS, DEFAULT_PROJECT_MEMORY_MAX_BYTES,
+    TokenBudgets,
 };
-use codex_memory_core::redact::estimate_tokens;
-use codex_memory_core::storage::validate_memory_summary;
+use codex_memory_core::redact::{estimate_tokens, redact_text};
+use codex_memory_core::storage::{
+    validate_memory_handbook_strict, validate_memory_summary, validate_memory_summary_strict,
+};
 use codex_memory_core::workspace::compute_workspace_diff;
 use codex_memory_core::workspace_lock::MemoryWorkspaceLock;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{ConfigData, ConfigState, Ctx, load_config_state, save_config_data};
-use crate::engram::{CONSOLIDATED_TOPIC_PREFIX, topic_key};
+use crate::config::{
+    BACKEND_GATEWAY, ConfigData, ConfigState, Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES,
+    load_config_state, save_config_data,
+};
+use crate::control::ForgetReport;
+use crate::engram::{
+    CONSOLIDATED_TOPIC_PREFIX, EngramReader, EngramUpsert, engram_delete, engram_save, topic_key,
+};
 use crate::hooks::BACKLOG_WINDOW_DAYS;
-use crate::repo_id::sanitize_slug;
-use crate::sessions::count_backlog_with_rows;
+use crate::sessions::{count_backlog_global, count_backlog_with_rows};
 use crate::state_db::{RunRow, SessionRow, StateDb, UsageRow, now_rfc3339};
 
 const ENGRAM_READ_TIMEOUT_MS: u64 = 2000;
@@ -169,13 +181,19 @@ pub struct MemoryDetailResponse {
     pub paired_rollout_rel_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct MutateMemoryParams {
     pub action: String,
     #[serde(default)]
     pub ids: Vec<i64>,
     #[serde(default)]
     pub force_pinned: bool,
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub mem_type: Option<String>,
+    pub project: Option<String>,
+    pub scope: Option<String>,
+    pub topic_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,7 +204,57 @@ pub struct MutateMemoryResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned_blocked_ids: Option<Vec<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub forget_report: Option<ForgetReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveLeaseInfo {
+    pub run_id: String,
+    pub repo_id: Option<String>,
+    pub status: String,
+    pub started_at: Option<String>,
+    pub lease_expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FailedSessionItem {
+    pub conversation_id: String,
+    pub repo_id: Option<String>,
+    pub fail_count: i64,
+    pub retry_after: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpsStatus {
+    pub active_lease: Option<ActiveLeaseInfo>,
+    pub failed_sessions: Vec<FailedSessionItem>,
+    pub backlog_global: usize,
+    pub phase1_backend: String,
+    pub phase2_model: String,
+    pub gateway_url: String,
+    pub ad_hoc_notes_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TriggerConsolidateResult {
+    pub ok: bool,
+    pub started: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_lease: Option<ActiveLeaseInfo>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdHocNoteItem {
+    pub filename: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -219,6 +287,8 @@ pub struct HandbookMemoryDoc {
     pub exists: bool,
     pub content: String,
     pub chars: usize,
+    pub max_bytes: usize,
+    pub over_budget: bool,
     pub est_tokens: usize,
     pub usage_count: i64,
     pub last_usage: Option<String>,
@@ -268,6 +338,8 @@ pub struct HandbooksResponse {
     pub memory_summary: HandbookSummaryDoc,
     pub memory_md: HandbookMemoryDoc,
     pub rollouts: Vec<RolloutListItem>,
+    pub ad_hoc_notes: Vec<AdHocNoteItem>,
+    pub ops: OpsStatus,
     pub baseline: Option<BaselineInfo>,
     pub runs: Vec<ConsolidationRunItem>,
 }
@@ -284,12 +356,17 @@ pub struct RolloutDetailResponse {
     pub paired_engram_topic: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct MutateHandbookParams {
     pub action: String,
     pub rel_path: Option<String>,
     #[serde(default)]
     pub also_soft_delete_engram: bool,
+    pub scope: Option<String>,
+    pub file: Option<String>,
+    pub content: Option<String>,
+    pub slug: Option<String>,
+    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -369,6 +446,7 @@ fn load_state_snapshot(ctx: &Ctx) -> StateSnapshot {
 struct UsageIndex {
     engram_by_id: HashMap<i64, (i64, Option<String>)>,
     file_by_rel: HashMap<String, (i64, Option<String>)>,
+    topic_by_key: HashMap<String, (i64, Option<String>)>,
     search_by_project_lower: HashMap<String, i64>,
     total_exact_recalls: i64,
     total_search_hits: i64,
@@ -393,6 +471,11 @@ impl UsageIndex {
             } else if let Some(rel) = key.strip_prefix("file:") {
                 idx.total_exact_recalls += count;
                 idx.file_by_rel.insert(rel.to_string(), (count, row.last_usage));
+            } else if let Some(tk) = key.strip_prefix("topic:") {
+                // Paired `topic:*` rows mirror `engram:<id>` recalls for rollout heat
+                // attribution (matching `consolidate::stage1_records`), so do NOT
+                // double-count them in `total_exact_recalls`.
+                idx.topic_by_key.insert(tk.to_string(), (count, row.last_usage));
             }
         }
         idx
@@ -404,6 +487,19 @@ impl UsageIndex {
 
     fn file_usage(&self, rel: &str) -> (i64, Option<String>) {
         self.file_by_rel.get(rel).cloned().unwrap_or((0, None))
+    }
+
+    /// Merge `file:<rel>` and `topic:<tk>` usage matching `consolidate::stage1_records`.
+    fn rollout_usage(&self, rel: &str, tk: &str) -> (i64, Option<String>) {
+        let (fc, fl) = self.file_by_rel.get(rel).cloned().unwrap_or((0, None));
+        let (tc, tl) = self.topic_by_key.get(tk).cloned().unwrap_or((0, None));
+        let last = match (fl, tl) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        (fc.saturating_add(tc), last)
     }
 }
 
@@ -868,8 +964,8 @@ fn extract_rollout_created_at(content: &str, filename: &str, path: &Path) -> Str
 fn find_paired_rollout(memory_root: &Path, topic_key_str: Option<&str>) -> Option<String> {
     let tk = topic_key_str?;
     let rest = tk.strip_prefix(CONSOLIDATED_TOPIC_PREFIX)?;
-    let (scope, target_slug) = rest.split_once('/')?;
-    if scope.is_empty() || target_slug.is_empty() || target_slug == "memory-summary" {
+    let (scope, target_stem) = rest.split_once('/')?;
+    if scope.is_empty() || target_stem.is_empty() || target_stem == "memory-summary" {
         return None;
     }
     let scope_dir = scope_dir_for(memory_root, scope).ok()?;
@@ -888,7 +984,7 @@ fn find_paired_rollout(memory_root: &Path, topic_key_str: Option<&str>) -> Optio
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if sanitize_slug(stem) == target_slug {
+        if topic_key(scope, stem) == tk {
             let filename = entry.file_name().to_string_lossy().to_string();
             return Some(format!("{prefix}/rollout_summaries/{filename}"));
         }
@@ -1260,18 +1356,142 @@ pub fn get_overview(ctx: &Ctx) -> Result<OverviewData> {
     Ok(build_overview_from_meta(ctx, &state, &observations))
 }
 
+fn load_observations_by_ids(conn: &Connection, cols: &HashSet<String>, ids: &[i64]) -> Result<Vec<RawObservation>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = std::iter::repeat_n("?", ids.len()).collect::<Vec<_>>().join(",");
+    let sql = format!("{} WHERE id IN ({placeholders})", observation_select_sql(cols));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter().copied()), observation_from_row)?;
+    let mut by_id = HashMap::with_capacity(ids.len());
+    for row in rows {
+        let obs = row?;
+        by_id.insert(obs.id, obs);
+    }
+    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+}
+
+fn validate_memory_type(raw: &str) -> Result<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty()
+        || norm.len() > 40
+        || !norm
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        bail!("invalid mem_type: {raw:?} (expected [a-z0-9_-], <= 40 chars)");
+    }
+    Ok(norm)
+}
+
+fn validate_memory_project(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 120 || trimmed.chars().any(char::is_control) {
+        bail!("invalid project: must be a non-empty single-line string (<= 120 chars)");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_memory_scope(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = s.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "project" | "personal" | "global") {
+        bail!("invalid scope: {s:?} (expected project, personal, or global)");
+    }
+    Ok(Some(lower))
+}
+
+fn validate_memory_topic_key(raw: Option<&str>) -> Result<String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(String::new());
+    };
+    if s.len() > 200 || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("invalid topic_key: must be <= 200 chars without whitespace or control chars");
+    }
+    Ok(s.to_string())
+}
+
+fn engram_save_optional_topic(bin: &Path, data_dir: &Path, up: &EngramUpsert) -> Result<()> {
+    if !up.topic_key.is_empty() {
+        return engram_save(bin, data_dir, up);
+    }
+    const MAX_ARG_CONTENT_BYTES: usize = 100 * 1024;
+    let mut body = up.content.clone();
+    if body.len() > MAX_ARG_CONTENT_BYTES {
+        let mut cut = MAX_ARG_CONTENT_BYTES;
+        while !body.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        body.truncate(cut);
+        body.push_str("\n…[truncated]");
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("save")
+        .arg(&up.title)
+        .arg(&body)
+        .arg("--type")
+        .arg(&up.obs_type)
+        .arg("--project")
+        .arg(&up.project);
+    if let Some(sc) = &up.scope {
+        cmd.arg("--scope").arg(sc);
+    }
+    let output = cmd
+        .env("ENGRAM_DATA_DIR", data_dir)
+        .env("ENGRAM_NO_UPDATE_CHECK", "1")
+        .current_dir(data_dir.parent().filter(|p| p.is_dir()).unwrap_or(Path::new("/")))
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("spawn {}", bin.display()))?;
+    if !output.status.success() {
+        bail!(
+            "engram save failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn require_engram_bin(ctx: &Ctx) -> Result<PathBuf> {
+    ctx.engram_bin().ok_or_else(|| {
+        anyhow!("未找到 engram 可执行文件（请检查 PATH 或 AGY_MEMORY_ENGRAM_BIN），拒绝绕过 Engram CLI 执行写操作")
+    })
+}
+
+fn active_lease_from_row(row: RunRow) -> ActiveLeaseInfo {
+    ActiveLeaseInfo {
+        run_id: row.run_id,
+        repo_id: row.repo_id,
+        status: row.status.unwrap_or_else(|| "prepared".to_string()),
+        started_at: row.started_at,
+        lease_expires_at: row.lease_expires_at,
+    }
+}
+
+fn effective_phase2_model_label(cfg: &ConfigData) -> String {
+    if cfg.phase1.backend == BACKEND_GATEWAY {
+        if !cfg.phase2.gateway_model.trim().is_empty() {
+            return cfg.phase2.gateway_model.clone();
+        }
+        if !cfg.phase1.gateway_model.trim().is_empty() {
+            return cfg.phase1.gateway_model.clone();
+        }
+    }
+    cfg.manual_consolidate.model.clone()
+}
+
 pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemoriesResponse> {
     let usage = load_usage_readonly(ctx);
-    let query_terms: Vec<String> = params
-        .query
-        .as_deref()
-        .map(|q| {
-            q.split_whitespace()
-                .map(|t| t.to_ascii_lowercase())
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let raw_query = params.query.as_deref().unwrap_or("").trim();
+    let query_terms: Vec<String> = raw_query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
 
     // Fast path when no free-text search term is supplied: scan metadata only,
     // sort/paginate, and fetch `content` solely for the visible page rows.
@@ -1289,19 +1509,74 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
         );
     }
 
+    let limit = params.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+    let offset = params.offset.unwrap_or(0);
+    let project_arg = params.project.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let type_arg = params.mem_type.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    // FTS5 fast path: avoids loading all observation bodies into RAM.
+    let db_path = ctx.engram_db_path();
+    let Some(reader) = EngramReader::open(&db_path)? else {
+        return Ok(ListMemoriesResponse {
+            total: 0,
+            limit,
+            offset,
+            items: Vec::new(),
+        });
+    };
+    if let Some((total, ids)) = reader.search_fts(
+        raw_query,
+        project_arg,
+        type_arg,
+        params.important_only,
+        params.deleted_only,
+        limit,
+        offset,
+    )? {
+        let items = if ids.is_empty() {
+            Vec::new()
+        } else if let Some((conn, cols)) = open_engram_readonly(&db_path)? {
+            load_observations_by_ids(&conn, &cols, &ids)?
+                .into_iter()
+                .map(|obs| {
+                    let (usage_count, last_usage) = usage.engram_usage(obs.id);
+                    let is_important = compute_is_important(
+                        obs.pinned,
+                        &obs.mem_type,
+                        obs.topic_key.as_deref(),
+                        usage_count,
+                    );
+                    let preview = make_preview(&obs.content);
+                    MemoryListItem {
+                        id: obs.id,
+                        title: obs.title,
+                        preview,
+                        mem_type: obs.mem_type,
+                        project: obs.project,
+                        scope: obs.scope,
+                        topic_key: obs.topic_key,
+                        pinned: obs.pinned,
+                        created_at: obs.created_at,
+                        updated_at: obs.updated_at,
+                        deleted_at: obs.deleted_at,
+                        revision_count: obs.revision_count,
+                        usage_count,
+                        last_usage,
+                        is_important,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return Ok(ListMemoriesResponse { total, limit, offset, items });
+    }
+
+    // Fallback linear scan ONLY when `search_fts` returns `Ok(None)`
+    // (missing `observations_fts`, `deleted_only`, or short trigram token).
     let observations = load_all_observations(ctx)?;
-    let project_filter = params
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    let type_filter = params
-        .mem_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+    let project_filter = project_arg.map(str::to_ascii_lowercase);
+    let type_filter = type_arg.map(str::to_ascii_lowercase);
 
     let mut matched: Vec<(RawObservation, i64, Option<String>, bool)> = Vec::new();
     for obs in observations {
@@ -1351,8 +1626,6 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
     }
 
     let total = matched.len();
-    let limit = params.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
-    let offset = params.offset.unwrap_or(0);
     let items = matched
         .into_iter()
         .skip(offset)
@@ -1414,12 +1687,146 @@ pub fn get_memory_detail(ctx: &Ctx, id: i64) -> Result<MemoryDetailResponse> {
 
 pub fn mutate_memory(ctx: &Ctx, req: &MutateMemoryParams) -> Result<MutateMemoryResponse> {
     let action = req.action.trim();
-    if !matches!(
-        action,
-        "pin" | "unpin" | "soft_delete" | "batch_soft_delete" | "restore" | "hard_delete"
-    ) {
-        bail!("unsupported ui_mutate_memory action: {action:?}");
+    match action {
+        "create" => {
+            let raw_title = req.title.as_deref().unwrap_or("").trim();
+            if raw_title.is_empty() || raw_title.len() > 200 || raw_title.chars().any(char::is_control) {
+                bail!("title must be a non-empty single-line string (<= 200 chars)");
+            }
+            let title = redact_text(raw_title);
+            let raw_content = req.content.as_deref().unwrap_or("");
+            if raw_content.trim().is_empty() {
+                bail!("content must be non-empty");
+            }
+            let content = redact_text(raw_content);
+            let mem_type = validate_memory_type(req.mem_type.as_deref().unwrap_or("manual"))?;
+            let project = validate_memory_project(req.project.as_deref().unwrap_or("global"))?;
+            let scope = validate_memory_scope(req.scope.as_deref())?;
+            let topic_key_str = validate_memory_topic_key(req.topic_key.as_deref())?;
+            let bin = require_engram_bin(ctx)?;
+            engram_save_optional_topic(
+                &bin,
+                &ctx.engram_data_dir,
+                &EngramUpsert {
+                    title: title.clone(),
+                    content,
+                    obs_type: mem_type,
+                    project,
+                    scope,
+                    topic_key: topic_key_str,
+                },
+            )?;
+            return Ok(MutateMemoryResponse {
+                ok: true,
+                affected: 1,
+                action: action.to_string(),
+                pinned_blocked_ids: None,
+                forget_report: None,
+                message: Some(format!("已创建记忆：{title}")),
+            });
+        }
+        "update" => {
+            let Some(&id) = req.ids.first() else {
+                bail!("update requires one memory id");
+            };
+            let existing = load_observation_by_id(ctx, id)?
+                .ok_or_else(|| anyhow!("memory #{id} not found"))?;
+            let raw_title = req.title.as_deref().unwrap_or(&existing.title).trim();
+            if raw_title.is_empty() || raw_title.len() > 200 || raw_title.chars().any(char::is_control) {
+                bail!("title must be a non-empty single-line string (<= 200 chars)");
+            }
+            let title = redact_text(raw_title);
+            let raw_content = req.content.as_deref().unwrap_or(&existing.content);
+            if raw_content.trim().is_empty() {
+                bail!("content must be non-empty");
+            }
+            let content = redact_text(raw_content);
+            let mem_type = validate_memory_type(req.mem_type.as_deref().unwrap_or(&existing.mem_type))?;
+
+            if let Some(existing_tk) = existing.topic_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                let bin = require_engram_bin(ctx)?;
+                engram_save_optional_topic(
+                    &bin,
+                    &ctx.engram_data_dir,
+                    &EngramUpsert {
+                        title,
+                        content,
+                        obs_type: mem_type,
+                        project: existing.project,
+                        scope: (!existing.scope.trim().is_empty()).then_some(existing.scope),
+                        topic_key: existing_tk.to_string(),
+                    },
+                )?;
+            } else {
+                let (mut conn, cols) = open_engram_readwrite(&ctx.engram_db_path())?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let now_sql = now_sqlite_utc(ctx.now);
+                let mut assignments = vec!["content = ?1".to_string()];
+                let mut args: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(content)];
+                if cols.contains("title") {
+                    args.push(rusqlite::types::Value::Text(title.clone()));
+                    assignments.push(format!("title = ?{}", args.len()));
+                }
+                if cols.contains("type") {
+                    args.push(rusqlite::types::Value::Text(mem_type));
+                    assignments.push(format!("type = ?{}", args.len()));
+                }
+                if cols.contains("updated_at") {
+                    args.push(rusqlite::types::Value::Text(now_sql));
+                    assignments.push(format!("updated_at = ?{}", args.len()));
+                }
+                args.push(rusqlite::types::Value::Integer(id));
+                let sql = format!("UPDATE observations SET {} WHERE id = ?{}", assignments.join(", "), args.len());
+                let changed = tx.execute(&sql, rusqlite::params_from_iter(args.iter()))?;
+                if changed == 0 {
+                    bail!("memory #{id} not found");
+                }
+                tx.commit()?;
+            }
+            return Ok(MutateMemoryResponse {
+                ok: true,
+                affected: 1,
+                action: action.to_string(),
+                pinned_blocked_ids: None,
+                forget_report: None,
+                message: Some(format!("已更新记忆 #{id}")),
+            });
+        }
+        "forget" => {
+            let Some(&id) = req.ids.first() else {
+                bail!("forget requires one memory id");
+            };
+            let report = crate::control::forget_by_engram_id(ctx, id, false)?;
+            let ok = report.engram_errors.is_empty() || !report.deleted_engram_ids.is_empty();
+            let message = if !report.engram_errors.is_empty() {
+                format!(
+                    "遗忘 #{id} 部分失败：{}（已清理 rollout {} 个，stage1 {} 条）",
+                    report.engram_errors.join("; "),
+                    report.deleted_rollouts.len(),
+                    report.deleted_stage1
+                )
+            } else {
+                format!(
+                    "已彻底遗忘记忆 #{id}（Engram {} 条，rollout {} 份，stage1 {} 条，会话 {} 个）",
+                    report.deleted_engram_ids.len(),
+                    report.deleted_rollouts.len(),
+                    report.deleted_stage1,
+                    report.deleted_sessions
+                )
+            };
+            return Ok(MutateMemoryResponse {
+                ok,
+                affected: report.deleted_engram_ids.len() + report.deleted_rollouts.len() + report.deleted_stage1,
+                action: action.to_string(),
+                pinned_blocked_ids: None,
+                forget_report: Some(report),
+                message: Some(message),
+            });
+        }
+        "pin" | "unpin" | "soft_delete" | "batch_soft_delete" | "restore" | "hard_delete" => {}
+        _ => bail!("unsupported ui_mutate_memory action: {action:?}"),
     }
+
     let mut ids: Vec<i64> = req.ids.clone();
     ids.sort_unstable();
     ids.dedup();
@@ -1429,7 +1836,81 @@ pub fn mutate_memory(ctx: &Ctx, req: &MutateMemoryParams) -> Result<MutateMemory
             affected: 0,
             action: action.to_string(),
             pinned_blocked_ids: None,
+            forget_report: None,
             message: Some("未指定任何记忆 ID".to_string()),
+        });
+    }
+
+    if matches!(action, "soft_delete" | "batch_soft_delete" | "hard_delete") {
+        let mut target_ids = Vec::with_capacity(ids.len());
+        if let Some((conn, cols)) = open_engram_readonly(&ctx.engram_db_path())? {
+            let has_pinned = cols.contains("pinned");
+            let has_deleted = cols.contains("deleted_at");
+            let mut blocked = Vec::new();
+            let select_sql = format!(
+                "SELECT {}, {} FROM observations WHERE id = ?1",
+                if has_pinned { "COALESCE(pinned, 0)" } else { "0" },
+                if has_deleted { "deleted_at" } else { "NULL" },
+            );
+            let mut stmt = conn.prepare(&select_sql)?;
+            for &id in &ids {
+                let mut rows = stmt.query([id])?;
+                if let Some(row) = rows.next()? {
+                    let is_pinned = bool_col(row, 0)?;
+                    let is_deleted = text_col(row, 1)?.is_some_and(|s| !s.trim().is_empty());
+                    if action != "hard_delete" && is_deleted {
+                        continue;
+                    }
+                    if !req.force_pinned && is_pinned {
+                        blocked.push(id);
+                    }
+                    target_ids.push(id);
+                }
+            }
+            if !blocked.is_empty() {
+                return Ok(MutateMemoryResponse {
+                    ok: false,
+                    affected: 0,
+                    action: action.to_string(),
+                    pinned_blocked_ids: Some(blocked.clone()),
+                    forget_report: None,
+                    message: Some(format!(
+                        "包含 {} 条已置顶记忆 ({:?})，请先取消置顶或确认强制删除。",
+                        blocked.len(),
+                        blocked
+                    )),
+                });
+            }
+        } else {
+            bail!("Engram database does not exist at {}", ctx.engram_db_path().display());
+        }
+
+        if target_ids.is_empty() {
+            return Ok(MutateMemoryResponse {
+                ok: true,
+                affected: 0,
+                action: action.to_string(),
+                pinned_blocked_ids: None,
+                forget_report: None,
+                message: Some(format!("操作 {action} 已完成，影响 0 条记忆")),
+            });
+        }
+
+        let bin = require_engram_bin(ctx)?;
+        let hard = action == "hard_delete";
+        let mut affected = 0usize;
+        for id in target_ids {
+            engram_delete(&bin, &ctx.engram_data_dir, id, hard)
+                .with_context(|| format!("engram delete #{id} (hard={hard})"))?;
+            affected += 1;
+        }
+        return Ok(MutateMemoryResponse {
+            ok: true,
+            affected,
+            action: action.to_string(),
+            pinned_blocked_ids: None,
+            forget_report: None,
+            message: Some(format!("操作 {action} 已完成，影响 {affected} 条记忆")),
         });
     }
 
@@ -1441,68 +1922,20 @@ pub fn mutate_memory(ctx: &Ctx, req: &MutateMemoryParams) -> Result<MutateMemory
     if matches!(action, "pin" | "unpin") && !has_pinned {
         bail!("observations table is missing required column `pinned`");
     }
-    if matches!(action, "soft_delete" | "batch_soft_delete" | "restore") && !has_deleted {
+    if action == "restore" && !has_deleted {
         bail!("observations table is missing required column `deleted_at`");
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now_sql = now_sqlite_utc(ctx.now);
-
-    if matches!(action, "soft_delete" | "batch_soft_delete" | "hard_delete") && !req.force_pinned && has_pinned {
-        let mut blocked = Vec::new();
-        {
-            let mut stmt = tx.prepare("SELECT COALESCE(pinned, 0) FROM observations WHERE id = ?1")?;
-            for &id in &ids {
-                let mut rows = stmt.query([id])?;
-                if let Some(row) = rows.next()? {
-                    let is_pinned = bool_col(row, 0)?;
-                    if is_pinned {
-                        blocked.push(id);
-                    }
-                }
-            }
-        }
-        if !blocked.is_empty() {
-            // Drop tx without committing.
-            return Ok(MutateMemoryResponse {
-                ok: false,
-                affected: 0,
-                action: action.to_string(),
-                pinned_blocked_ids: Some(blocked.clone()),
-                message: Some(format!(
-                    "包含 {} 条已置顶记忆 ({:?})，请先取消置顶或确认强制删除。",
-                    blocked.len(),
-                    blocked
-                )),
-            });
-        }
-    }
-
     let mut affected = 0usize;
     match action {
         "pin" | "unpin" => {
+            // Do NOT touch `updated_at` so pinning never triggers pointless re-ingestion.
             let val: i64 = if action == "pin" { 1 } else { 0 };
-            if has_updated {
-                let mut stmt = tx.prepare("UPDATE observations SET pinned = ?1, updated_at = ?2 WHERE id = ?3")?;
-                for &id in &ids {
-                    affected += stmt.execute(params![val, &now_sql, id])?;
-                }
-            } else {
-                let mut stmt = tx.prepare("UPDATE observations SET pinned = ?1 WHERE id = ?2")?;
-                for &id in &ids {
-                    affected += stmt.execute(params![val, id])?;
-                }
-            }
-        }
-        "soft_delete" | "batch_soft_delete" => {
-            let sql = if has_updated {
-                "UPDATE observations SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL"
-            } else {
-                "UPDATE observations SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL"
-            };
-            let mut stmt = tx.prepare(sql)?;
+            let mut stmt = tx.prepare("UPDATE observations SET pinned = ?1 WHERE id = ?2")?;
             for &id in &ids {
-                affected += stmt.execute(params![&now_sql, id])?;
+                affected += stmt.execute(params![val, id])?;
             }
         }
         "restore" => {
@@ -1521,12 +1954,6 @@ pub fn mutate_memory(ctx: &Ctx, req: &MutateMemoryParams) -> Result<MutateMemory
                 }
             }
         }
-        "hard_delete" => {
-            let mut stmt = tx.prepare("DELETE FROM observations WHERE id = ?1")?;
-            for &id in &ids {
-                affected += stmt.execute([id])?;
-            }
-        }
         _ => unreachable!(),
     }
 
@@ -1536,6 +1963,7 @@ pub fn mutate_memory(ctx: &Ctx, req: &MutateMemoryParams) -> Result<MutateMemory
         affected,
         action: action.to_string(),
         pinned_blocked_ids: None,
+        forget_report: None,
         message: Some(format!("操作 {action} 已完成，影响 {affected} 条记忆")),
     })
 }
@@ -1615,15 +2043,23 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
 
     let mem_rel = format!("{prefix}/MEMORY.md");
     let (mem_usage, mem_last) = usage.file_usage(&mem_rel);
+    let max_bytes = if selected_scope == "global" {
+        DEFAULT_GLOBAL_MEMORY_MAX_BYTES
+    } else {
+        DEFAULT_PROJECT_MEMORY_MAX_BYTES
+    };
     let memory_md = match fs::read_to_string(sel_dir.join("MEMORY.md")) {
         Ok(content) => {
             let chars = content.chars().count();
+            let over_budget = content.len() > max_bytes;
             let est_tokens = estimate_tokens(&content);
             HandbookMemoryDoc {
                 rel_path: mem_rel,
                 exists: true,
                 content,
                 chars,
+                max_bytes,
+                over_budget,
                 est_tokens,
                 usage_count: mem_usage,
                 last_usage: mem_last,
@@ -1634,6 +2070,8 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
             exists: false,
             content: String::new(),
             chars: 0,
+            max_bytes,
+            over_budget: false,
             est_tokens: 0,
             usage_count: mem_usage,
             last_usage: mem_last,
@@ -1657,9 +2095,9 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
             let content = fs::read_to_string(&path).unwrap_or_default();
             let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(content.len() as u64);
             let created_at = extract_rollout_created_at(&content, &filename, &path);
-            let (u_count, u_last) = usage.file_usage(&rel_path);
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let candidate_topic = topic_key(&selected_scope, stem);
+            let (u_count, u_last) = usage.rollout_usage(&rel_path, &candidate_topic);
             let paired_engram_topic = active_topics.contains(&candidate_topic).then_some(candidate_topic);
             rollouts.push(RolloutListItem {
                 rel_path,
@@ -1674,6 +2112,17 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
     }
     rollouts.sort_by(|a, b| b.filename.cmp(&a.filename));
 
+    let ad_hoc_notes: Vec<AdHocNoteItem> = list_ad_hoc_notes(&ctx.memory_root)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| AdHocNoteItem {
+            filename: n.filename,
+            created_at: n.created_at,
+            size_bytes: n.size_bytes,
+            content: n.content,
+        })
+        .collect();
+    let ops = get_ops_status(ctx)?;
     let baseline = read_baseline_info(&ctx.memory_root);
     let runs = load_recent_runs(ctx, MAX_RUNS);
 
@@ -1683,6 +2132,8 @@ pub fn get_handbooks(ctx: &Ctx, scope: Option<&str>) -> Result<HandbooksResponse
         memory_summary,
         memory_md,
         rollouts,
+        ad_hoc_notes,
+        ops,
         baseline,
         runs,
     })
@@ -1699,9 +2150,15 @@ pub fn get_rollout_detail(ctx: &Ctx, rel_path: &str) -> Result<RolloutDetailResp
         .unwrap_or_else(|| normalized.clone());
     let created_at = extract_rollout_created_at(&content, &filename, &abs_path);
     let usage = load_usage_readonly(ctx);
-    let (usage_count, last_usage) = usage.file_usage(&normalized);
+    let parsed_rollout = parse_rollout_rel_path(&normalized).ok();
+    let (usage_count, last_usage) = if let Some((scope, _, stem)) = parsed_rollout.as_ref() {
+        let tk = topic_key(scope, stem);
+        usage.rollout_usage(&normalized, &tk)
+    } else {
+        usage.file_usage(&normalized)
+    };
 
-    let paired_engram_topic = parse_rollout_rel_path(&normalized).ok().and_then(|(scope, _, stem)| {
+    let paired_engram_topic = parsed_rollout.and_then(|(scope, _, stem)| {
         let tk = topic_key(&scope, &stem);
         let active = load_active_consolidated_topics(ctx, &scope);
         active.contains(&tk).then_some(tk)
@@ -1768,8 +2225,253 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
                 message: format!("已删除 {filename}，下次整理时将自动清理手册中的关联引用"),
             })
         }
+        "save_handbook" => {
+            let scope = req
+                .scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("save_handbook requires `scope`"))?;
+            let file = req
+                .file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("save_handbook requires `file`"))?;
+            if !matches!(file, "MEMORY.md" | "memory_summary.md") {
+                bail!("save_handbook only permits `MEMORY.md` or `memory_summary.md` (got {file:?})");
+            }
+            let raw_content = req
+                .content
+                .as_deref()
+                .ok_or_else(|| anyhow!("save_handbook requires `content`"))?;
+            let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+                .context("acquire memory workspace lock")?;
+            let scope_dir = scope_dir_for(&ctx.memory_root, scope)?;
+            let redacted = redact_text(raw_content);
+            let budgets = TokenBudgets::default();
+            if file == "memory_summary.md" {
+                let (max_tokens, max_chars) = if scope == "global" {
+                    (budgets.global_max_tokens, budgets.global_max_chars)
+                } else {
+                    (budgets.project_max_tokens, budgets.project_max_chars)
+                };
+                validate_memory_summary_strict(&redacted, max_tokens, max_chars)
+                    .map_err(|e| anyhow!("{e}"))?;
+            } else {
+                let max_bytes = if scope == "global" {
+                    DEFAULT_GLOBAL_MEMORY_MAX_BYTES
+                } else {
+                    DEFAULT_PROJECT_MEMORY_MAX_BYTES
+                };
+                validate_memory_handbook_strict(&redacted, max_bytes)
+                    .map_err(|e| anyhow!("{e}"))?;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&scope_dir)
+                && meta.file_type().is_symlink()
+            {
+                bail!("refusing to write through symlinked scope dir: {scope}");
+            }
+            fs::create_dir_all(&scope_dir).with_context(|| format!("create {}", scope_dir.display()))?;
+            let target = scope_dir.join(file);
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && meta.file_type().is_symlink()
+            {
+                bail!("refusing to overwrite symlink: {}", target.display());
+            }
+            let tmp_path = scope_dir.join(format!(".{file}.tmp"));
+            {
+                let mut f = fs::File::create(&tmp_path)
+                    .with_context(|| format!("create {}", tmp_path.display()))?;
+                f.write_all(redacted.as_bytes())
+                    .with_context(|| format!("write {}", tmp_path.display()))?;
+                f.sync_all()
+                    .with_context(|| format!("sync {}", tmp_path.display()))?;
+            }
+            fs::rename(&tmp_path, &target)
+                .with_context(|| format!("rename {} -> {}", tmp_path.display(), target.display()))?;
+
+            // Intentionally leave git worktree dirty so next Phase 2 sees and preserves the manual edit.
+            Ok(MutateHandbookResponse {
+                ok: true,
+                action: "save_handbook".to_string(),
+                commit_sha: None,
+                engram_soft_deleted: 0,
+                stage1_deleted: 0,
+                message: format!("已保存 {scope}/{file}（工作区保持脏状态以便下次整理保留人工修改）"),
+            })
+        }
+        "add_note" => {
+            let slug = req
+                .slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("note");
+            let content = req
+                .content
+                .as_deref()
+                .ok_or_else(|| anyhow!("add_note requires `content`"))?;
+            let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+                .context("acquire memory workspace lock")?;
+            let note = add_ad_hoc_note(&ctx.memory_root, slug, content, ctx.now)
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(MutateHandbookResponse {
+                ok: true,
+                action: "add_note".to_string(),
+                commit_sha: None,
+                engram_soft_deleted: 0,
+                stage1_deleted: 0,
+                message: format!("已添加 Ad-hoc 笔记：{}", note.filename),
+            })
+        }
+        "delete_note" => {
+            let filename = req
+                .filename
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("delete_note requires `filename`"))?;
+            let _lock = MemoryWorkspaceLock::acquire_with_timeout(&ctx.memory_root, WORKSPACE_LOCK_TIMEOUT)
+                .context("acquire memory workspace lock")?;
+            let removed = remove_ad_hoc_note(&ctx.memory_root, filename)
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(MutateHandbookResponse {
+                ok: removed,
+                action: "delete_note".to_string(),
+                commit_sha: None,
+                engram_soft_deleted: 0,
+                stage1_deleted: 0,
+                message: if removed {
+                    format!("已删除 Ad-hoc 笔记：{filename}")
+                } else {
+                    format!("未找到 Ad-hoc 笔记：{filename}")
+                },
+            })
+        }
+        "reset_scope" => {
+            let scope = req
+                .scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("reset_scope requires `scope`"))?;
+            let res = crate::control::reset_scope(ctx, scope)?;
+            let commit_sha = res.get("commit_sha").and_then(Value::as_str).map(str::to_string);
+            let engram_errors = res
+                .get("engram_errors")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let message = if engram_errors > 0 {
+                format!("已重置作用域 {scope}（有 {engram_errors} 条 Engram 清理告警）")
+            } else {
+                format!("已重置作用域 {scope}")
+            };
+            Ok(MutateHandbookResponse {
+                ok: true,
+                action: "reset_scope".to_string(),
+                commit_sha,
+                engram_soft_deleted: res
+                    .get("deleted_engram_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0),
+                stage1_deleted: res
+                    .get("deleted_stage1")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                message,
+            })
+        }
         other => bail!("unsupported ui_mutate_handbook action: {other:?}"),
     }
+}
+
+pub fn get_ops_status(ctx: &Ctx) -> Result<OpsStatus> {
+    let cfg_state = load_config_state(&ctx.config_path());
+    let fallback_window = chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES);
+    let (active_lease, failed_sessions) = match StateDb::open_readonly(&ctx.state_db_path())? {
+        Some(db) => {
+            let lease = db
+                .active_workspace_lease(ctx.now, fallback_window)?
+                .map(active_lease_from_row);
+            let failed = db
+                .list_failed_sessions(20)?
+                .into_iter()
+                .map(|s| FailedSessionItem {
+                    conversation_id: s.conversation_id,
+                    repo_id: s.repo_id,
+                    fail_count: s.fail_count,
+                    retry_after: s.retry_after,
+                    last_error: s.last_error,
+                })
+                .collect();
+            (lease, failed)
+        }
+        None => (None, Vec::new()),
+    };
+    let backlog_global = count_backlog_global(ctx, None, BACKLOG_WINDOW_DAYS);
+    let ad_hoc_notes_count = list_ad_hoc_notes(&ctx.memory_root).map(|v| v.len()).unwrap_or(0);
+    let phase1_backend = cfg_state.effective.phase1.backend.clone();
+    let phase2_model = effective_phase2_model_label(&cfg_state.effective);
+    let gateway_url = cfg_state.effective.phase1.gateway_url.clone();
+
+    Ok(OpsStatus {
+        active_lease,
+        failed_sessions,
+        backlog_global,
+        phase1_backend,
+        phase2_model,
+        gateway_url,
+        ad_hoc_notes_count,
+    })
+}
+
+pub fn trigger_consolidate(ctx: &Ctx) -> Result<TriggerConsolidateResult> {
+    let cfg_state = load_config_state(&ctx.config_path());
+    if cfg_state.effective.phase1.backend != BACKEND_GATEWAY {
+        return Ok(TriggerConsolidateResult {
+            ok: false,
+            started: false,
+            pid: None,
+            active_lease: None,
+            message: "当前处于 native 模式，请在聊天中使用 /consolidate-memory，或在配置页切换 Phase 1 为 gateway 模式后再一键整理。".to_string(),
+        });
+    }
+    let fallback_window = chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES);
+    if let Some(db) = StateDb::open_readonly(&ctx.state_db_path())?
+        && let Some(lease) = db.active_workspace_lease(ctx.now, fallback_window)?
+    {
+        let info = active_lease_from_row(lease);
+        return Ok(TriggerConsolidateResult {
+            ok: false,
+            started: false,
+            pid: None,
+            active_lease: Some(info.clone()),
+            message: format!("已有整理任务正在运行 ({})，请等待完成或先释放租约。", info.run_id),
+        });
+    }
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let child = Command::new(exe)
+        .args(["consolidate", "auto"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn detached consolidate auto")?;
+    let pid = child.id();
+    Ok(TriggerConsolidateResult {
+        ok: true,
+        started: true,
+        pid: Some(pid),
+        active_lease: None,
+        message: format!("已在后台启动全量整理任务 (pid={pid})"),
+    })
+}
+
+pub fn release_lease(ctx: &Ctx, run_id: &str) -> Result<Value> {
+    crate::consolidate::fail(ctx, run_id, "released via UI")
 }
 
 pub fn check_update(
@@ -1886,10 +2588,67 @@ mod tests {
         conn
     }
 
+    fn write_mock_engram_bin(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("mock-engram");
+        let script = r#"#!/usr/bin/env python3
+import os, sqlite3, sys
+from datetime import datetime, timezone
+
+db = os.path.join(os.environ["ENGRAM_DATA_DIR"], "engram.db")
+os.makedirs(os.path.dirname(db), exist_ok=True)
+conn = sqlite3.connect(db)
+args = sys.argv[1:]
+now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+cmd = args[0] if args else ""
+
+if cmd == "delete":
+    obs_id = int(args[1])
+    hard = "--hard" in args[2:]
+    if hard:
+        conn.execute("DELETE FROM observations WHERE id = ?", (obs_id,))
+    else:
+        conn.execute("UPDATE observations SET deleted_at = ?, updated_at = ? WHERE id = ?", (now, now, obs_id))
+    conn.commit()
+elif cmd == "save":
+    title, content = args[1], args[2]
+    obs_type, project, scope, topic = "manual", "global", "project", None
+    i = 3
+    while i < len(args):
+        if args[i] == "--type": obs_type = args[i + 1]; i += 2
+        elif args[i] == "--project": project = args[i + 1]; i += 2
+        elif args[i] == "--scope": scope = args[i + 1]; i += 2
+        elif args[i] == "--topic": topic = args[i + 1]; i += 2
+        else: i += 1
+    if topic:
+        row = conn.execute("SELECT id FROM observations WHERE topic_key = ? AND deleted_at IS NULL", (topic,)).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE observations SET title=?, content=?, type=?, project=?, scope=?, revision_count=revision_count+1, updated_at=? WHERE id=?",
+                (title, content, obs_type, project, scope, now, row[0]),
+            )
+            conn.commit()
+            sys.exit(0)
+    conn.execute(
+        "INSERT INTO observations (session_id, type, title, content, project, scope, topic_key, created_at, updated_at) VALUES ('s1',?,?,?,?,?,?,?,?)",
+        (obs_type, title, content, project, scope, topic, now, now),
+    )
+    conn.commit()
+else:
+    sys.stderr.write(f"unknown cmd: {cmd}\n")
+    sys.exit(2)
+"#;
+        fs::write(&path, script).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
     #[test]
     fn memory_lifecycle_pinned_guard_and_fts5_integrity() {
         let tmp = TempDir::new().unwrap();
-        let ctx = Ctx::for_home(tmp.path());
+        let mut ctx = Ctx::for_home(tmp.path());
         let conn = create_engram_with_fts(&ctx.engram_db_path());
         conn.execute_batch(
             "INSERT INTO observations (session_id, type, title, content, project, scope, topic_key, pinned, created_at, updated_at) VALUES
@@ -1899,6 +2658,31 @@ mod tests {
         )
         .unwrap();
         drop(conn);
+
+        // Missing engram binary must refuse soft_delete / hard_delete / create cleanly.
+        ctx.engram_bin_override = Some(tmp.path().join("nonexistent-engram"));
+        assert!(
+            mutate_memory(
+                &ctx,
+                &MutateMemoryParams { action: "soft_delete".into(), ids: vec![2], ..Default::default() },
+            )
+            .is_err()
+        );
+        assert!(
+            mutate_memory(
+                &ctx,
+                &MutateMemoryParams {
+                    action: "create".into(),
+                    title: Some("New mem".into()),
+                    content: Some("Body".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        // Wire mock engram CLI.
+        ctx.engram_bin_override = Some(write_mock_engram_bin(tmp.path()));
 
         // Record usage for id=2 and search hits.
         let sdb = StateDb::open(&ctx.state_db_path()).unwrap();
@@ -1918,6 +2702,26 @@ mod tests {
         assert_eq!(ov.top_recalled[0].id, 2);
         assert_eq!(ov.top_recalled[0].usage_count, 2);
 
+        // FTS5 query path finds RingBuffer and short trigram falls back to linear scan.
+        let fts_res = list_memories(
+            &ctx,
+            &ListMemoriesParams {
+                query: Some("RingBuffer".into()),
+                project: Some("demo-repo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fts_res.total, 1);
+        assert_eq!(fts_res.items[0].id, 1);
+        let fallback_res = list_memories(
+            &ctx,
+            &ListMemoriesParams { query: Some("hi".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(fallback_res.total, 1, "2-char trigram query must fall back to linear scan (matches Chinese)");
+        assert_eq!(fallback_res.items[0].id, 3);
+
         // Single-pass dashboard init matches get_overview + default list_memories.
         let (init_ov, init_list) = get_dashboard_init(&ctx).unwrap();
         assert_eq!(init_ov.active_memories, ov.active_memories);
@@ -1928,28 +2732,23 @@ mod tests {
         assert_eq!(init_list.items[0].usage_count, 2);
         assert!(init_list.items[0].preview.contains("stream hol blocking"));
 
-        // Sort by usage puts id=2 first.
-        let listed = list_memories(
-            &ctx,
-            &ListMemoriesParams { sort_by: Some("usage".into()), ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(listed.total, 3);
-        assert_eq!(listed.items[0].id, 2);
-        assert_eq!(listed.items[0].usage_count, 2);
-
-        // Pin id=1 -> unforced soft_delete blocked!
+        // Pin id=1 WITHOUT modifying `updated_at`.
+        let before_pin = get_memory_detail(&ctx, 1).unwrap().updated_at;
         let r_pin = mutate_memory(
             &ctx,
-            &MutateMemoryParams { action: "pin".into(), ids: vec![1], force_pinned: false },
+            &MutateMemoryParams { action: "pin".into(), ids: vec![1], ..Default::default() },
         )
         .unwrap();
         assert!(r_pin.ok);
         assert_eq!(r_pin.affected, 1);
+        let after_pin = get_memory_detail(&ctx, 1).unwrap();
+        assert!(after_pin.pinned);
+        assert_eq!(after_pin.updated_at, before_pin, "pin must not modify updated_at");
 
+        // Unforced soft_delete blocked by pinned guard!
         let r_blocked = mutate_memory(
             &ctx,
-            &MutateMemoryParams { action: "soft_delete".into(), ids: vec![1, 2], force_pinned: false },
+            &MutateMemoryParams { action: "soft_delete".into(), ids: vec![1, 2], ..Default::default() },
         )
         .unwrap();
         assert!(!r_blocked.ok);
@@ -1960,10 +2759,10 @@ mod tests {
         let active_after_block = list_memories(&ctx, &ListMemoriesParams::default()).unwrap();
         assert_eq!(active_after_block.total, 3);
 
-        // Force soft_delete id=1 -> disappears from active & FTS5, appears in recycle bin.
+        // Force soft_delete id=1 via engram CLI -> disappears from active & FTS5, appears in recycle bin.
         let r_force = mutate_memory(
             &ctx,
-            &MutateMemoryParams { action: "soft_delete".into(), ids: vec![1], force_pinned: true },
+            &MutateMemoryParams { action: "soft_delete".into(), ids: vec![1], force_pinned: true, ..Default::default() },
         )
         .unwrap();
         assert!(r_force.ok);
@@ -1986,7 +2785,7 @@ mod tests {
         // Restore id=1 -> back in active & FTS5.
         let r_restore = mutate_memory(
             &ctx,
-            &MutateMemoryParams { action: "restore".into(), ids: vec![1], force_pinned: false },
+            &MutateMemoryParams { action: "restore".into(), ids: vec![1], ..Default::default() },
         )
         .unwrap();
         assert!(r_restore.ok);
@@ -1998,14 +2797,73 @@ mod tests {
             .unwrap();
         assert_eq!(fts_hits_after_restore, 1, "restored observation must reappear in FTS5");
 
+        // Create (without topic_key) + update (without topic_key) + update (with topic_key via CLI).
+        let r_create = mutate_memory(
+            &ctx,
+            &MutateMemoryParams {
+                action: "create".into(),
+                title: Some("Manual note".into()),
+                content: Some("Body sk-abcdefghijklmnopqrstuvwxyz123456".into()),
+                mem_type: Some("manual".into()),
+                project: Some("demo-repo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r_create.ok);
+        let created = list_memories(
+            &ctx,
+            &ListMemoriesParams { query: Some("Manual note".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(created.total, 1);
+        let created_id = created.items[0].id;
+        assert!(!created.items[0].preview.contains("sk-abcdefghijklmnopqrstuvwxyz"));
+
+        let r_upd_sql = mutate_memory(
+            &ctx,
+            &MutateMemoryParams {
+                action: "update".into(),
+                ids: vec![created_id],
+                title: Some("Manual note v2".into()),
+                content: Some("Updated body".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r_upd_sql.ok);
+        assert_eq!(get_memory_detail(&ctx, created_id).unwrap().title, "Manual note v2");
+
+        let r_upd_cli = mutate_memory(
+            &ctx,
+            &MutateMemoryParams {
+                action: "update".into(),
+                ids: vec![1],
+                content: Some("Ring buffer updated via CLI".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r_upd_cli.ok);
+        assert_eq!(get_memory_detail(&ctx, 1).unwrap().revision_count, 2);
+
         // Hard delete id=1 (force_pinned since still pinned) + check FTS5 integrity.
         let r_hard = mutate_memory(
             &ctx,
-            &MutateMemoryParams { action: "hard_delete".into(), ids: vec![1], force_pinned: true },
+            &MutateMemoryParams { action: "hard_delete".into(), ids: vec![1], force_pinned: true, ..Default::default() },
         )
         .unwrap();
         assert!(r_hard.ok);
         assert_eq!(r_hard.affected, 1);
+
+        // Forget id=created_id cross-store.
+        let r_forget = mutate_memory(
+            &ctx,
+            &MutateMemoryParams { action: "forget".into(), ids: vec![created_id], ..Default::default() },
+        )
+        .unwrap();
+        assert!(r_forget.ok);
+        assert!(get_memory_detail(&ctx, created_id).is_err());
 
         let check_conn = Connection::open(ctx.engram_db_path()).unwrap();
         check_conn
@@ -2015,6 +2873,157 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM observations_fts WHERE observations_fts MATCH '\"RingBuffer\"'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fts_after_hard, 0);
+    }
+
+    #[test]
+    fn usage_index_merges_topic_rows_and_paired_rollout_preserves_hash4() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        ctx.memory_paths().ensure_root_layout().unwrap();
+
+        let stem = "2026-12-23_Demo__Rollout-Ab3Z";
+        let rel = format!("global/rollout_summaries/{stem}.md");
+        fs::write(ctx.memory_root.join(&rel), "thread_id: t1\nupdated_at: 2026-12-23T08:00:00Z\n\nBody\n").unwrap();
+        let tk = topic_key("global", stem);
+        assert!(tk.ends_with("-Ab3Z"), "tk={tk}");
+        assert_eq!(find_paired_rollout(&ctx.memory_root, Some(&tk)).as_deref(), Some(rel.as_str()));
+        // Legacy lowercased hash4 must NOT match after clean cutover.
+        let legacy_lower = tk.replace("-Ab3Z", "-ab3z");
+        assert_eq!(find_paired_rollout(&ctx.memory_root, Some(&legacy_lower)), None);
+
+        // Merge file:* + topic:* usage without double-counting total_exact_recalls.
+        let sdb = StateDb::open(&ctx.state_db_path()).unwrap();
+        sdb.record_usage(&format!("file:{rel}"), "file", Some("global"), ctx.now).unwrap();
+        sdb.record_usage(&format!("topic:{tk}"), "topic", Some("global"), ctx.now).unwrap();
+        sdb.record_usage(&format!("topic:{tk}"), "topic", Some("global"), ctx.now).unwrap();
+        sdb.record_usage("engram:42", "engram", Some("global"), ctx.now).unwrap();
+        drop(sdb);
+
+        let hb = get_handbooks(&ctx, Some("global")).unwrap();
+        assert_eq!(hb.rollouts.len(), 1);
+        assert_eq!(hb.rollouts[0].usage_count, 3);
+        let det = get_rollout_detail(&ctx, &rel).unwrap();
+        assert_eq!(det.usage_count, 3);
+        let ov = get_overview(&ctx).unwrap();
+        assert_eq!(ov.total_exact_recalls, 2, "must count file:+engram: without double-counting topic:");
+    }
+
+    #[test]
+    fn save_handbook_notes_ops_lease_and_phase2_config_roundtrip() {
+        use codex_memory_core::workspace::{commit_baseline, ensure_git_repo};
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        ctx.memory_paths().ensure_root_layout().unwrap();
+        ensure_git_repo(&ctx.memory_root).unwrap();
+
+        let valid_summary = "v1\n## User preferences & facts\n- Chinese\n## Active projects & decisions\n- None\n## Reusable solutions & pitfalls\n- None\n## Memory index\n- None\n";
+        fs::write(ctx.global_dir().join("memory_summary.md"), valid_summary).unwrap();
+        fs::write(ctx.global_dir().join("MEMORY.md"), "# Global\n- Fact A\n").unwrap();
+        commit_baseline(&ctx.memory_root, "seed").unwrap();
+
+        // Strict validation rejects malformed summary and oversized MEMORY.md.
+        assert!(
+            mutate_handbook(
+                &ctx,
+                &MutateHandbookParams {
+                    action: "save_handbook".into(),
+                    scope: Some("global".into()),
+                    file: Some("memory_summary.md".into()),
+                    content: Some("missing v1 header".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            mutate_handbook(
+                &ctx,
+                &MutateHandbookParams {
+                    action: "save_handbook".into(),
+                    scope: Some("global".into()),
+                    file: Some("MEMORY.md".into()),
+                    content: Some("x".repeat(DEFAULT_GLOBAL_MEMORY_MAX_BYTES + 1)),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        // Valid save leaves git worktree dirty and redacts secrets.
+        let saved = mutate_handbook(
+            &ctx,
+            &MutateHandbookParams {
+                action: "save_handbook".into(),
+                scope: Some("global".into()),
+                file: Some("MEMORY.md".into()),
+                content: Some("# Global\n- Edited sk-abcdefghijklmnopqrstuvwxyz123456\n".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(saved.ok);
+        let hb = get_handbooks(&ctx, Some("global")).unwrap();
+        assert_eq!(hb.memory_md.max_bytes, DEFAULT_GLOBAL_MEMORY_MAX_BYTES);
+        assert!(!hb.memory_md.over_budget);
+        assert!(!hb.memory_md.content.contains("sk-abcdefghijklmnopqrstuvwxyz"));
+        assert_eq!(hb.baseline.unwrap().dirty_files_count, 1);
+
+        // Ad-hoc notes add / list / delete.
+        let added = mutate_handbook(
+            &ctx,
+            &MutateHandbookParams {
+                action: "add_note".into(),
+                slug: Some("pref-lang".into()),
+                content: Some("Always respond concisely in Chinese.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(added.ok);
+        let hb_notes = get_handbooks(&ctx, Some("global")).unwrap();
+        assert_eq!(hb_notes.ad_hoc_notes.len(), 1);
+        assert_eq!(hb_notes.ops.ad_hoc_notes_count, 1);
+        let note_file = hb_notes.ad_hoc_notes[0].filename.clone();
+        let removed = mutate_handbook(
+            &ctx,
+            &MutateHandbookParams {
+                action: "delete_note".into(),
+                filename: Some(note_file),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(removed.ok);
+        assert!(get_handbooks(&ctx, Some("global")).unwrap().ad_hoc_notes.is_empty());
+
+        // Ops status reports active lease + failed session, and release_lease frees it.
+        let sdb = StateDb::open(&ctx.state_db_path()).unwrap();
+        sdb.start_run("run-ui-lease", "global", &ctx.staging_root().join("run-ui-lease"), ctx.now).unwrap();
+        sdb.mark_session_failed("conv-fail-1", "/tmp/s", Some("demo"), "run-prev", "timeout", 3600, None, ctx.now).unwrap();
+        drop(sdb);
+
+        let ops = get_ops_status(&ctx).unwrap();
+        assert_eq!(ops.active_lease.as_ref().map(|l| l.run_id.as_str()), Some("run-ui-lease"));
+        assert_eq!(ops.failed_sessions.len(), 1);
+        assert_eq!(ops.failed_sessions[0].conversation_id, "conv-fail-1");
+
+        release_lease(&ctx, "run-ui-lease").unwrap();
+        assert!(get_ops_status(&ctx).unwrap().active_lease.is_none());
+
+        // Config round-trip for phase2 + auto_consolidate.cooldown_minutes.
+        let mut cfg = ConfigData::default();
+        cfg.auto_consolidate.cooldown_minutes = 120;
+        cfg.phase2.gateway_model = "gpt-5.4-mini".into();
+        cfg.phase2.disable_thinking = true;
+        cfg.phase2.reasoning_effort = "high".into();
+        let saved_cfg = save_config(&ctx, &cfg).unwrap();
+        assert_eq!(saved_cfg["effective"]["auto_consolidate"]["cooldown_minutes"], 120);
+        assert_eq!(saved_cfg["effective"]["phase2"]["gateway_model"], "gpt-5.4-mini");
+        assert_eq!(saved_cfg["effective"]["phase2"]["disable_thinking"], true);
+        assert_eq!(saved_cfg["effective"]["phase2"]["reasoning_effort"], "high");
+        let loaded = get_config(&ctx);
+        assert_eq!(loaded.config.auto_consolidate.cooldown_minutes, 120);
+        assert_eq!(loaded.config.phase2, cfg.phase2);
     }
 
     #[test]
@@ -2070,6 +3079,7 @@ mod tests {
                     action: "delete_rollout".into(),
                     rel_path: Some(protected.into()),
                     also_soft_delete_engram: false,
+                    ..Default::default()
                 },
             );
             assert!(res.is_err(), "must forbid deleting {protected}");
@@ -2091,6 +3101,7 @@ mod tests {
                 action: "delete_rollout".into(),
                 rel_path: Some(rollout_rel.clone()),
                 also_soft_delete_engram: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2118,6 +3129,7 @@ mod tests {
                     action: "revert_to_commit".into(),
                     rel_path: None,
                     also_soft_delete_engram: false,
+                    ..Default::default()
                 },
             )
             .is_err()

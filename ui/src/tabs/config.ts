@@ -7,6 +7,7 @@ import {
   type GatewayProbeResult,
   type Phase1Backend,
   type Phase1GatewayProtocol,
+  type Phase2ReasoningEffort,
   type UpdateChannel,
   type UpdateCheckResult,
 } from '../types';
@@ -39,9 +40,10 @@ const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function cloneConfig(c: ConfigData): ConfigData {
   return {
-    auto_consolidate: { ...c.auto_consolidate },
+    auto_consolidate: { ...DEFAULT_CONFIG.auto_consolidate, ...c.auto_consolidate },
     manual_consolidate: { ...c.manual_consolidate },
     phase1: { ...DEFAULT_CONFIG.phase1, ...(c.phase1 ?? {}) },
+    phase2: { ...DEFAULT_CONFIG.phase2, ...(c.phase2 ?? {}) },
     update: { ...(c.update ?? DEFAULT_CONFIG.update) },
   };
 }
@@ -49,13 +51,18 @@ function cloneConfig(c: ConfigData): ConfigData {
 function configsEqual(a: ConfigData, b: ConfigData): boolean {
   const ap = { ...DEFAULT_CONFIG.phase1, ...(a.phase1 ?? {}) };
   const bp = { ...DEFAULT_CONFIG.phase1, ...(b.phase1 ?? {}) };
+  const ap2 = { ...DEFAULT_CONFIG.phase2, ...(a.phase2 ?? {}) };
+  const bp2 = { ...DEFAULT_CONFIG.phase2, ...(b.phase2 ?? {}) };
   const au = a.update ?? DEFAULT_CONFIG.update;
   const bu = b.update ?? DEFAULT_CONFIG.update;
+  const aa = { ...DEFAULT_CONFIG.auto_consolidate, ...a.auto_consolidate };
+  const ba = { ...DEFAULT_CONFIG.auto_consolidate, ...b.auto_consolidate };
   return (
-    a.auto_consolidate.enabled === b.auto_consolidate.enabled &&
-    a.auto_consolidate.model === b.auto_consolidate.model &&
-    a.auto_consolidate.min_sessions === b.auto_consolidate.min_sessions &&
-    a.auto_consolidate.max_hours === b.auto_consolidate.max_hours &&
+    aa.enabled === ba.enabled &&
+    aa.model === ba.model &&
+    aa.min_sessions === ba.min_sessions &&
+    aa.max_hours === ba.max_hours &&
+    aa.cooldown_minutes === ba.cooldown_minutes &&
     a.manual_consolidate.model === b.manual_consolidate.model &&
     ap.backend === bp.backend &&
     ap.native_model === bp.native_model &&
@@ -66,6 +73,9 @@ function configsEqual(a: ConfigData, b: ConfigData): boolean {
     ap.disable_thinking === bp.disable_thinking &&
     ap.concurrency === bp.concurrency &&
     ap.fallback_to_native === bp.fallback_to_native &&
+    ap2.gateway_model === bp2.gateway_model &&
+    ap2.disable_thinking === bp2.disable_thinking &&
+    ap2.reasoning_effort === bp2.reasoning_effort &&
     au.auto_enabled === bu.auto_enabled &&
     au.channel === bu.channel &&
     au.check_interval_hours === bu.check_interval_hours
@@ -106,6 +116,7 @@ export class ConfigTabView {
   private draftManualCustom = false;
   private draftPhase1NativeCustom = false;
   private draftGatewayModelCustom = false;
+  private draftPhase2GwModelCustom = false;
   private initializedFromServer = false;
   private lastVm: ConfigViewModel | null = null;
   private validationError: string | null = null;
@@ -121,6 +132,7 @@ export class ConfigTabView {
     this.draftManualCustom = !presets.includes(this.draft.manual_consolidate.model);
     this.draftPhase1NativeCustom = !presets.includes(this.draft.phase1.native_model);
     this.draftGatewayModelCustom = false;
+    this.draftPhase2GwModelCustom = false;
     this.initializedFromServer = true;
     this.validationError = null;
   }
@@ -176,7 +188,15 @@ export class ConfigTabView {
       'auto_consolidate.max_hours',
       'AGY_MEMORY_AUTO_CONSOLIDATE_MAX_HOURS',
     );
+    const ovCooldown = findOverride(
+      overrides,
+      'auto_consolidate.cooldown_minutes',
+      'AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES',
+    );
     const ovManualModel = findOverride(overrides, 'manual_consolidate.model', 'AGY_MEMORY_MANUAL_MODEL');
+    const ovP2GwModel = findOverride(overrides, 'phase2.gateway_model', 'AGY_MEMORY_PHASE2_GATEWAY_MODEL');
+    const ovP2NoThink = findOverride(overrides, 'phase2.disable_thinking', 'AGY_MEMORY_PHASE2_DISABLE_THINKING');
+    const ovP2Effort = findOverride(overrides, 'phase2.reasoning_effort', 'AGY_MEMORY_PHASE2_REASONING_EFFORT');
     const ovP1Backend = findOverride(overrides, 'phase1.backend', 'AGY_MEMORY_PHASE1_BACKEND');
     const ovP1NativeModel = findOverride(overrides, 'phase1.native_model', 'AGY_MEMORY_PHASE1_MODEL');
     const ovP1GwUrl = findOverride(overrides, 'phase1.gateway_url', 'AGY_MEMORY_PHASE1_GATEWAY_URL');
@@ -191,6 +211,22 @@ export class ConfigTabView {
     const gwModels = gwProbe?.ok ? gwProbe.models : [];
     const curGwModel = this.draft.phase1.gateway_model;
     const curGwInList = gwModels.some((m) => m.id === curGwModel);
+    const curP2GwModel = this.draft.phase2.gateway_model;
+    const curP2GwInList = gwModels.some((m) => m.id === curP2GwModel);
+
+    const buildPhase2GwModelOptions = () => {
+      let html = `<option value="" ${!this.draftPhase2GwModelCustom && curP2GwModel === '' ? 'selected' : ''}>跟随 Phase 1 模型</option>`;
+      if (curP2GwModel && !curP2GwInList && !this.draftPhase2GwModelCustom) {
+        html += `<option value="${escapeHtml(curP2GwModel)}" selected>${escapeHtml(curP2GwModel)} (当前已保存)</option>`;
+      }
+      for (const m of gwModels) {
+        html += `<option value="${escapeHtml(m.id)}" ${!this.draftPhase2GwModelCustom && curP2GwModel === m.id ? 'selected' : ''}>${escapeHtml(
+          formatGatewayModelLabel(m),
+        )}</option>`;
+      }
+      html += `<option value="${CUSTOM_SENTINEL}" ${this.draftPhase2GwModelCustom ? 'selected' : ''}>手动输入精确 ID…</option>`;
+      return html;
+    };
 
     const buildGatewayModelOptions = () => {
       const placeholderSelected = !this.draftGatewayModelCustom && curGwModel === '';
@@ -568,15 +604,39 @@ export class ConfigTabView {
               ${renderOverrideBadge(ovMaxHours)}
             </div>
           </div>
+
+          <div class="form-row">
+            <label class="form-label" for="cfg-cooldown">
+              <span>自动整理冷却分钟</span>
+              <span class="form-hint">两次自动触发之间的最小间隔（1–10080 分钟）</span>
+            </label>
+            <div class="form-control">
+              <div class="form-inline">
+                <input
+                  id="cfg-cooldown"
+                  type="number"
+                  min="1"
+                  max="10080"
+                  step="1"
+                  class="text-input"
+                  data-cfg-cooldown
+                  value="${this.draft.auto_consolidate.cooldown_minutes}"
+                  style="width: 110px;"
+                />
+                <span class="muted">分钟</span>
+              </div>
+              ${renderOverrideBadge(ovCooldown)}
+            </div>
+          </div>
         </div>
 
         <div class="config-card">
-          <h3 class="config-section-title">手动整理 Phase 2 (/consolidate-memory)</h3>
+          <h3 class="config-section-title">Phase 2 手册合并（手动 / Gateway）</h3>
 
           <div class="form-row">
             <label class="form-label" for="cfg-manual-model">
               <span>手动整理 Phase 2 合并模型</span>
-              <span class="form-hint">执行 /consolidate-memory 的 Phase 2 双层手册合并模型（Phase 1 由上方提取引擎控制）</span>
+              <span class="form-hint">执行 /consolidate-memory 的原生合并模型</span>
             </label>
             <div class="form-control">
               <div class="form-inline">
@@ -597,6 +657,63 @@ export class ConfigTabView {
                 }
               </div>
               ${renderOverrideBadge(ovManualModel)}
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label" for="cfg-p2-gw-model">
+              <span>Phase 2 网关模型（可选）</span>
+              <span class="form-hint">留空则跟随 Phase 1 网关模型（共享上方拉取的 /v1/models 列表）</span>
+            </label>
+            <div class="form-control">
+              <div class="form-inline" style="flex-wrap:wrap;gap:8px;">
+                <select id="cfg-p2-gw-model" class="select-input mono" data-cfg-p2-gw-model-select style="min-width: 280px; max-width: 100%;">
+                  ${buildPhase2GwModelOptions()}
+                </select>
+                ${
+                  this.draftPhase2GwModelCustom
+                    ? `<input
+                        type="text"
+                        class="text-input mono"
+                        data-cfg-p2-gw-model-input
+                        value="${escapeHtml(this.draft.phase2.gateway_model)}"
+                        placeholder="输入 Phase 2 精确模型 ID"
+                        style="min-width: 240px;"
+                      />`
+                    : ''
+                }
+              </div>
+              ${renderOverrideBadge(ovP2GwModel)}
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label">
+              <span>Phase 2 关闭思考</span>
+              <span class="form-hint">默认关闭以保持 medium 推理质量</span>
+            </label>
+            <div class="form-control">
+              <label class="switch">
+                <input type="checkbox" data-cfg-p2-no-think ${this.draft.phase2.disable_thinking ? 'checked' : ''} />
+                <span class="switch-track"></span>
+                <span>${this.draft.phase2.disable_thinking ? '已禁用思考' : '启用模型思考'}</span>
+              </label>
+              ${renderOverrideBadge(ovP2NoThink)}
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label" for="cfg-p2-effort">
+              <span>Phase 2 推理强度</span>
+              <span class="form-hint">传递给 /v1/responses reasoning.effort</span>
+            </label>
+            <div class="form-control">
+              <select id="cfg-p2-effort" class="select-input" data-cfg-p2-effort style="min-width: 160px;">
+                <option value="low" ${this.draft.phase2.reasoning_effort === 'low' ? 'selected' : ''}>low</option>
+                <option value="medium" ${this.draft.phase2.reasoning_effort === 'medium' ? 'selected' : ''}>medium</option>
+                <option value="high" ${this.draft.phase2.reasoning_effort === 'high' ? 'selected' : ''}>high</option>
+              </select>
+              ${renderOverrideBadge(ovP2Effort)}
             </div>
           </div>
         </div>
@@ -938,6 +1055,42 @@ export class ConfigTabView {
       this.syncDirtyText();
     });
 
+    this.container.querySelector<HTMLInputElement>('[data-cfg-cooldown]')?.addEventListener('input', (e) => {
+      const num = Number((e.target as HTMLInputElement).value);
+      this.draft.auto_consolidate.cooldown_minutes = Number.isFinite(num) ? Math.trunc(num) : 0;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector<HTMLSelectElement>('[data-cfg-p2-gw-model-select]')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value;
+      if (val === CUSTOM_SENTINEL) {
+        this.draftPhase2GwModelCustom = true;
+      } else {
+        this.draftPhase2GwModelCustom = false;
+        this.draft.phase2.gateway_model = val;
+      }
+      this.validationError = null;
+      this.render();
+      if (this.draftPhase2GwModelCustom) {
+        this.container?.querySelector<HTMLInputElement>('[data-cfg-p2-gw-model-input]')?.focus();
+      }
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-p2-gw-model-input]')?.addEventListener('input', (e) => {
+      this.draft.phase2.gateway_model = (e.target as HTMLInputElement).value;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-p2-no-think]')?.addEventListener('change', (e) => {
+      this.draft.phase2.disable_thinking = (e.target as HTMLInputElement).checked;
+      this.render();
+    });
+
+    this.container.querySelector<HTMLSelectElement>('[data-cfg-p2-effort]')?.addEventListener('change', (e) => {
+      this.draft.phase2.reasoning_effort = (e.target as HTMLSelectElement).value as Phase2ReasoningEffort;
+      this.syncDirtyText();
+    });
+
     this.container.querySelector<HTMLInputElement>('[data-cfg-update-enabled]')?.addEventListener('change', (e) => {
       this.draft.update.auto_enabled = (e.target as HTMLInputElement).checked;
       this.validationError = null;
@@ -975,6 +1128,7 @@ export class ConfigTabView {
       this.draftManualCustom = !presets.includes(this.draft.manual_consolidate.model);
       this.draftPhase1NativeCustom = !presets.includes(this.draft.phase1.native_model);
       this.draftGatewayModelCustom = false;
+      this.draftPhase2GwModelCustom = false;
       this.validationError = null;
       this.render();
       this.callbacks.onResetDefaults?.();
@@ -1034,6 +1188,15 @@ export class ConfigTabView {
         this.render();
         return;
       }
+      if (
+        !Number.isInteger(this.draft.auto_consolidate.cooldown_minutes) ||
+        this.draft.auto_consolidate.cooldown_minutes < 1 ||
+        this.draft.auto_consolidate.cooldown_minutes > 10080
+      ) {
+        this.validationError = '自动整理冷却分钟必须为 1 到 10080 之间的整数。';
+        this.render();
+        return;
+      }
       if (!Number.isInteger(this.draft.update.check_interval_hours) || this.draft.update.check_interval_hours < 1) {
         this.validationError = '后台检查间隔小时必须为不小于 1 的整数。';
         this.render();
@@ -1046,6 +1209,7 @@ export class ConfigTabView {
           model: autoModel,
           min_sessions: this.draft.auto_consolidate.min_sessions,
           max_hours: this.draft.auto_consolidate.max_hours,
+          cooldown_minutes: this.draft.auto_consolidate.cooldown_minutes,
         },
         manual_consolidate: {
           model: manualModel,
@@ -1060,6 +1224,11 @@ export class ConfigTabView {
           disable_thinking: this.draft.phase1.disable_thinking,
           concurrency: this.draft.phase1.concurrency,
           fallback_to_native: this.draft.phase1.fallback_to_native,
+        },
+        phase2: {
+          gateway_model: this.draft.phase2.gateway_model.trim(),
+          disable_thinking: this.draft.phase2.disable_thinking,
+          reasoning_effort: this.draft.phase2.reasoning_effort,
         },
         update: {
           auto_enabled: this.draft.update.auto_enabled,

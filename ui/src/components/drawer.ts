@@ -15,14 +15,16 @@ export type DrawerState =
   | { kind: 'closed' }
   | { kind: 'loading'; title: string }
   | { kind: 'error'; title: string; message: string }
-  | { kind: 'memory'; detail: MemoryDetail; rawMode: boolean }
+  | { kind: 'memory'; detail: MemoryDetail; rawMode: boolean; editing: boolean }
   | { kind: 'rollout'; detail: RolloutDetail; rawMode: boolean };
 
 export interface DrawerCallbacks {
   onTogglePin: (detail: MemoryDetail) => void;
+  onUpdateMemory: (detail: MemoryDetail, patch: { title: string; mem_type: string; content: string }) => Promise<void>;
   onSoftDeleteMemory: (detail: MemoryDetail) => void;
   onRestoreMemory: (detail: MemoryDetail) => void;
   onHardDeleteMemory: (detail: MemoryDetail) => void;
+  onForgetMemory: (detail: MemoryDetail) => void;
   onOpenPairedRollout: (relPath: string) => void;
   onDeleteRollout: (detail: RolloutDetail) => void;
 }
@@ -62,7 +64,7 @@ export class DrawerView {
 
   openMemory(detail: MemoryDetail): void {
     const rawMode = this.state.kind === 'memory' ? this.state.rawMode : false;
-    this.state = { kind: 'memory', detail, rawMode };
+    this.state = { kind: 'memory', detail, rawMode, editing: false };
     this.render();
   }
 
@@ -108,6 +110,7 @@ export class DrawerView {
       const d = this.state.detail;
       const isDeleted = Boolean(d.deleted_at);
       const rawMode = this.state.rawMode;
+      const editing = this.state.editing;
 
       const badges = [
         `<span class="badge badge-neutral">${escapeHtml(d.project || 'global')}</span>`,
@@ -119,6 +122,29 @@ export class DrawerView {
       ]
         .filter(Boolean)
         .join('');
+
+      const editHtml = `
+        <div class="field-stack">
+          <label class="field-label" for="dw-title">标题</label>
+          <input id="dw-title" type="text" class="text-input" data-edit-title value="${escapeHtml(d.title)}" />
+        </div>
+        <div class="field-stack">
+          <label class="field-label" for="dw-type">类型</label>
+          <input id="dw-type" type="text" class="text-input mono" data-edit-type value="${escapeHtml(d.mem_type)}" />
+        </div>
+        <div class="field-stack">
+          <label class="field-label" for="dw-content">正文</label>
+          <textarea id="dw-content" class="textarea doc-editor" data-edit-content>${escapeHtml(d.content)}</textarea>
+        </div>
+        ${
+          d.topic_key
+            ? `<div class="muted" style="font-size:11.5px;">该条目含 topic_key（<span class="mono">${escapeHtml(
+                d.topic_key,
+              )}</span>），保存将通过 <span class="mono">engram save</span> 原地更新。</div>`
+            : ''
+        }
+        <div data-edit-err></div>
+      `;
 
       const bodyHtml = `
         <div class="cell-badges">${badges}</div>
@@ -171,66 +197,115 @@ export class DrawerView {
               : ''
           }
         </div>
-        <div class="doc-card-tools" style="justify-content: space-between;">
-          <span class="muted" style="font-size: 12px;">记忆正文</span>
-          <div class="segmented">
-            <button type="button" class="segmented-btn ${!rawMode ? 'active' : ''}" data-drawer-mode="render">渲染</button>
-            <button type="button" class="segmented-btn ${rawMode ? 'active' : ''}" data-drawer-mode="raw">源码</button>
-          </div>
-        </div>
-        <div class="drawer-content-box">
-          ${
-            rawMode
-              ? `<pre class="doc-raw">${escapeHtml(d.content)}</pre>`
-              : `<div class="md-body">${renderMarkdown(d.content)}</div>`
-          }
-        </div>
+        ${
+          editing
+            ? editHtml
+            : `
+              <div class="doc-card-tools" style="justify-content: space-between;">
+                <span class="muted" style="font-size: 12px;">记忆正文</span>
+                <div class="segmented">
+                  <button type="button" class="segmented-btn ${!rawMode ? 'active' : ''}" data-drawer-mode="render">渲染</button>
+                  <button type="button" class="segmented-btn ${rawMode ? 'active' : ''}" data-drawer-mode="raw">源码</button>
+                </div>
+              </div>
+              <div class="drawer-content-box">
+                ${
+                  rawMode
+                    ? `<pre class="doc-raw">${escapeHtml(d.content)}</pre>`
+                    : `<div class="md-body">${renderMarkdown(d.content)}</div>`
+                }
+              </div>
+            `
+        }
       `;
 
-      const footerHtml = isDeleted
+      const footerHtml = editing
         ? `
+          <span class="muted" style="font-size:12px;">密钥将被自动脱敏</span>
           <div class="row-actions">
-            <button class="btn" type="button" data-drawer-pin>${d.pinned ? ICONS.pinFilled : ICONS.pin}${
-              d.pinned ? '取消置顶' : '置顶'
-            }</button>
-          </div>
-          <div class="row-actions">
-            <button class="btn btn-primary" type="button" data-drawer-restore>${ICONS.restore}恢复记忆</button>
-            <button class="btn btn-danger" type="button" data-drawer-hard-delete>${ICONS.trash}永久清空</button>
+            <button class="btn" type="button" data-edit-cancel>取消</button>
+            <button class="btn btn-primary" type="button" data-edit-save>保存修改</button>
           </div>
         `
-        : `
-          <div class="row-actions">
-            <button class="btn" type="button" data-drawer-pin>${d.pinned ? ICONS.pinFilled : ICONS.pin}${
-              d.pinned ? '取消置顶' : '置顶记忆'
-            }</button>
-          </div>
-          <div class="row-actions">
-            <button class="btn btn-danger" type="button" data-drawer-soft-delete>${ICONS.trash}移入回收站</button>
-          </div>
-        `;
+        : isDeleted
+          ? `
+            <div class="row-actions">
+              <button class="btn" type="button" data-drawer-pin>${d.pinned ? ICONS.pinFilled : ICONS.pin}${
+                d.pinned ? '取消置顶' : '置顶'
+              }</button>
+            </div>
+            <div class="row-actions">
+              <button class="btn btn-primary" type="button" data-drawer-restore>${ICONS.restore}恢复记忆</button>
+              <button class="btn btn-danger" type="button" data-drawer-hard-delete>${ICONS.trash}永久清空</button>
+            </div>
+          `
+          : `
+            <div class="row-actions">
+              <button class="btn" type="button" data-drawer-pin>${d.pinned ? ICONS.pinFilled : ICONS.pin}${
+                d.pinned ? '取消置顶' : '置顶记忆'
+              }</button>
+              <button class="btn" type="button" data-drawer-edit>编辑</button>
+            </div>
+            <div class="row-actions">
+              <button class="btn btn-warning" type="button" data-drawer-forget>彻底遗忘</button>
+              <button class="btn btn-danger" type="button" data-drawer-soft-delete>${ICONS.trash}移入回收站</button>
+            </div>
+          `;
 
       this.host.innerHTML = this.wrapDrawer(escapeHtml(d.title || `记忆 #${d.id}`), bodyHtml, footerHtml);
       this.bindShellEvents();
 
-      this.host.querySelector('[data-drawer-pin]')?.addEventListener('click', () => {
-        this.callbacks.onTogglePin(d);
-      });
-      this.host.querySelector('[data-drawer-soft-delete]')?.addEventListener('click', () => {
-        this.callbacks.onSoftDeleteMemory(d);
-      });
-      this.host.querySelector('[data-drawer-restore]')?.addEventListener('click', () => {
-        this.callbacks.onRestoreMemory(d);
-      });
-      this.host.querySelector('[data-drawer-hard-delete]')?.addEventListener('click', () => {
-        this.callbacks.onHardDeleteMemory(d);
-      });
+      if (editing) {
+        this.host.querySelector('[data-edit-cancel]')?.addEventListener('click', () => {
+          this.state = { kind: 'memory', detail: d, rawMode, editing: false };
+          this.render();
+        });
+        this.host.querySelector<HTMLButtonElement>('[data-edit-save]')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget as HTMLButtonElement;
+          const title = this.host?.querySelector<HTMLInputElement>('[data-edit-title]')?.value.trim() ?? '';
+          const mem_type = this.host?.querySelector<HTMLInputElement>('[data-edit-type]')?.value.trim() ?? 'manual';
+          const content = this.host?.querySelector<HTMLTextAreaElement>('[data-edit-content]')?.value ?? '';
+          const errEl = this.host?.querySelector<HTMLElement>('[data-edit-err]');
+          if (!title || !content.trim()) {
+            if (errEl) errEl.innerHTML = `<div class="banner banner-danger" style="margin:0;">标题和正文不能为空</div>`;
+            return;
+          }
+          btn.disabled = true;
+          try {
+            await this.callbacks.onUpdateMemory(d, { title, mem_type, content });
+          } catch (err) {
+            btn.disabled = false;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (errEl) errEl.innerHTML = `<div class="banner banner-danger" style="margin:0;">${escapeHtml(msg)}</div>`;
+          }
+        });
+      } else {
+        this.host.querySelector('[data-drawer-pin]')?.addEventListener('click', () => {
+          this.callbacks.onTogglePin(d);
+        });
+        this.host.querySelector('[data-drawer-edit]')?.addEventListener('click', () => {
+          this.state = { kind: 'memory', detail: d, rawMode, editing: true };
+          this.render();
+        });
+        this.host.querySelector('[data-drawer-forget]')?.addEventListener('click', () => {
+          this.callbacks.onForgetMemory(d);
+        });
+        this.host.querySelector('[data-drawer-soft-delete]')?.addEventListener('click', () => {
+          this.callbacks.onSoftDeleteMemory(d);
+        });
+        this.host.querySelector('[data-drawer-restore]')?.addEventListener('click', () => {
+          this.callbacks.onRestoreMemory(d);
+        });
+        this.host.querySelector('[data-drawer-hard-delete]')?.addEventListener('click', () => {
+          this.callbacks.onHardDeleteMemory(d);
+        });
+        this.bindModeToggle();
+      }
       this.host.querySelector('[data-open-paired-rollout]')?.addEventListener('click', () => {
         if (d.paired_rollout_rel_path) {
           this.callbacks.onOpenPairedRollout(d.paired_rollout_rel_path);
         }
       });
-      this.bindModeToggle();
       return;
     }
 

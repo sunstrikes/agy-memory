@@ -2,7 +2,7 @@
 //!
 //! Serves the single-file MCP App resource (`ui://agy-memory/app.html`),
 //! registers the left-sidebar `global` entrypoint `open_memory_dashboard`
-//! ("记忆"), and exposes all 12 app-only (`visibility: ["app"]`) tools.
+//! ("记忆"), and exposes all 16 app-only (`visibility: ["app"]`) tools (17 total).
 //!
 //! Protocol notes:
 //! - Standard MCP stdio uses newline-delimited JSON on stdin/stdout.
@@ -182,20 +182,36 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ui_mutate_memory",
-            "description": "Pin, unpin, soft-delete, restore, or hard-delete Engram observations with pinned delete protection.",
+            "description": "Create, update, pin, unpin, soft-delete, restore, hard-delete, or cross-store forget Engram observations with pinned delete protection.",
             "inputSchema": {
                 "type": "object",
-                "required": ["action", "ids"],
+                "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["pin", "unpin", "soft_delete", "batch_soft_delete", "restore", "hard_delete"]
+                        "enum": [
+                            "pin",
+                            "unpin",
+                            "soft_delete",
+                            "batch_soft_delete",
+                            "restore",
+                            "hard_delete",
+                            "create",
+                            "update",
+                            "forget"
+                        ]
                     },
                     "ids": {
                         "type": "array",
                         "items": { "type": "integer" }
                     },
-                    "force_pinned": { "type": "boolean" }
+                    "force_pinned": { "type": "boolean" },
+                    "title": { "type": "string" },
+                    "content": { "type": "string" },
+                    "mem_type": { "type": "string" },
+                    "project": { "type": "string" },
+                    "scope": { "type": "string" },
+                    "topic_key": { "type": "string" }
                 },
                 "additionalProperties": false
             },
@@ -228,14 +244,22 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ui_mutate_handbook",
-            "description": "Delete a rollout summary file (with optional paired Engram soft-delete); stale handbook references are cleaned up on next consolidation.",
+            "description": "Delete a rollout summary, save MEMORY.md / memory_summary.md with strict validation, manage ad-hoc notes, or reset a scope.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["delete_rollout"] },
+                    "action": {
+                        "type": "string",
+                        "enum": ["delete_rollout", "save_handbook", "add_note", "delete_note", "reset_scope"]
+                    },
                     "rel_path": { "type": "string" },
-                    "also_soft_delete_engram": { "type": "boolean" }
+                    "also_soft_delete_engram": { "type": "boolean" },
+                    "scope": { "type": "string" },
+                    "file": { "type": "string", "enum": ["MEMORY.md", "memory_summary.md"] },
+                    "content": { "type": "string" },
+                    "slug": { "type": "string" },
+                    "filename": { "type": "string" }
                 },
                 "additionalProperties": false
             },
@@ -267,7 +291,8 @@ fn tool_definitions() -> Value {
                                     "enabled": { "type": "boolean" },
                                     "model": { "type": "string" },
                                     "min_sessions": { "type": "integer", "minimum": 1 },
-                                    "max_hours": { "type": "integer", "minimum": 0 }
+                                    "max_hours": { "type": "integer", "minimum": 0 },
+                                    "cooldown_minutes": { "type": "integer", "minimum": 1, "maximum": 10080 }
                                 }
                             },
                             "manual_consolidate": {
@@ -291,6 +316,17 @@ fn tool_definitions() -> Value {
                                     "disable_thinking": { "type": "boolean" },
                                     "concurrency": { "type": "integer", "minimum": 1, "maximum": 8 },
                                     "fallback_to_native": { "type": "boolean" }
+                                }
+                            },
+                            "phase2": {
+                                "type": "object",
+                                "properties": {
+                                    "gateway_model": { "type": "string" },
+                                    "disable_thinking": { "type": "boolean" },
+                                    "reasoning_effort": {
+                                        "type": "string",
+                                        "enum": ["low", "medium", "high"]
+                                    }
                                 }
                             },
                             "update": {
@@ -355,6 +391,39 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_get_ops_status",
+            "description": "Fetch active consolidation lease, failed sessions, global backlog, effective backend/model, and ad-hoc note count.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_trigger_consolidate",
+            "description": "Spawn a detached `agy-memory consolidate auto` job when running in gateway mode with no active workspace lease.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        },
+        {
+            "name": "ui_release_lease",
+            "description": "Abort an in-flight consolidation run and release its workspace lease.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" }
+                },
                 "additionalProperties": false
             },
             "_meta": app_only_meta()
@@ -609,6 +678,31 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64
             ))),
             Err(err) => Ok(tool_err(format!("解析二进制路径失败：{err:#}"))),
         },
+        "ui_get_ops_status" => match ui_backend::get_ops_status(&live_ctx) {
+            Ok(status) => {
+                let text = format!(
+                    "全局积压 {} 条，失败会话 {} 条，后端 {}。",
+                    status.backlog_global,
+                    status.failed_sessions.len(),
+                    status.phase1_backend
+                );
+                Ok(tool_ok(text, serde_json::to_value(status).unwrap_or_else(|_| json!({}))))
+            }
+            Err(err) => Ok(tool_err(format!("{err:#}"))),
+        },
+        "ui_trigger_consolidate" => match ui_backend::trigger_consolidate(&live_ctx) {
+            Ok(res) => Ok(tool_ok(res.message.clone(), serde_json::to_value(res).unwrap_or_else(|_| json!({})))),
+            Err(err) => Ok(tool_err(format!("{err:#}"))),
+        },
+        "ui_release_lease" => {
+            let Some(run_id) = args.get("run_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                return (Ok(tool_err("ui_release_lease requires non-empty string `run_id`")), PostResponseAction::None);
+            };
+            match ui_backend::release_lease(&live_ctx, run_id.trim()) {
+                Ok(val) => Ok(tool_ok(format!("已释放租约 {run_id}"), val)),
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
         unknown => Err((-32602, format!("unknown tool: {unknown}"))),
     };
     (res, PostResponseAction::None)
@@ -1003,10 +1097,10 @@ mod tests {
         assert_eq!(content["mimeType"], UI_RESOURCE_MIME);
         assert!(!content["text"].as_str().unwrap().is_empty());
 
-        // Tools list: open_memory_dashboard + 12 app-only ui_* tools.
+        // Tools list: open_memory_dashboard + 16 app-only ui_* tools (17 total).
         let tlist = handle_jsonrpc_message(&ctx, &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})).unwrap();
         let tools = tlist["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 17);
 
         let open = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
         assert_eq!(open["_meta"]["ui"]["resourceUri"], UI_RESOURCE_URI);
@@ -1016,10 +1110,36 @@ mod tests {
         );
 
         let app_tools: Vec<&Value> = tools.iter().filter(|t| t["name"].as_str().unwrap().starts_with("ui_")).collect();
-        assert_eq!(app_tools.len(), 13);
+        assert_eq!(app_tools.len(), 16);
         for t in app_tools {
             assert_eq!(t["_meta"]["ui"]["visibility"], json!(["app"]), "{}", t["name"]);
         }
+
+        // ui_get_ops_status works on an empty home.
+        let ops = handle_jsonrpc_message(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "ui_get_ops_status", "arguments": {}}}),
+        )
+        .unwrap();
+        assert!(ops["result"]["isError"].is_null());
+        assert_eq!(ops["result"]["structuredContent"]["backlog_global"], 0);
+        assert_eq!(ops["result"]["structuredContent"]["phase1_backend"], "native");
+
+        // ui_trigger_consolidate refuses cleanly in native mode.
+        let trig = handle_jsonrpc_message(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "ui_trigger_consolidate", "arguments": {}}}),
+        )
+        .unwrap();
+        assert_eq!(trig["result"]["structuredContent"]["started"], false);
+
+        // ui_release_lease validates required run_id.
+        let bad_rel = handle_jsonrpc_message(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "ui_release_lease", "arguments": {}}}),
+        )
+        .unwrap();
+        assert_eq!(bad_rel["result"]["isError"], true);
 
         // ui_get_config includes runtime binary status.
         let cfg = handle_jsonrpc_message(
