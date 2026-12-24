@@ -415,6 +415,7 @@ export type Phase2ReasoningEffort = 'low' | 'medium' | 'high';
 
 export interface Phase2ConfigData {
   gateway_model: string;
+  gateway_protocol?: Phase1GatewayProtocol | '';
   disable_thinking: boolean;
   reasoning_effort: Phase2ReasoningEffort;
 }
@@ -483,7 +484,7 @@ export const DEFAULT_CONFIG: ConfigData = {
     native_model: 'Gemini Helium (Low)',
     gateway_url: 'http://127.0.0.1:8241',
     gateway_model: '',
-    gateway_protocol: 'anthropic_messages',
+    gateway_protocol: 'openai_responses',
     gateway_api_key_env: '',
     disable_thinking: true,
     concurrency: 6,
@@ -491,6 +492,7 @@ export const DEFAULT_CONFIG: ConfigData = {
   },
   phase2: {
     gateway_model: '',
+    gateway_protocol: '',
     disable_thinking: false,
     reasoning_effort: 'medium',
   },

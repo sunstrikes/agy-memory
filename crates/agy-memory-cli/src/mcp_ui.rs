@@ -322,6 +322,10 @@ fn tool_definitions() -> Value {
                                 "type": "object",
                                 "properties": {
                                     "gateway_model": { "type": "string" },
+                                    "gateway_protocol": {
+                                        "type": "string",
+                                        "enum": ["", "openai_responses", "anthropic_messages", "openai_chat"]
+                                    },
                                     "disable_thinking": { "type": "boolean" },
                                     "reasoning_effort": {
                                         "type": "string",

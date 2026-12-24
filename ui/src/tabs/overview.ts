@@ -100,6 +100,7 @@ export class OverviewTabView {
   private currentLimit = 25;
   private lastKpiOverview: OverviewData | null | undefined = undefined;
   private lastKpiProject = '';
+  private lastKpiModeKey = '';
   private failedDrawerOpen = false;
   private lastOpsVm: { ops: OpsStatus | null; trig: boolean; rel: boolean; open: boolean } | null = null;
 
@@ -111,6 +112,7 @@ export class OverviewTabView {
     this.container = container;
     this.lastKpiOverview = undefined;
     this.lastKpiProject = '';
+    this.lastKpiModeKey = '';
     this.lastOpsVm = null;
     this.container.innerHTML = `
       <div data-ov-kpi></div>
@@ -424,11 +426,17 @@ export class OverviewTabView {
 
   private renderKpis(vm: OverviewViewModel): void {
     if (!this.kpiEl) return;
-    if (this.lastKpiOverview === vm.overview && this.lastKpiProject === vm.filter.project) {
+    const modeKey = `${vm.ops?.phase1_backend ?? ''}|${vm.ops?.phase2_model ?? ''}`;
+    if (
+      this.lastKpiOverview === vm.overview &&
+      this.lastKpiProject === vm.filter.project &&
+      this.lastKpiModeKey === modeKey
+    ) {
       return;
     }
     this.lastKpiOverview = vm.overview;
     this.lastKpiProject = vm.filter.project;
+    this.lastKpiModeKey = modeKey;
     const ov = vm.overview;
     if (!ov) {
       this.kpiEl.innerHTML = `
@@ -561,9 +569,17 @@ export class OverviewTabView {
             <span class="kpi-value">${formatNumber(ov.backlog_sessions)}</span>
             <span class="kpi-sub">待整理会话</span>
           </div>
-          <div class="kpi-sub" title="自动整理模型: ${escapeHtml(ov.auto_model)}&#10;手动整理模型: ${escapeHtml(
-            ov.manual_model,
-          )}">模型: ${escapeHtml(ov.auto_model)}</div>
+          ${
+            vm.ops?.phase1_backend === 'gateway'
+              ? `<div class="kpi-sub" title="无头网关直连模式（复用 Phase 1 / Phase 2 网关模型）&#10;Phase 2 模型: ${escapeHtml(
+                  vm.ops.phase2_model || '—',
+                )}&#10;手动降级模型: ${escapeHtml(ov.manual_model)}">网关无头 · P2: ${escapeHtml(
+                  vm.ops.phase2_model || '—',
+                )}</div>`
+              : `<div class="kpi-sub" title="自动整理模型: ${escapeHtml(ov.auto_model)}&#10;手动整理模型: ${escapeHtml(
+                  ov.manual_model,
+                )}">模型: ${escapeHtml(ov.auto_model)}</div>`
+          }
           <div class="kpi-sub" title="${escapeHtml(lastCons?.finished_at || '')}">${escapeHtml(lastConsText)}${
             lastCons?.commit_sha ? ` · <span class="mono">${escapeHtml(lastCons.commit_sha.slice(0, 7))}</span>` : ''
           }</div>

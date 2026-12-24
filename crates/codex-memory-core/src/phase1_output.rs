@@ -51,10 +51,18 @@ impl Phase1Output {
     }
 
     /// Parses a Phase 1 JSON payload leniently: strips optional Markdown code fences
-    /// (` ```json ... ``` `) and defaults missing optional fields, then redacts all fields.
+    /// (` ```json ... ``` `), resolves benign LLM duplicate keys via `serde_json::Value`
+    /// while still rejecting truncated/malformed JSON and non-object payloads, defaults
+    /// missing optional fields, and redacts all fields.
     pub fn parse_lenient(source: &str) -> Result<Self, CoreError> {
         let stripped = strip_markdown_json_fence(source);
-        let mut parsed: Self = serde_json::from_str(stripped)?;
+        let value: Value = serde_json::from_str(stripped)?;
+        if !value.is_object() {
+            return Err(CoreError::Validation(
+                "Phase 1 output must be a JSON object".to_string(),
+            ));
+        }
+        let mut parsed: Self = serde_json::from_value(value)?;
         parsed.rollout_slug = normalize_opt_string(parsed.rollout_slug);
         parsed.global_raw_memory = normalize_opt_string(parsed.global_raw_memory);
         Ok(parsed.redacted())
@@ -197,6 +205,19 @@ mod tests {
         assert!(!out.is_empty());
         assert_eq!(out.raw_memory, "fact");
         assert_eq!(out.rollout_slug.as_deref(), Some("my-slug"));
+    }
+
+    #[test]
+    fn lenient_parse_recovers_duplicate_key_and_rejects_truncated_json() {
+        let dup = r#"{"rollout_slug":"first-slug","raw_memory":"fact","rollout_summary":"summary","rollout_slug":"final-slug"}"#;
+        let out = Phase1Output::parse_lenient(dup).expect("duplicate key recovered via Value");
+        assert_eq!(out.rollout_slug.as_deref(), Some("final-slug"));
+        assert_eq!(out.raw_memory, "fact");
+        assert!(Phase1Output::parse(dup).is_err(), "strict parser still rejects duplicate keys");
+
+        let truncated = r#"{"rollout_slug":"s","raw_memory":"fact","rollout_summary":"unterminated"#;
+        assert!(Phase1Output::parse_lenient(truncated).is_err());
+        assert!(Phase1Output::parse_lenient("[]").is_err());
     }
 
     #[test]

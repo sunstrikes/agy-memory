@@ -1451,8 +1451,6 @@ fn engram_save_optional_topic(bin: &Path, data_dir: &Path, up: &EngramUpsert) ->
     }
     let mut cmd = Command::new(bin);
     cmd.arg("save")
-        .arg(&up.title)
-        .arg(&body)
         .arg("--type")
         .arg(&up.obs_type)
         .arg("--project")
@@ -1460,6 +1458,7 @@ fn engram_save_optional_topic(bin: &Path, data_dir: &Path, up: &EngramUpsert) ->
     if let Some(sc) = &up.scope {
         cmd.arg("--scope").arg(sc);
     }
+    cmd.arg("--").arg(&up.title).arg(&body);
     let output = cmd
         .env("ENGRAM_DATA_DIR", data_dir)
         .env("ENGRAM_NO_UPDATE_CHECK", "1")
@@ -2704,15 +2703,21 @@ if cmd == "delete":
         conn.execute("UPDATE observations SET deleted_at = ?, updated_at = ? WHERE id = ?", (now, now, obs_id))
     conn.commit()
 elif cmd == "save":
-    title, content = args[1], args[2]
     obs_type, project, scope, topic = "manual", "global", "project", None
-    i = 3
+    pos = []
+    i = 1
     while i < len(args):
-        if args[i] == "--type": obs_type = args[i + 1]; i += 2
+        if args[i] == "--":
+            pos.extend(args[i + 1:])
+            break
+        elif args[i] == "--type": obs_type = args[i + 1]; i += 2
         elif args[i] == "--project": project = args[i + 1]; i += 2
         elif args[i] == "--scope": scope = args[i + 1]; i += 2
         elif args[i] == "--topic": topic = args[i + 1]; i += 2
-        else: i += 1
+        else:
+            pos.append(args[i])
+            i += 1
+    title, content = pos[0], pos[1]
     if topic:
         row = conn.execute("SELECT id FROM observations WHERE topic_key = ? AND deleted_at IS NULL", (topic,)).fetchone()
         if row:

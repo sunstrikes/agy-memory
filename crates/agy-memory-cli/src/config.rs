@@ -46,6 +46,8 @@ pub const ENV_PHASE1_GATEWAY_URL: &str = "AGY_MEMORY_PHASE1_GATEWAY_URL";
 pub const ENV_PHASE1_GATEWAY_MODEL: &str = "AGY_MEMORY_PHASE1_GATEWAY_MODEL";
 /// Env var overriding the Phase 2 gateway model ID (empty falls back to `phase1.gateway_model`).
 pub const ENV_PHASE2_GATEWAY_MODEL: &str = "AGY_MEMORY_PHASE2_GATEWAY_MODEL";
+/// Env var overriding the Phase 2 gateway protocol (`openai_responses` | `anthropic_messages` | `openai_chat`; empty inherits `phase1.gateway_protocol`).
+pub const ENV_PHASE2_GATEWAY_PROTOCOL: &str = "AGY_MEMORY_PHASE2_GATEWAY_PROTOCOL";
 /// Env var overriding Phase 2 extended-thinking toggle (`1`/`true`/`on`/`yes` disables thinking).
 pub const ENV_PHASE2_DISABLE_THINKING: &str = "AGY_MEMORY_PHASE2_DISABLE_THINKING";
 /// Env var overriding Phase 2 reasoning effort (`low` | `medium` | `high`).
@@ -81,7 +83,7 @@ pub const PROTOCOL_ANTHROPIC_MESSAGES: &str = "anthropic_messages";
 pub const PROTOCOL_OPENAI_RESPONSES: &str = "openai_responses";
 pub const PROTOCOL_OPENAI_CHAT: &str = "openai_chat";
 pub const DEFAULT_PHASE1_GATEWAY_URL: &str = "http://127.0.0.1:8241";
-pub const DEFAULT_PHASE1_GATEWAY_PROTOCOL: &str = PROTOCOL_ANTHROPIC_MESSAGES;
+pub const DEFAULT_PHASE1_GATEWAY_PROTOCOL: &str = PROTOCOL_OPENAI_RESPONSES;
 pub const DEFAULT_PHASE1_CONCURRENCY: usize = 6;
 pub const MAX_PHASE1_CONCURRENCY: usize = 8;
 pub const DEFAULT_PHASE1_DISABLE_THINKING: bool = true;
@@ -276,12 +278,15 @@ impl Default for Phase1ConfigData {
     }
 }
 
-/// Phase 2 consolidation config (gateway model fallback and reasoning controls).
+/// Phase 2 consolidation config (gateway model/protocol fallback and reasoning controls).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Phase2ConfigData {
     /// Exact verbatim gateway model ID for Phase 2; empty falls back to `phase1.gateway_model`.
     #[serde(default)]
     pub gateway_model: String,
+    /// Optional wire protocol override for Phase 2 (`openai_responses` | `anthropic_messages` | `openai_chat`); empty inherits `phase1.gateway_protocol`.
+    #[serde(default)]
+    pub gateway_protocol: String,
     /// Disable extended thinking for Phase 2 (default `false`; Codex parity: medium reasoning effort).
     #[serde(default = "default_phase2_disable_thinking")]
     pub disable_thinking: bool,
@@ -294,6 +299,7 @@ impl Default for Phase2ConfigData {
     fn default() -> Self {
         Self {
             gateway_model: String::new(),
+            gateway_protocol: String::new(),
             disable_thinking: DEFAULT_PHASE2_DISABLE_THINKING,
             reasoning_effort: DEFAULT_PHASE2_REASONING_EFFORT.to_string(),
         }
@@ -560,6 +566,13 @@ fn sanitize_loaded_config(mut data: ConfigData) -> ConfigData {
     } else {
         data.phase2.gateway_model.trim().to_string()
     };
+    data.phase2.gateway_protocol = if data.phase2.gateway_protocol.trim().is_empty() {
+        String::new()
+    } else {
+        normalize_phase1_protocol(&data.phase2.gateway_protocol)
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    };
     data.phase2.reasoning_effort = normalize_reasoning_effort(&data.phase2.reasoning_effort)
         .unwrap_or(DEFAULT_PHASE2_REASONING_EFFORT)
         .to_string();
@@ -632,6 +645,16 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
     if phase2_gateway_model.len() > 200 || phase2_gateway_model.chars().any(char::is_control) {
         bail!("phase2.gateway_model must be a single-line string (<= 200 chars)");
     }
+    let phase2_gateway_protocol = if data.phase2.gateway_protocol.trim().is_empty() {
+        String::new()
+    } else {
+        let Some(proto) = normalize_phase1_protocol(&data.phase2.gateway_protocol) else {
+            bail!(
+                "phase2.gateway_protocol must be empty or one of `openai_responses`, `anthropic_messages`, `openai_chat`"
+            );
+        };
+        proto.to_string()
+    };
     let Some(phase2_reasoning_effort) = normalize_reasoning_effort(&data.phase2.reasoning_effort)
     else {
         bail!("phase2.reasoning_effort must be `low`, `medium`, or `high`");
@@ -670,6 +693,7 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
         },
         phase2: Phase2ConfigData {
             gateway_model: phase2_gateway_model.to_string(),
+            gateway_protocol: phase2_gateway_protocol,
             disable_thinking: data.phase2.disable_thinking,
             reasoning_effort: phase2_reasoning_effort.to_string(),
         },
@@ -851,6 +875,15 @@ where
                 EnvOverride { env_var: ENV_PHASE2_GATEWAY_MODEL.to_string(), value: trimmed },
             );
         }
+    }
+    if let Some(raw) = env_get(ENV_PHASE2_GATEWAY_PROTOCOL)
+        && let Some(proto) = normalize_phase1_protocol(&raw)
+    {
+        effective.phase2.gateway_protocol = proto.to_string();
+        env_overrides.insert(
+            "phase2.gateway_protocol".to_string(),
+            EnvOverride { env_var: ENV_PHASE2_GATEWAY_PROTOCOL.to_string(), value: proto.to_string() },
+        );
     }
     if let Some(raw) = env_get(ENV_PHASE2_DISABLE_THINKING)
         && let Some(val) = parse_bool_flag(&raw)
@@ -1226,6 +1259,7 @@ mod tests {
             },
             phase2: Phase2ConfigData {
                 gateway_model: "deepseek-reasoner-example".into(),
+                gateway_protocol: PROTOCOL_OPENAI_RESPONSES.into(),
                 disable_thinking: false,
                 reasoning_effort: REASONING_EFFORT_HIGH.into(),
             },
@@ -1325,8 +1359,10 @@ mod tests {
 
         let def = Phase2ConfigData::default();
         assert_eq!(def.gateway_model, "");
+        assert_eq!(def.gateway_protocol, "");
         assert!(!def.disable_thinking);
         assert_eq!(def.reasoning_effort, REASONING_EFFORT_MEDIUM);
+        assert_eq!(Phase1ConfigData::default().gateway_protocol, PROTOCOL_OPENAI_RESPONSES);
 
         assert_eq!(normalize_reasoning_effort(" LOW "), Some(REASONING_EFFORT_LOW));
         assert_eq!(normalize_reasoning_effort("Medium"), Some(REASONING_EFFORT_MEDIUM));
@@ -1336,16 +1372,19 @@ mod tests {
 
         let mut cfg = ConfigData::default();
         cfg.phase2.gateway_model = "  claude-sonnet-4  ".into();
+        cfg.phase2.gateway_protocol = " ANTHROPIC_MESSAGES ".into();
         cfg.phase2.disable_thinking = true;
         cfg.phase2.reasoning_effort = " HIGH ".into();
         let saved = save_config_data(&mem_root, &cfg).unwrap();
         assert_eq!(saved.phase2.gateway_model, "claude-sonnet-4");
+        assert_eq!(saved.phase2.gateway_protocol, PROTOCOL_ANTHROPIC_MESSAGES);
         assert!(saved.phase2.disable_thinking);
         assert_eq!(saved.phase2.reasoning_effort, REASONING_EFFORT_HIGH);
 
         let raw: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(raw["phase2"]["gateway_model"], "claude-sonnet-4");
+        assert_eq!(raw["phase2"]["gateway_protocol"], PROTOCOL_ANTHROPIC_MESSAGES);
         assert_eq!(raw["phase2"]["disable_thinking"], true);
         assert_eq!(raw["phase2"]["reasoning_effort"], "high");
 
@@ -1356,15 +1395,21 @@ mod tests {
         // Env overrides take precedence over persisted phase2 values.
         let envs: HashMap<&str, &str> = HashMap::from([
             (ENV_PHASE2_GATEWAY_MODEL, "deepseek-chat"),
+            (ENV_PHASE2_GATEWAY_PROTOCOL, "openai_responses"),
             (ENV_PHASE2_DISABLE_THINKING, "false"),
             (ENV_PHASE2_REASONING_EFFORT, "low"),
         ]);
         let overridden = load_config_state_with_env(&cfg_path, |k| envs.get(k).map(|v| (*v).into()));
         assert_eq!(overridden.config.phase2, saved.phase2);
         assert_eq!(overridden.effective.phase2.gateway_model, "deepseek-chat");
+        assert_eq!(overridden.effective.phase2.gateway_protocol, PROTOCOL_OPENAI_RESPONSES);
         assert!(!overridden.effective.phase2.disable_thinking);
         assert_eq!(overridden.effective.phase2.reasoning_effort, REASONING_EFFORT_LOW);
         assert_eq!(overridden.env_overrides["phase2.gateway_model"].env_var, ENV_PHASE2_GATEWAY_MODEL);
+        assert_eq!(
+            overridden.env_overrides["phase2.gateway_protocol"].env_var,
+            ENV_PHASE2_GATEWAY_PROTOCOL
+        );
         assert_eq!(
             overridden.env_overrides["phase2.disable_thinking"].env_var,
             ENV_PHASE2_DISABLE_THINKING
@@ -1388,6 +1433,10 @@ mod tests {
         let mut bad_effort = ConfigData::default();
         bad_effort.phase2.reasoning_effort = "xhigh".into();
         assert!(save_config_data(&mem_root, &bad_effort).is_err());
+
+        let mut bad_proto = ConfigData::default();
+        bad_proto.phase2.gateway_protocol = "invalid_proto".into();
+        assert!(save_config_data(&mem_root, &bad_proto).is_err());
 
         let mut bad_model_ctrl = ConfigData::default();
         bad_model_ctrl.phase2.gateway_model = "foo\nbar".into();

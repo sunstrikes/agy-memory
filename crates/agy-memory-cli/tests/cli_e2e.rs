@@ -1393,3 +1393,120 @@ fn note_forget_reset_and_fail_rollback_e2e() {
     .to_string();
     assert_eq!(commits, "1", "reset must leave single-commit baseline");
 }
+
+#[test]
+fn gateway_default_openai_responses_phase1_retry_and_phase2_auto_e2e() {
+    let env = Env::new();
+    let repo = env.repo.to_str().unwrap();
+    env.transcript(
+        "s-resp",
+        &[user("Record pyflux3 commit 9aeab62"), planner("Recorded pyflux3 fsdp-rl-clean 9aeab62 (167 passed)")],
+        Duration::from_secs(3600),
+    );
+    env.index(&[("s-resp", repo, "")]);
+
+    let p1_calls = Arc::new(Mutex::new(0usize));
+    let p1_calls_srv = Arc::clone(&p1_calls);
+    let saw_retry_tokens = Arc::new(Mutex::new(false));
+    let saw_retry_tokens_srv = Arc::clone(&saw_retry_tokens);
+
+    let (gw_url, handle) = start_mock_gateway(move |method, path, body| {
+        if method == "GET" && path == "/healthz" {
+            return (200, "{}".into());
+        }
+        if method == "GET" && path == "/v1/models" {
+            return (200, r#"{"data":[{"id":"DeepSeek-V4.1-Flash-mock","protocol":"anthropic_messages"}]}"#.into());
+        }
+        if method == "POST" && path == "/v1/responses" {
+            let req: Value = serde_json::from_str(body).unwrap_or_default();
+            let schema_name = req["text"]["format"]["name"].as_str().unwrap_or("");
+            assert_eq!(req["text"]["format"]["strict"], json!(true), "must send strict json_schema: {req}");
+            if schema_name == "phase1_output" {
+                let mut n = p1_calls_srv.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    // First attempt truncates -> run_phase1 must retry once with higher max_output_tokens.
+                    return (
+                        200,
+                        json!({
+                            "status": "incomplete",
+                            "incomplete_details": {"reason": "max_output_tokens"},
+                            "output": [],
+                            "usage": {"input_tokens": 50, "output_tokens": 8192}
+                        })
+                        .to_string(),
+                    );
+                }
+                if req["max_output_tokens"].as_u64() == Some(12_288) {
+                    *saw_retry_tokens_srv.lock().unwrap() = true;
+                }
+                let p1_json = json!({
+                    "rollout_slug": "pyflux3-wait-dataset",
+                    "rollout_summary": "# pyflux3 wait dataset\nCommit `9aeab62`, 167 passed.",
+                    "raw_memory": "- pyflux3 commit 9aeab62, 167 passed",
+                    "global_raw_memory": ""
+                })
+                .to_string();
+                let sse = format!(
+                    "data: {}\n\ndata: {}\n\n",
+                    json!({"type": "response.output_text.delta", "delta": p1_json}),
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "usage": {"input_tokens": 60, "input_tokens_details": {"cached_tokens": 16}, "output_tokens": 40}
+                        }
+                    })
+                );
+                return (200, sse);
+            }
+            if schema_name == "scoped_phase2_output" {
+                let instructions = req["instructions"].as_str().unwrap_or("");
+                let is_global = instructions.contains("scope `global`");
+                let out = if is_global {
+                    json!({
+                        "memory_summary": "v1\n\n## User Profile\nDev\n\n## User preferences\n- concise\n\n## General Tips\n- test\n\n## What's in Memory\n- global\n",
+                        "memory_patches": [],
+                        "memory_full_replacement": "# Task Group: General\n- Concise replies\n",
+                        "no_changes": false,
+                        "superseded_topics": []
+                    })
+                } else {
+                    json!({
+                        "memory_summary": "v1\n\n## User Profile\nRepo\n\n## User preferences\n- tests\n\n## General Tips\n- check pyflux3\n\n## What's in Memory\n- feed-model (pyflux3): 9aeab62\n",
+                        "memory_patches": [],
+                        "memory_full_replacement": "# Task Group: pyflux3 wait dataset\n- Commit `9aeab62`, 167 passed.\n",
+                        "no_changes": false,
+                        "superseded_topics": []
+                    })
+                }
+                .to_string();
+                return (
+                    200,
+                    json!({
+                        "status": "completed",
+                        "output_text": out,
+                        "usage": {"input_tokens": 100, "output_tokens": 80}
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        (404, format!("unexpected {method} {path}"))
+    });
+
+    // Do NOT set AGY_MEMORY_PHASE1_GATEWAY_PROTOCOL: must default to `openai_responses`!
+    let gw_env = [
+        ("AGY_MEMORY_PHASE1_BACKEND", "gateway"),
+        ("AGY_MEMORY_PHASE1_GATEWAY_URL", gw_url.as_str()),
+        ("AGY_MEMORY_PHASE1_GATEWAY_MODEL", "DeepSeek-V4.1-Flash-mock"),
+    ];
+    let auto = env.json_with_env(&["consolidate", "auto", "--cwd", repo], None, &gw_env);
+    assert_eq!(auto["status"], json!("finished"), "{auto}");
+    assert_eq!(auto["phase1"]["protocol"], json!("openai_responses"), "{auto}");
+    assert_eq!(auto["phase1"]["retries_used"], json!(1), "{auto}");
+    assert_eq!(auto["phase2"]["protocol"], json!("openai_responses"), "{auto}");
+    assert!(*saw_retry_tokens.lock().unwrap(), "Phase 1 truncation retry must raise max_output_tokens to 12288");
+
+    shutdown_mock_gateway(&gw_url, handle);
+}

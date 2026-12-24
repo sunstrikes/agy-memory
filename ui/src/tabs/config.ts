@@ -209,10 +209,12 @@ export class ConfigTabView {
 
     const gwProbe = vm.gatewayProbe;
     const gwModels = gwProbe?.ok ? gwProbe.models : [];
+    const isGateway = this.draft.phase1.backend === 'gateway';
     const curGwModel = this.draft.phase1.gateway_model;
     const curGwInList = gwModels.some((m) => m.id === curGwModel);
     const curP2GwModel = this.draft.phase2.gateway_model;
     const curP2GwInList = gwModels.some((m) => m.id === curP2GwModel);
+    const effectiveP2GwModel = curP2GwModel.trim() || curGwModel.trim();
 
     const buildPhase2GwModelOptions = () => {
       let html = `<option value="" ${!this.draftPhase2GwModelCustom && curP2GwModel === '' ? 'selected' : ''}>跟随 Phase 1 模型</option>`;
@@ -288,8 +290,11 @@ export class ConfigTabView {
             : ''
         }
 
-        <div class="config-card">
-          <h3 class="config-section-title">Phase 1 记忆提取引擎</h3>
+        <div class="config-card" id="cfg-card-p1">
+          <h3 class="config-section-title">
+            <span>Phase 1 记忆提取引擎</span>
+            <span class="badge ${isGateway ? 'badge-info' : 'badge-neutral'}">${isGateway ? '网关直连' : '原生剥离代理'}</span>
+          </h3>
 
           <div class="form-row">
             <label class="form-label" for="cfg-p1-backend">
@@ -439,16 +444,16 @@ export class ConfigTabView {
                 <div class="form-row">
                   <label class="form-label" for="cfg-p1-gw-proto">
                     <span>接口协议</span>
-                    <span class="form-hint">选中网关模型时会自动填入该模型声明的协议，也可手动切换</span>
+                    <span class="form-hint">默认推荐 OpenAI Responses（原生支持 strict JSON Schema，避免结构化输出缺字段），也可按需手动切换</span>
                   </label>
                   <div class="form-control">
                     <select id="cfg-p1-gw-proto" class="select-input" data-cfg-p1-gw-proto style="min-width: 280px;">
+                      <option value="openai_responses" ${
+                        this.draft.phase1.gateway_protocol === 'openai_responses' ? 'selected' : ''
+                      }>OpenAI Responses (/v1/responses, SSE + strict schema · 默认)</option>
                       <option value="anthropic_messages" ${
                         this.draft.phase1.gateway_protocol === 'anthropic_messages' ? 'selected' : ''
                       }>Anthropic Messages (/v1/messages)</option>
-                      <option value="openai_responses" ${
-                        this.draft.phase1.gateway_protocol === 'openai_responses' ? 'selected' : ''
-                      }>OpenAI Responses (/v1/responses, SSE + strict schema)</option>
                       <option value="openai_chat" ${
                         this.draft.phase1.gateway_protocol === 'openai_chat' ? 'selected' : ''
                       }>OpenAI Chat Completions (/v1/chat/completions)</option>
@@ -498,7 +503,7 @@ export class ConfigTabView {
                 <div class="form-row">
                   <label class="form-label">
                     <span>网关不可用时自动降级</span>
-                    <span class="form-hint">网关未运行或所选模型下线时退回原生剥离代理，不中断整理</span>
+                    <span class="form-hint">手动 /consolidate-memory 时退回原生剥离代理；后台自动无头任务无法拉起子 Agent，不可用时会静默跳过</span>
                   </label>
                   <div class="form-control">
                     <label class="switch">
@@ -515,12 +520,19 @@ export class ConfigTabView {
         </div>
 
         <div class="config-card">
-          <h3 class="config-section-title">后台自动整理 (SessionStart)</h3>
+          <h3 class="config-section-title">
+            <span>后台自动整理 (SessionStart)</span>
+            <span class="badge ${isGateway ? 'badge-info' : 'badge-neutral'}">${isGateway ? '无头网关直连' : '原生子 Agent'}</span>
+          </h3>
 
           <div class="form-row">
             <label class="form-label">
               <span>自动整理总开关</span>
-              <span class="form-hint">开启后在满足积压或时间阈值时触发后台整理</span>
+              <span class="form-hint">${
+                isGateway
+                  ? '开启后任意仓库满足全局积压或时间阈值时，由 SessionStart 直接拉起无头 agy-memory consolidate auto（零子 Agent）'
+                  : '开启后当前仓库满足积压或时间阈值时，注入 &lt;auto-consolidate-due&gt; 触发后台子 Agent 整理'
+              }</span>
             </label>
             <div class="form-control">
               <label class="switch">
@@ -532,37 +544,72 @@ export class ConfigTabView {
             </div>
           </div>
 
-          <div class="form-row">
-            <label class="form-label" for="cfg-auto-model">
-              <span>后台自动整理模型</span>
-              <span class="form-hint">写入 &lt;auto-consolidate-due&gt; 供子 Agent 使用</span>
-            </label>
-            <div class="form-control">
-              <div class="form-inline">
-                <select id="cfg-auto-model" class="select-input" data-cfg-auto-select style="min-width: 240px;">
-                  ${buildModelOptions(this.draft.auto_consolidate.model, this.draftAutoCustom)}
-                </select>
-                ${
-                  this.draftAutoCustom
-                    ? `<input
-                        type="text"
-                        class="text-input"
-                        data-cfg-auto-custom
-                        value="${escapeHtml(this.draft.auto_consolidate.model)}"
-                        placeholder="输入自定义模型名称"
-                        style="min-width: 220px;"
-                      />`
-                    : ''
-                }
-              </div>
-              ${renderOverrideBadge(ovAutoModel)}
-            </div>
-          </div>
+          ${
+            isGateway
+              ? `
+                <div class="form-row">
+                  <label class="form-label">
+                    <span>执行模型（复用网关）</span>
+                    <span class="form-hint">网关模式下不启动子 Agent，也不写入 &lt;auto-consolidate-due&gt;；直接复用上方 Phase 1 与下方 Phase 2 网关模型</span>
+                  </label>
+                  <div class="form-control" style="display:flex; flex-direction:column; gap:8px;">
+                    <div class="form-inline" style="flex-wrap:wrap; gap:8px;">
+                      <span class="badge badge-neutral">Phase 1</span>
+                      <span class="mono" style="font-size:12px;" data-cfg-auto-p1-model>${escapeHtml(curGwModel.trim() || '未选择')}</span>
+                      <button type="button" class="btn btn-sm" data-cfg-jump="p1">调整</button>
+                    </div>
+                    <div class="form-inline" style="flex-wrap:wrap; gap:8px;">
+                      <span class="badge badge-neutral">Phase 2</span>
+                      <span class="mono" style="font-size:12px;" data-cfg-auto-p2-model>${escapeHtml(effectiveP2GwModel || '未选择')}</span>
+                      <span class="muted" style="font-size:12px;" data-cfg-auto-p2-follow>${curP2GwModel.trim() ? '' : '（跟随 P1）'}</span>
+                      <button type="button" class="btn btn-sm" data-cfg-jump="p2">调整</button>
+                    </div>
+                    ${
+                      this.draft.phase1.fallback_to_native
+                        ? '<span class="form-hint">注意：后台无头进程无法拉起子 Agent，网关不可用或模型不存在时本次触发将静默跳过。</span>'
+                        : ''
+                    }
+                  </div>
+                </div>
+              `
+              : `
+                <div class="form-row">
+                  <label class="form-label" for="cfg-auto-model">
+                    <span>后台自动整理模型</span>
+                    <span class="form-hint">写入 &lt;auto-consolidate-due&gt; 供后台 Memory Consolidator 子 Agent 使用</span>
+                  </label>
+                  <div class="form-control">
+                    <div class="form-inline">
+                      <select id="cfg-auto-model" class="select-input" data-cfg-auto-select style="min-width: 240px;">
+                        ${buildModelOptions(this.draft.auto_consolidate.model, this.draftAutoCustom)}
+                      </select>
+                      ${
+                        this.draftAutoCustom
+                          ? `<input
+                              type="text"
+                              class="text-input"
+                              data-cfg-auto-custom
+                              value="${escapeHtml(this.draft.auto_consolidate.model)}"
+                              placeholder="输入自定义模型名称"
+                              style="min-width: 220px;"
+                            />`
+                          : ''
+                      }
+                    </div>
+                    ${renderOverrideBadge(ovAutoModel)}
+                  </div>
+                </div>
+              `
+          }
 
           <div class="form-row">
             <label class="form-label" for="cfg-min-sessions">
               <span>触发积压会话条数</span>
-              <span class="form-hint">未整理会话达到该数量时触发（&ge; 1）</span>
+              <span class="form-hint">${
+                isGateway
+                  ? '全部仓库未整理会话总数达到该数量时触发（&ge; 1）'
+                  : '当前仓库未整理会话达到该数量时触发（&ge; 1）'
+              }</span>
             </label>
             <div class="form-control">
               <div class="form-inline">
@@ -630,92 +677,131 @@ export class ConfigTabView {
           </div>
         </div>
 
-        <div class="config-card">
-          <h3 class="config-section-title">Phase 2 手册合并（手动 / Gateway）</h3>
+        <div class="config-card" id="cfg-card-p2">
+          <h3 class="config-section-title">
+            <span>Phase 2 手册合并</span>
+            <span class="badge ${isGateway ? 'badge-info' : 'badge-neutral'}">${isGateway ? '网关直连（自动 & 手动）' : '原生模型'}</span>
+          </h3>
 
-          <div class="form-row">
-            <label class="form-label" for="cfg-manual-model">
-              <span>手动整理 Phase 2 合并模型</span>
-              <span class="form-hint">执行 /consolidate-memory 的原生合并模型</span>
-            </label>
-            <div class="form-control">
-              <div class="form-inline">
-                <select id="cfg-manual-model" class="select-input" data-cfg-manual-select style="min-width: 240px;">
-                  ${buildModelOptions(this.draft.manual_consolidate.model, this.draftManualCustom)}
-                </select>
-                ${
-                  this.draftManualCustom
-                    ? `<input
-                        type="text"
-                        class="text-input"
-                        data-cfg-manual-custom
-                        value="${escapeHtml(this.draft.manual_consolidate.model)}"
-                        placeholder="输入自定义模型名称"
-                        style="min-width: 220px;"
-                      />`
-                    : ''
-                }
-              </div>
-              ${renderOverrideBadge(ovManualModel)}
-            </div>
-          </div>
+          ${
+            isGateway
+              ? `
+                <div class="form-row">
+                  <label class="form-label" for="cfg-p2-gw-model">
+                    <span>Phase 2 网关模型（可选）</span>
+                    <span class="form-hint">留空则跟随 Phase 1 网关模型（共享上方拉取的 /v1/models 列表）</span>
+                  </label>
+                  <div class="form-control">
+                    <div class="form-inline" style="flex-wrap:wrap;gap:8px;">
+                      <select id="cfg-p2-gw-model" class="select-input mono" data-cfg-p2-gw-model-select style="min-width: 280px; max-width: 100%;">
+                        ${buildPhase2GwModelOptions()}
+                      </select>
+                      ${
+                        this.draftPhase2GwModelCustom
+                          ? `<input
+                              type="text"
+                              class="text-input mono"
+                              data-cfg-p2-gw-model-input
+                              value="${escapeHtml(this.draft.phase2.gateway_model)}"
+                              placeholder="输入 Phase 2 精确模型 ID"
+                              style="min-width: 240px;"
+                            />`
+                          : ''
+                      }
+                    </div>
+                    ${renderOverrideBadge(ovP2GwModel)}
+                  </div>
+                </div>
 
-          <div class="form-row">
-            <label class="form-label" for="cfg-p2-gw-model">
-              <span>Phase 2 网关模型（可选）</span>
-              <span class="form-hint">留空则跟随 Phase 1 网关模型（共享上方拉取的 /v1/models 列表）</span>
-            </label>
-            <div class="form-control">
-              <div class="form-inline" style="flex-wrap:wrap;gap:8px;">
-                <select id="cfg-p2-gw-model" class="select-input mono" data-cfg-p2-gw-model-select style="min-width: 280px; max-width: 100%;">
-                  ${buildPhase2GwModelOptions()}
-                </select>
-                ${
-                  this.draftPhase2GwModelCustom
-                    ? `<input
-                        type="text"
-                        class="text-input mono"
-                        data-cfg-p2-gw-model-input
-                        value="${escapeHtml(this.draft.phase2.gateway_model)}"
-                        placeholder="输入 Phase 2 精确模型 ID"
-                        style="min-width: 240px;"
-                      />`
-                    : ''
-                }
-              </div>
-              ${renderOverrideBadge(ovP2GwModel)}
-            </div>
-          </div>
+                <div class="form-row">
+                  <label class="form-label">
+                    <span>Phase 2 关闭思考</span>
+                    <span class="form-hint">默认关闭以保持 medium 推理质量</span>
+                  </label>
+                  <div class="form-control">
+                    <label class="switch">
+                      <input type="checkbox" data-cfg-p2-no-think ${this.draft.phase2.disable_thinking ? 'checked' : ''} />
+                      <span class="switch-track"></span>
+                      <span>${this.draft.phase2.disable_thinking ? '已禁用思考' : '启用模型思考'}</span>
+                    </label>
+                    ${renderOverrideBadge(ovP2NoThink)}
+                  </div>
+                </div>
 
-          <div class="form-row">
-            <label class="form-label">
-              <span>Phase 2 关闭思考</span>
-              <span class="form-hint">默认关闭以保持 medium 推理质量</span>
-            </label>
-            <div class="form-control">
-              <label class="switch">
-                <input type="checkbox" data-cfg-p2-no-think ${this.draft.phase2.disable_thinking ? 'checked' : ''} />
-                <span class="switch-track"></span>
-                <span>${this.draft.phase2.disable_thinking ? '已禁用思考' : '启用模型思考'}</span>
-              </label>
-              ${renderOverrideBadge(ovP2NoThink)}
-            </div>
-          </div>
+                <div class="form-row">
+                  <label class="form-label" for="cfg-p2-effort">
+                    <span>Phase 2 推理强度</span>
+                    <span class="form-hint">传递给 /v1/responses reasoning.effort</span>
+                  </label>
+                  <div class="form-control">
+                    <select id="cfg-p2-effort" class="select-input" data-cfg-p2-effort style="min-width: 160px;">
+                      <option value="low" ${this.draft.phase2.reasoning_effort === 'low' ? 'selected' : ''}>low</option>
+                      <option value="medium" ${this.draft.phase2.reasoning_effort === 'medium' ? 'selected' : ''}>medium</option>
+                      <option value="high" ${this.draft.phase2.reasoning_effort === 'high' ? 'selected' : ''}>high</option>
+                    </select>
+                    ${renderOverrideBadge(ovP2Effort)}
+                  </div>
+                </div>
 
-          <div class="form-row">
-            <label class="form-label" for="cfg-p2-effort">
-              <span>Phase 2 推理强度</span>
-              <span class="form-hint">传递给 /v1/responses reasoning.effort</span>
-            </label>
-            <div class="form-control">
-              <select id="cfg-p2-effort" class="select-input" data-cfg-p2-effort style="min-width: 160px;">
-                <option value="low" ${this.draft.phase2.reasoning_effort === 'low' ? 'selected' : ''}>low</option>
-                <option value="medium" ${this.draft.phase2.reasoning_effort === 'medium' ? 'selected' : ''}>medium</option>
-                <option value="high" ${this.draft.phase2.reasoning_effort === 'high' ? 'selected' : ''}>high</option>
-              </select>
-              ${renderOverrideBadge(ovP2Effort)}
-            </div>
-          </div>
+                <div class="form-row">
+                  <label class="form-label" for="cfg-manual-model">
+                    <span>手动兜底原生模型</span>
+                    <span class="form-hint">仅当使用 /consolidate-memory 且网关降级至原生模式时生效</span>
+                  </label>
+                  <div class="form-control">
+                    <div class="form-inline">
+                      <select id="cfg-manual-model" class="select-input" data-cfg-manual-select style="min-width: 240px;">
+                        ${buildModelOptions(this.draft.manual_consolidate.model, this.draftManualCustom)}
+                      </select>
+                      ${
+                        this.draftManualCustom
+                          ? `<input
+                              type="text"
+                              class="text-input"
+                              data-cfg-manual-custom
+                              value="${escapeHtml(this.draft.manual_consolidate.model)}"
+                              placeholder="输入自定义模型名称"
+                              style="min-width: 220px;"
+                            />`
+                          : ''
+                      }
+                    </div>
+                    ${renderOverrideBadge(ovManualModel)}
+                  </div>
+                </div>
+              `
+              : `
+                <div class="form-row">
+                  <label class="form-label" for="cfg-manual-model">
+                    <span>手动整理 Phase 2 合并模型</span>
+                    <span class="form-hint">执行 /consolidate-memory 的原生合并模型</span>
+                  </label>
+                  <div class="form-control">
+                    <div class="form-inline">
+                      <select id="cfg-manual-model" class="select-input" data-cfg-manual-select style="min-width: 240px;">
+                        ${buildModelOptions(this.draft.manual_consolidate.model, this.draftManualCustom)}
+                      </select>
+                      ${
+                        this.draftManualCustom
+                          ? `<input
+                              type="text"
+                              class="text-input"
+                              data-cfg-manual-custom
+                              value="${escapeHtml(this.draft.manual_consolidate.model)}"
+                              placeholder="输入自定义模型名称"
+                              style="min-width: 220px;"
+                            />`
+                          : ''
+                      }
+                    </div>
+                    ${renderOverrideBadge(ovManualModel)}
+                  </div>
+                </div>
+                <div class="muted" style="font-size: 12px;">
+                  切换上方 Phase 1 为「连接网关直调 API」后，可在此配置独立的 Phase 2 网关模型、思考开关与推理强度。
+                </div>
+              `
+          }
         </div>
 
         <div class="config-card">
@@ -896,6 +982,13 @@ export class ConfigTabView {
   private bindEvents(presets: string[]): void {
     if (!this.container) return;
 
+    this.container.querySelectorAll<HTMLButtonElement>('[data-cfg-jump]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.cfgJump === 'p1' ? '#cfg-card-p1' : '#cfg-card-p2';
+        this.container?.querySelector(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    });
+
     this.container.querySelector<HTMLSelectElement>('[data-cfg-p1-backend]')?.addEventListener('change', (e) => {
       const val = (e.target as HTMLSelectElement).value;
       this.draft.phase1.backend = val === 'gateway' ? ('gateway' as Phase1Backend) : ('native' as Phase1Backend);
@@ -958,10 +1051,6 @@ export class ConfigTabView {
       } else {
         this.draftGatewayModelCustom = false;
         this.draft.phase1.gateway_model = val;
-        const found = this.lastVm?.gatewayProbe?.models.find((m) => m.id === val);
-        if (found) {
-          this.draft.phase1.gateway_protocol = found.suggested_protocol;
-        }
       }
       this.validationError = null;
       this.render();
@@ -1135,13 +1224,14 @@ export class ConfigTabView {
     });
 
     this.container.querySelector('[data-cfg-save]')?.addEventListener('click', () => {
-      const autoModel = this.draft.auto_consolidate.model.trim();
-      const manualModel = this.draft.manual_consolidate.model.trim();
-      const p1NativeModel = this.draft.phase1.native_model.trim();
+      const isGateway = this.draft.phase1.backend === 'gateway';
+      const autoModel = this.draft.auto_consolidate.model.trim() || (isGateway ? DEFAULT_CONFIG.auto_consolidate.model : '');
+      const manualModel = this.draft.manual_consolidate.model.trim() || (isGateway ? DEFAULT_CONFIG.manual_consolidate.model : '');
+      const p1NativeModel = this.draft.phase1.native_model.trim() || (isGateway ? DEFAULT_CONFIG.phase1.native_model : '');
       const p1GwUrl = this.draft.phase1.gateway_url.trim();
       const p1GwModel = this.draft.phase1.gateway_model.trim();
       const p1GwKeyEnv = this.draft.phase1.gateway_api_key_env.trim();
-      if (!autoModel) {
+      if (!isGateway && !autoModel) {
         this.validationError = '后台自动整理模型不能为空。';
         this.render();
         return;
@@ -1151,7 +1241,7 @@ export class ConfigTabView {
         this.render();
         return;
       }
-      if (!p1NativeModel) {
+      if (!isGateway && !p1NativeModel) {
         this.validationError = 'Phase 1 原生模型不能为空。';
         this.render();
         return;
@@ -1227,6 +1317,7 @@ export class ConfigTabView {
         },
         phase2: {
           gateway_model: this.draft.phase2.gateway_model.trim(),
+          gateway_protocol: this.draft.phase2.gateway_protocol ?? '',
           disable_thinking: this.draft.phase2.disable_thinking,
           reasoning_effort: this.draft.phase2.reasoning_effort,
         },
@@ -1246,5 +1337,13 @@ export class ConfigTabView {
       const dirty = !configsEqual(this.draft, serverCfg);
       footerSpan.textContent = dirty ? '存在未保存的更改' : '当前表单与已保存配置一致';
     }
+    const p1El = this.container?.querySelector<HTMLSpanElement>('[data-cfg-auto-p1-model]');
+    const p2El = this.container?.querySelector<HTMLSpanElement>('[data-cfg-auto-p2-model]');
+    const p2FollowEl = this.container?.querySelector<HTMLSpanElement>('[data-cfg-auto-p2-follow]');
+    const p1Id = this.draft.phase1.gateway_model.trim();
+    const p2Id = this.draft.phase2.gateway_model.trim();
+    if (p1El) p1El.textContent = p1Id || '未选择';
+    if (p2El) p2El.textContent = p2Id || p1Id || '未选择';
+    if (p2FollowEl) p2FollowEl.textContent = p2Id ? '' : '（跟随 P1）';
   }
 }

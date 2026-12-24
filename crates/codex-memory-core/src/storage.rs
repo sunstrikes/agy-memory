@@ -30,8 +30,12 @@ const SHORT_HASH_ALPHABET: &[u8; 62] =
 const TRUNCATION_NOTICE: &str = "\n[... truncated to fit budget ...]\n";
 const GLOBAL_SIGNAL_TRUNCATION_NOTICE: &str = "\n[... truncated ...]\n";
 
-/// Hard UTF-8 byte ceiling for concise cross-project `global/rollout_summaries/*.md` files.
+/// Hard UTF-8 byte ceiling for concise cross-project `global/rollout_summaries/*.md` files
+/// attached to a project-scoped session.
 pub const DEFAULT_GLOBAL_SIGNAL_MAX_BYTES: usize = 2_048;
+/// Larger UTF-8 byte ceiling for standalone global sessions (`source_repo_id == None`, e.g.
+/// host/SSH/tooling diagnostics with no project workspace).
+pub const DEFAULT_GLOBAL_STANDALONE_ROLLOUT_MAX_BYTES: usize = 4_096;
 
 static CITED_ROLLOUT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"rollout_summaries/([^\s/\\`'"()\[\]{}<>,:;#!?。，、（）【】；：！？「」『』《》“”‘’]+)"#)
@@ -222,16 +226,21 @@ pub fn remove_obsolete_raw_memories(scope_root: &Path) -> Result<bool, CoreError
     }
 }
 
-/// Renders a compact cross-project global signal rollout (`<= 2048` UTF-8 bytes) using
-/// ONLY `record.raw_memory` (never copies the full project `rollout_summary`).
+/// Renders a compact cross-project global signal rollout (`<= 2048` UTF-8 bytes for
+/// repo-attached cross-project signals, or `<= 4096` UTF-8 bytes for standalone global
+/// sessions with `source_repo_id == None`) using ONLY `record.raw_memory` (never copies
+/// a project session's full `rollout_summary`).
 pub fn render_global_signal_rollout(
     record: &Stage1Record,
     source_repo_id: Option<&str>,
 ) -> String {
-    let repo_label = source_repo_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("none");
+    let normalized_repo = source_repo_id.map(str::trim).filter(|s| !s.is_empty());
+    let repo_label = normalized_repo.unwrap_or("none");
+    let max_bytes = if normalized_repo.is_some() {
+        DEFAULT_GLOBAL_SIGNAL_MAX_BYTES
+    } else {
+        DEFAULT_GLOBAL_STANDALONE_ROLLOUT_MAX_BYTES
+    };
 
     let mut header = String::new();
     let _ = writeln!(header, "thread_id: {}", record.thread_id);
@@ -240,10 +249,10 @@ pub fn render_global_signal_rollout(
     let _ = writeln!(header, "cwd: {}", record.cwd.display());
     let _ = writeln!(header);
 
-    if header.len() >= DEFAULT_GLOBAL_SIGNAL_MAX_BYTES {
-        let cut = prev_utf8_boundary(&header, DEFAULT_GLOBAL_SIGNAL_MAX_BYTES.saturating_sub(1));
+    if header.len() >= max_bytes {
+        let cut = prev_utf8_boundary(&header, max_bytes.saturating_sub(1));
         let mut out = header[..cut].to_string();
-        if out.len() < DEFAULT_GLOBAL_SIGNAL_MAX_BYTES {
+        if out.len() < max_bytes {
             out.push('\n');
         }
         return out;
@@ -254,11 +263,11 @@ pub fn render_global_signal_rollout(
         return header;
     }
 
-    if header.len() + body.len() < DEFAULT_GLOBAL_SIGNAL_MAX_BYTES {
+    if header.len() + body.len() < max_bytes {
         return format!("{header}{body}\n");
     }
 
-    let available = DEFAULT_GLOBAL_SIGNAL_MAX_BYTES - header.len();
+    let available = max_bytes - header.len();
     if available > GLOBAL_SIGNAL_TRUNCATION_NOTICE.len() + 4 {
         let body_budget = available - GLOBAL_SIGNAL_TRUNCATION_NOTICE.len();
         let cut = prev_utf8_boundary(body, body_budget);
@@ -762,12 +771,18 @@ mod tests {
         assert!(rendered.contains("[... truncated ...]"));
         assert!(!rendered.contains("MUST_NOT_APPEAR_FULL_PROJECT_SUMMARY"));
 
-        // Short signal with None repo_id fits intact.
+        // Short signal with None repo_id fits intact, and standalone global sessions allow up to 4 KB.
         rec.raw_memory = "Prefers concise diffs.".to_string();
         let short = render_global_signal_rollout(&rec, None);
         assert!(short.contains("source_repo_id: none"));
         assert!(short.contains("Prefers concise diffs."));
         assert!(!short.contains("truncated"));
+
+        rec.raw_memory = "d".repeat(3_000);
+        let standalone = render_global_signal_rollout(&rec, None);
+        assert!(standalone.len() > DEFAULT_GLOBAL_SIGNAL_MAX_BYTES);
+        assert!(standalone.len() <= DEFAULT_GLOBAL_STANDALONE_ROLLOUT_MAX_BYTES);
+        assert!(!standalone.contains("truncated"));
     }
 
     #[test]

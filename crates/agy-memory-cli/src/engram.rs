@@ -825,8 +825,6 @@ pub fn engram_save(bin: &Path, data_dir: &Path, up: &EngramUpsert) -> Result<()>
     }
     let mut cmd = Command::new(bin);
     cmd.arg("save")
-        .arg(&up.title)
-        .arg(&content)
         .arg("--type")
         .arg(&up.obs_type)
         .arg("--project")
@@ -836,6 +834,9 @@ pub fn engram_save(bin: &Path, data_dir: &Path, up: &EngramUpsert) -> Result<()>
     if let Some(scope) = &up.scope {
         cmd.arg("--scope").arg(scope);
     }
+    // End-of-flags `--` ensures titles or Markdown bullet content starting with `-`
+    // are never misparsed as CLI flags by `engram save`.
+    cmd.arg("--").arg(&up.title).arg(&content);
     let output = cmd
         .env("ENGRAM_DATA_DIR", data_dir)
         .env("ENGRAM_NO_UPDATE_CHECK", "1")
@@ -1294,7 +1295,7 @@ mod tests {
             topic_key: topic_key("proj__1234abcd", "x"),
         };
         engram_save(bin, &data, &up).unwrap();
-        up.content = "第二版 内容".into();
+        up.content = "- 第二版 Markdown 列表内容\n- 含连字符开头".into();
         engram_save(bin, &data, &up).unwrap();
         let conn = Connection::open(data.join("engram.db")).unwrap();
         let (n, content): (i64, String) = conn
@@ -1305,6 +1306,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1);
-        assert_eq!(content, "第二版 内容");
+        assert_eq!(content, "- 第二版 Markdown 列表内容\n- 含连字符开头");
     }
 }

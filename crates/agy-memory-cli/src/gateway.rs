@@ -30,9 +30,12 @@ use crate::config::{
 const HEALTH_TIMEOUT_SECS: u64 = 3;
 const MODELS_TIMEOUT_SECS: u64 = 10;
 const EXTRACT_TIMEOUT_SECS: u64 = 90;
-const EXTRACT_MAX_OUTPUT_TOKENS: u64 = 4_096;
+const EXTRACT_MAX_OUTPUT_TOKENS: u64 = 8_192;
+pub const EXTRACT_RETRY_MAX_OUTPUT_TOKENS: u64 = 12_288;
 pub const PHASE2_TIMEOUT_SECS: u64 = 180;
-pub const PHASE2_MAX_OUTPUT_TOKENS: u64 = 16_384;
+/// OpenAI `/v1/responses` counts reasoning tokens inside `max_output_tokens`; 32k leaves
+/// comfortable headroom for `reasoning.effort = medium` plus structured JSON patches.
+pub const PHASE2_MAX_OUTPUT_TOKENS: u64 = 32_768;
 pub const MAX_GATEWAY_RETRIES: usize = 3;
 const MAX_RETRY_AFTER_SECS: u64 = 10;
 const BASE_RETRY_BACKOFF_MS: u64 = 500;

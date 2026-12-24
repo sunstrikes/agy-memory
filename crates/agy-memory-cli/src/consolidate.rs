@@ -60,8 +60,8 @@ use crate::engram::{
     topic_key,
 };
 use crate::gateway::{
-    GatewayExtractRequest, GatewayTokenUsage, consolidate_phase2_scope_via_gateway,
-    extract_phase1_unit, probe_gateway,
+    EXTRACT_RETRY_MAX_OUTPUT_TOKENS, GatewayExtractRequest, GatewayTokenUsage,
+    consolidate_phase2_scope_via_gateway, extract_phase1_unit, probe_gateway,
 };
 use crate::repo_id::{hash8, read_git_branch, resolve_repo};
 use crate::sessions::{eligible_sessions, eligible_sessions_all_repos, load_index};
@@ -970,9 +970,16 @@ pub fn run_phase1(ctx: &Ctx, run_id: &str, concurrency_override: Option<usize>) 
         .unwrap_or(ctx.phase1.concurrency)
         .clamp(1, MAX_PHASE1_CONCURRENCY)
         .min(work_units.len());
+    struct Phase1UnitSlot {
+        result: Value,
+        report: Value,
+        usage: GatewayTokenUsage,
+        retries: usize,
+    }
+
     let next_idx = AtomicUsize::new(0);
-    let results_slots: Mutex<Vec<Option<(Value, Value, GatewayTokenUsage)>>> =
-        Mutex::new(vec![None; work_units.len()]);
+    let results_slots: Mutex<Vec<Option<Phase1UnitSlot>>> =
+        Mutex::new(std::iter::repeat_with(|| None).take(work_units.len()).collect());
 
     let started = Instant::now();
     std::thread::scope(|scope| {
@@ -985,22 +992,58 @@ pub fn run_phase1(ctx: &Ctx, run_id: &str, concurrency_override: Option<usize>) 
                     }
                     let unit = work_units[idx];
                     let Some(input_path) = unit.input_path.as_deref() else { continue };
-                    let (result_json, summary_json, usage) = match fs::read_to_string(input_path) {
+                    let (result_json, summary_json, usage, unit_retries) = match fs::read_to_string(input_path) {
                         Ok(user_input) => {
-                            let req = GatewayExtractRequest {
-                                endpoint: &probe.endpoint,
-                                protocol: &ctx.phase1.gateway_protocol,
-                                model: gateway_model,
-                                api_key_env,
-                                disable_thinking: ctx.phase1.disable_thinking,
-                                reasoning_effort: None,
-                                max_output_tokens: None,
-                                timeout_secs: None,
-                                system_prompt: &system_prompt,
-                                user_input: &user_input,
-                            };
-                            match extract_phase1_unit(&req) {
-                                Ok(outcome) if outcome.output.is_empty() => (
+                            let mut attempt_input = user_input;
+                            let mut attempt_max_tokens: Option<u64> = None;
+                            let mut retries = 0usize;
+                            let mut final_res = None;
+                            let mut last_err = String::new();
+                            for attempt in 0..=1 {
+                                let req = GatewayExtractRequest {
+                                    endpoint: &probe.endpoint,
+                                    protocol: &ctx.phase1.gateway_protocol,
+                                    model: gateway_model,
+                                    api_key_env,
+                                    disable_thinking: ctx.phase1.disable_thinking,
+                                    reasoning_effort: None,
+                                    max_output_tokens: attempt_max_tokens,
+                                    timeout_secs: None,
+                                    system_prompt: &system_prompt,
+                                    user_input: &attempt_input,
+                                };
+                                match extract_phase1_unit(&req) {
+                                    Ok(outcome) => {
+                                        final_res = Some(outcome);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        let msg = format!("{err:#}");
+                                        let is_trunc = msg.contains("truncated")
+                                            || msg.contains("max_tokens")
+                                            || msg.contains("incomplete");
+                                        let is_parse = msg.contains("invalid Phase 1 JSON");
+                                        last_err = msg;
+                                        if attempt == 0 && (is_trunc || is_parse) {
+                                            retries += 1;
+                                            if is_trunc {
+                                                attempt_max_tokens = Some(EXTRACT_RETRY_MAX_OUTPUT_TOKENS);
+                                                attempt_input.push_str(
+                                                    "\n\n### RETRY FEEDBACK\nPrevious output was truncated at the token limit. Return ONE compact valid JSON object with keys `rollout_slug`, `rollout_summary`, `raw_memory`, `global_raw_memory` (preserve exact metrics/SHAs/paths, omit verbose prose/log dumps).\n",
+                                                );
+                                            } else {
+                                                attempt_input.push_str(&format!(
+                                                    "\n\n### RETRY FEEDBACK\nPrevious response failed JSON parsing ({last_err}). Return STRICT JSON ONLY (no markdown fences, no duplicate keys) with exactly the 4 string keys: `rollout_slug`, `rollout_summary`, `raw_memory`, `global_raw_memory`.\n"
+                                                ));
+                                            }
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            match final_res {
+                                Some(outcome) if outcome.output.is_empty() => (
                                     json!({
                                         "conversation_id": unit.conversation_id,
                                         "status": "noop",
@@ -1013,11 +1056,13 @@ pub fn run_phase1(ctx: &Ctx, run_id: &str, concurrency_override: Option<usize>) 
                                         "conversation_id": unit.conversation_id,
                                         "status": "noop",
                                         "duration_ms": outcome.duration_ms,
+                                        "retries": retries,
                                         "usage": outcome.usage,
                                     }),
                                     outcome.usage,
+                                    retries,
                                 ),
-                                Ok(outcome) => (
+                                Some(outcome) => (
                                     json!({
                                         "conversation_id": unit.conversation_id,
                                         "status": "ok",
@@ -1030,26 +1075,27 @@ pub fn run_phase1(ctx: &Ctx, run_id: &str, concurrency_override: Option<usize>) 
                                         "conversation_id": unit.conversation_id,
                                         "status": "ok",
                                         "duration_ms": outcome.duration_ms,
+                                        "retries": retries,
                                         "usage": outcome.usage,
                                     }),
                                     outcome.usage,
+                                    retries,
                                 ),
-                                Err(err) => {
-                                    let msg = format!("{err:#}");
-                                    (
-                                        json!({
-                                            "conversation_id": unit.conversation_id,
-                                            "status": "failed",
-                                            "error": msg,
-                                        }),
-                                        json!({
-                                            "conversation_id": unit.conversation_id,
-                                            "status": "failed",
-                                            "error": msg,
-                                        }),
-                                        GatewayTokenUsage::default(),
-                                    )
-                                }
+                                None => (
+                                    json!({
+                                        "conversation_id": unit.conversation_id,
+                                        "status": "failed",
+                                        "error": last_err,
+                                    }),
+                                    json!({
+                                        "conversation_id": unit.conversation_id,
+                                        "status": "failed",
+                                        "retries": retries,
+                                        "error": last_err,
+                                    }),
+                                    GatewayTokenUsage::default(),
+                                    retries,
+                                ),
                             }
                         }
                         Err(err) => {
@@ -1066,11 +1112,17 @@ pub fn run_phase1(ctx: &Ctx, run_id: &str, concurrency_override: Option<usize>) 
                                     "error": msg,
                                 }),
                                 GatewayTokenUsage::default(),
+                                0,
                             )
                         }
                     };
                     if let Ok(mut guard) = results_slots.lock() {
-                        guard[idx] = Some((result_json, summary_json, usage));
+                        guard[idx] = Some(Phase1UnitSlot {
+                            result: result_json,
+                            report: summary_json,
+                            usage,
+                            retries: unit_retries,
+                        });
                     }
                 }
             });
@@ -1083,15 +1135,22 @@ pub fn run_phase1(ctx: &Ctx, run_id: &str, concurrency_override: Option<usize>) 
     let mut extracted = 0usize;
     let mut noop = 0usize;
     let mut failed = 0usize;
+    let mut retries_used = 0usize;
 
     let slots = results_slots.into_inner().unwrap_or_default();
     for slot in slots.into_iter().flatten() {
-        let (res, rep, u) = slot;
+        let Phase1UnitSlot {
+            result: res,
+            report: rep,
+            usage: u,
+            retries: r,
+        } = slot;
         match res.get("status").and_then(Value::as_str) {
             Some("ok") => extracted += 1,
             Some("noop") => noop += 1,
             _ => failed += 1,
         }
+        retries_used = retries_used.saturating_add(r);
         total_usage.input_tokens = total_usage.input_tokens.saturating_add(u.input_tokens);
         total_usage.cached_tokens = total_usage.cached_tokens.saturating_add(u.cached_tokens);
         total_usage.output_tokens = total_usage.output_tokens.saturating_add(u.output_tokens);
@@ -1133,6 +1192,7 @@ pub fn run_phase1(ctx: &Ctx, run_id: &str, concurrency_override: Option<usize>) 
         "extracted": extracted,
         "noop": noop,
         "failed": failed,
+        "retries_used": retries_used,
         "duration_ms": started.elapsed().as_millis() as u64,
         "usage": total_usage,
         "units": unit_reports,
@@ -1533,15 +1593,15 @@ pub fn apply_phase1(ctx: &Ctx, run_id: &str, input: &Path) -> Result<Value> {
                 }
             }
             None => {
-                let mut raw = [out.raw_memory.trim(), global_extra.trim()]
-                    .iter()
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                if raw.trim().is_empty() {
-                    raw = out.rollout_summary.trim().to_string();
+                // Standalone global session (no project repo): preserve `rollout_summary`
+                // (e.g. host/SSH troubleshooting clues) and merge any extra global/raw signals.
+                let mut parts: Vec<&str> = Vec::new();
+                for candidate in [out.rollout_summary.trim(), global_extra.trim(), out.raw_memory.trim()] {
+                    if !candidate.is_empty() && !parts.iter().any(|p| p.contains(candidate)) {
+                        parts.push(candidate);
+                    }
                 }
+                let raw = parts.join("\n\n");
                 db.upsert_stage1(&Stage1Row {
                     scope: GLOBAL_SCOPE_ID.into(),
                     raw_memory: raw,
@@ -1977,15 +2037,22 @@ fn phase2_scoped_system_prompt(
 ) -> String {
     format!(
         "You are a Phase 2 memory consolidation engine updating ONLY scope `{scope_label}`.\n\
-         Return STRICT JSON matching the ScopedPhase2Output schema:\n\
+         Return STRICT JSON matching the ScopedPhase2Output schema (no markdown fences, no extra prose):\n\
          - `memory_summary`: string starting with exact line `v1`, containing all 4 headings:\n\
            `## User Profile`, `## User preferences`, `## General Tips`, `## What's in Memory`.\n\
            Hard cap: <= {max_tokens} tokens AND <= {max_chars} chars.\n\
-         - `memory_patches`: array of patch ops (`upsert_group`, `remove_group`, `replace_block`) applied sequentially to existing `MEMORY.md`.\n\
+         - `memory_patches`: array of patch objects applied sequentially to existing `MEMORY.md`. Every item MUST match ONE of these exact JSON shapes:\n\
+           1. `{{\"op\":\"upsert_group\",\"heading\":\"<concrete topic>\",\"body\":\"<markdown body WITHOUT the leading # Task Group line>\"}}`\n\
+           2. `{{\"op\":\"remove_group\",\"heading\":\"<concrete topic>\"}}`\n\
+           3. `{{\"op\":\"replace_block\",\"target\":\"<exact unique substring>\",\"replacement\":\"<new text>\"}}`\n\
          - `memory_full_replacement`: string or null. Use ONLY on INIT (when `MEMORY.md` is missing/empty) or to compact an oversized `MEMORY.md` (NEVER when Selective Context is shown).\n\
          - `no_changes`: boolean. Must be `false` when the scope has diff changes or missing/invalid handbooks.\n\
          - `superseded_topics`: array of obsolete Engram `topic_key` strings (or `[]`) when new evidence implicitly invalidates an older workaround/decision filed under a different `topic_key`.\n\
-         Hard caps for `MEMORY.md`: non-empty AND <= {max_memory_bytes} UTF-8 bytes.\n\
+         `MEMORY.md` Structure & Hard Caps (Strict):\n\
+         - Non-empty AND <= {max_memory_bytes} UTF-8 bytes.\n\
+         - ALWAYS organize `MEMORY.md` top-level topics using exact `# Task Group: <concrete topic>` headings (both in INIT `memory_full_replacement` and via `upsert_group`), so future updates can use Selective Context and in-place group upserts.\n\
+         - Put key verified metrics, commit SHAs, and conclusions near the top of each `# Task Group:` section.\n\
+         - In multi-repo umbrella workspaces (e.g. `feed-model` containing `pyflux3`, `sparse-embedding`, `feedrank-models`), explicitly name the concrete sub-repo in `# Task Group:` headings, commit/test bullets, and `## What's in Memory` lines (e.g. `- feed-model (pyflux3): ...`).\n\
          Rules:\n\
          - When `Existing MEMORY.md` uses Selective Context, untouched task groups not expanded are preserved verbatim on disk; emit `upsert_group`/`remove_group` only for changed groups.\n\
          - Cite ONLY rollout filenames listed under Valid `rollout_summaries/` files (format `rollout_summaries/<filename>.md`).\n\
@@ -2034,6 +2101,11 @@ pub fn run_phase2(ctx: &Ctx, run_id: &str) -> Result<Value> {
         ctx.phase2.gateway_model.trim()
     } else {
         ctx.phase1.gateway_model.trim()
+    };
+    let phase2_protocol = if !ctx.phase2.gateway_protocol.trim().is_empty() {
+        ctx.phase2.gateway_protocol.trim()
+    } else {
+        ctx.phase1.gateway_protocol.trim()
     };
     if gateway_url.is_empty() {
         return fallback_or_err("phase1.gateway_url is empty".to_string());
@@ -2222,9 +2294,10 @@ pub fn run_phase2(ctx: &Ctx, run_id: &str) -> Result<Value> {
 
         let mut succeeded = false;
         let mut last_error = String::new();
-        for attempt in 0..=1 {
+        let mut truncated_once = false;
+        for attempt in 0..=2 {
             // Attempt 0 uses Selective Context when eligible to slash input tokens;
-            // Attempt 1 automatically falls back to full `MEMORY.md` for rock-solid recovery.
+            // Attempt 1..=2 automatically fall back to full `MEMORY.md` for rock-solid recovery.
             let used_selective = attempt == 0 && selective_mem.selective;
             let prompt_for_attempt = if attempt == 0 {
                 selective_prompt.clone()
@@ -2232,13 +2305,18 @@ pub fn run_phase2(ctx: &Ctx, run_id: &str) -> Result<Value> {
                 retries_used += 1;
                 format!("{full_prompt}\n\n### RETRY FEEDBACK (fix ALL errors below)\n{last_error}\n")
             };
+            let effort_for_attempt = if truncated_once {
+                "low"
+            } else {
+                ctx.phase2.reasoning_effort.as_str()
+            };
             let req = GatewayExtractRequest {
                 endpoint: &probe.endpoint,
-                protocol: &ctx.phase1.gateway_protocol,
+                protocol: phase2_protocol,
                 model: gateway_model,
                 api_key_env,
                 disable_thinking: ctx.phase2.disable_thinking,
-                reasoning_effort: Some(ctx.phase2.reasoning_effort.as_str()),
+                reasoning_effort: Some(effort_for_attempt),
                 max_output_tokens: None,
                 timeout_secs: None,
                 system_prompt: &sys_prompt,
@@ -2248,10 +2326,29 @@ pub fn run_phase2(ctx: &Ctx, run_id: &str) -> Result<Value> {
                 Ok(o) => o,
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    // Do not retry truncation/HTTP transport failures blindly; gateway already retried transient HTTP errors.
                     let is_parse_err = msg.contains("invalid Phase 2 JSON");
-                    if attempt == 0 && is_parse_err {
-                        last_error = format!("Previous response failed JSON parsing: {msg}");
+                    let is_trunc_err = msg.contains("truncated")
+                        || msg.contains("max_output_tokens")
+                        || msg.contains("max_tokens")
+                        || msg.contains("incomplete");
+                    if attempt < 2 && is_parse_err {
+                        last_error = format!(
+                            "Previous response failed JSON parsing: {msg}\n\
+                             Ensure `memory_patches` items strictly use: \
+                             `{{\"op\":\"upsert_group\",\"heading\":\"...\",\"body\":\"...\"}}`, \
+                             `{{\"op\":\"remove_group\",\"heading\":\"...\"}}`, or \
+                             `{{\"op\":\"replace_block\",\"target\":\"...\",\"replacement\":\"...\"}}`."
+                        );
+                        continue;
+                    }
+                    if attempt == 0 && is_trunc_err && !truncated_once {
+                        // Reasoning models on `/v1/responses` can exhaust `max_output_tokens`
+                        // inside thinking; retry once with `reasoning.effort = "low"` and
+                        // concise targeted patches before failing closed.
+                        truncated_once = true;
+                        last_error = format!(
+                            "Previous response hit output token limit ({msg}). Keep reasoning brief and emit minimal targeted `memory_patches` (avoid rewriting unchanged groups)."
+                        );
                         continue;
                     }
                     restore_snapshots(&paths, &snapshots);
@@ -2363,6 +2460,7 @@ pub fn run_phase2(ctx: &Ctx, run_id: &str) -> Result<Value> {
         "executed": true,
         "valid": true,
         "model": gateway_model,
+        "protocol": phase2_protocol,
         "reasoning_effort": ctx.phase2.reasoning_effort,
         "disable_thinking": ctx.phase2.disable_thinking,
         "scopes_updated": scopes_updated,
@@ -2696,6 +2794,30 @@ pub fn fail(ctx: &Ctx, run_id: &str, reason: &str) -> Result<Value> {
     }))
 }
 
+/// Reorders a rendered rollout file so substantive summary text appears first in Engram
+/// search previews (~250 chars) instead of being buried under `thread_id`/`rollout_path` headers.
+fn format_engram_rollout_content(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let Some((head, body)) = normalized.split_once("\n\n") else {
+        return raw.trim().to_string();
+    };
+    let head_trimmed = head.trim();
+    let body_trimmed = body.trim();
+    if body_trimmed.is_empty() || head_trimmed.is_empty() {
+        return raw.trim().to_string();
+    }
+    let is_meta_header = head_trimmed.lines().all(|line| {
+        matches!(
+            line.split_once(':').map(|(k, _)| k.trim()),
+            Some("thread_id" | "updated_at" | "rollout_path" | "source_repo_id" | "cwd" | "git_branch")
+        )
+    });
+    if !is_meta_header {
+        return raw.trim().to_string();
+    }
+    format!("{body_trimmed}\n\n---\n{head_trimmed}")
+}
+
 fn sync_engram(ctx: &Ctx, manifest: &Manifest, applied: &Applied) -> (i64, Vec<String>) {
     let Some(bin) = ctx.engram_bin() else {
         return (0, vec!["engram binary not found; skipped Engram sync".into()]);
@@ -2723,12 +2845,19 @@ fn sync_engram(ctx: &Ctx, manifest: &Manifest, applied: &Applied) -> (i64, Vec<S
         let path = paths.root().join(&r.rel_path);
         let Ok(content) = fs::read_to_string(&path) else { continue };
         if r.scope == GLOBAL_SCOPE_ID {
-            // Only push lightweight <= 2 KB global signals when their body (after header) is non-empty.
+            // Only push lightweight <= 2 KB cross-project signals (or <= 4 KB standalone global
+            // sessions with `source_repo_id: none`) when their body (after header) is non-empty.
             // Never push duplicate full project rollouts under consolidated/global/.
             let has_body = content
                 .split_once("\n\n")
                 .is_some_and(|(_, body)| !body.trim().is_empty());
-            if !has_body || content.len() > codex_memory_core::storage::DEFAULT_GLOBAL_SIGNAL_MAX_BYTES {
+            let is_standalone_global = content.lines().take(6).any(|l| l.trim() == "source_repo_id: none");
+            let cap = if is_standalone_global {
+                codex_memory_core::storage::DEFAULT_GLOBAL_STANDALONE_ROLLOUT_MAX_BYTES
+            } else {
+                codex_memory_core::storage::DEFAULT_GLOBAL_SIGNAL_MAX_BYTES
+            };
+            if !has_body || content.len() > cap {
                 continue;
             }
         }
@@ -2736,7 +2865,7 @@ fn sync_engram(ctx: &Ctx, manifest: &Manifest, applied: &Applied) -> (i64, Vec<S
         let (project, scope) = project_for(&r.scope);
         upserts.push(EngramUpsert {
             title: format!("Consolidated session: {}", r.slug.clone().unwrap_or_else(|| stem.clone())),
-            content: redact_text(&content),
+            content: redact_text(&format_engram_rollout_content(&content)),
             obs_type: "summary".into(),
             project,
             scope,
@@ -2991,6 +3120,27 @@ mod tests {
         assert!(inv.contains("2026-12-23_a.md"), "{inv}");
         assert!(inv.contains("projects/demo__12345678/memory_summary.md`: missing"), "{inv}");
         assert!(inv.contains("2026-12-23_b.md"), "{inv}");
+    }
+
+    #[test]
+    fn format_engram_rollout_content_moves_metadata_header_to_footer() {
+        let raw = "thread_id: abc-123\nupdated_at: 2026-12-24T00:00:00Z\nrollout_path: /tmp/t.jsonl\ncwd: /repo\n\n# UI Perf\n- script 313,602 B -> 91,868 B\n";
+        let formatted = format_engram_rollout_content(raw);
+        assert!(formatted.starts_with("# UI Perf\n- script 313,602 B -> 91,868 B"), "{formatted}");
+        assert!(formatted.ends_with("---\nthread_id: abc-123\nupdated_at: 2026-12-24T00:00:00Z\nrollout_path: /tmp/t.jsonl\ncwd: /repo"), "{formatted}");
+
+        // Non-metadata content is returned intact.
+        let plain = "# Heading\n\nBody paragraph\n";
+        assert_eq!(format_engram_rollout_content(plain), plain.trim());
+    }
+
+    #[test]
+    fn phase2_scoped_system_prompt_specifies_patch_ops_and_task_groups() {
+        let p = phase2_scoped_system_prompt("projects/feed-model__3840399e", 600, 3000, 16384);
+        assert!(p.contains("\"op\":\"upsert_group\",\"heading\""), "{p}");
+        assert!(p.contains("\"op\":\"remove_group\",\"heading\""), "{p}");
+        assert!(p.contains("\"op\":\"replace_block\",\"target\""), "{p}");
+        assert!(p.contains("# Task Group:"), "{p}");
     }
 
     #[test]

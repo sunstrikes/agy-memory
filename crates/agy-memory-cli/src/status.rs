@@ -106,6 +106,11 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
     } else {
         ctx.phase1.gateway_model.trim()
     };
+    let effective_p2_protocol = if !ctx.phase2.gateway_protocol.trim().is_empty() {
+        ctx.phase2.gateway_protocol.trim()
+    } else {
+        ctx.phase1.gateway_protocol.trim()
+    };
 
     Ok(json!({
         "repo": repo,
@@ -169,6 +174,8 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
         "phase2": {
             "gateway_model": ctx.phase2.gateway_model,
             "effective_gateway_model": effective_p2_model,
+            "gateway_protocol": ctx.phase2.gateway_protocol,
+            "effective_gateway_protocol": effective_p2_protocol,
             "disable_thinking": ctx.phase2.disable_thinking,
             "reasoning_effort": ctx.phase2.reasoning_effort,
         },
