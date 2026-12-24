@@ -350,19 +350,26 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
 }
 
 fn spawn_background_auto_consolidate(cwd: Option<&Path>, current_conv: Option<&str>) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["consolidate", "auto"]);
-    if let Some(dir) = cwd {
-        cmd.arg("--cwd").arg(dir);
+    #[cfg(test)]
+    {
+        let _ = (cwd, current_conv);
     }
-    if let Some(conv) = current_conv {
-        cmd.args(["--current-conversation", conv]);
+    #[cfg(not(test))]
+    {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["consolidate", "auto"]);
+        if let Some(dir) = cwd {
+            cmd.arg("--cwd").arg(dir);
+        }
+        if let Some(conv) = current_conv {
+            cmd.args(["--current-conversation", conv]);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = cmd.spawn();
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let _ = cmd.spawn();
 }
 
 fn spawn_background_update() {
@@ -1099,5 +1106,48 @@ mod tests {
         let p_key = format!("file:projects/{}/memory_summary.md", repo.repo_id);
         let p = db.usage(&p_key).unwrap().unwrap();
         assert_eq!(p.usage_count, 2);
+    }
+
+    #[test]
+    fn session_start_gateway_mode_uses_global_backlog_cooldown_and_omits_auto_tag() {
+        let tmp = TempDir::new().unwrap();
+        let mut c = ctx(&tmp);
+        c.phase1.backend = BACKEND_GATEWAY.to_string();
+        c.auto_consolidate.min_sessions = 3;
+        // Seed 3 sessions in repo-a and 1 current session in repo-b.
+        seed_sessions(&c, 3, "/nonexistent/repo-a");
+        let app_dir = c.brain_dirs[0].parent().unwrap();
+        let conn = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+        let cur_dir = c.brain_dirs[0].join("cur-b/.system_generated/logs");
+        fs::create_dir_all(&cur_dir).unwrap();
+        fs::write(cur_dir.join("transcript.jsonl"), "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n").unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('cur-b', 'cur-b', '[\"file:///nonexistent/repo-b\"]', '', 'IDLE', 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut later = c.clone();
+        later.now = c.now + chrono::Duration::seconds(600);
+        fs::create_dir_all(later.global_dir()).unwrap();
+        fs::write(later.global_dir().join("memory_summary.md"), "v1\n- Global pref\n").unwrap();
+
+        let input = json!({"cwd": "/nonexistent/repo-b", "conversationId": "cur-b"}).to_string();
+        let v: Value = serde_json::from_str(&run_hook_on_input(HookKind::SessionStart, &input, &later)).unwrap();
+        let msg = v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+        assert!(msg.contains("## Global memory summary"), "{msg}");
+        assert!(!msg.contains("<auto-consolidate-due>"), "gateway mode must not inject subagent trigger: {msg}");
+
+        let db = StateDb::open_readonly(&later.state_db_path()).unwrap().unwrap();
+        assert!(
+            db.get_meta(&StateDb::auto_trigger_meta_key(None)).unwrap().is_some(),
+            "gateway mode must record global cooldown key"
+        );
+        let repo_b = resolve_repo(Path::new("/nonexistent/repo-b"));
+        assert!(
+            db.get_meta(&StateDb::auto_trigger_meta_key(Some(&repo_b.repo_id))).unwrap().is_none(),
+            "gateway mode should not record repo-scoped cooldown key"
+        );
     }
 }

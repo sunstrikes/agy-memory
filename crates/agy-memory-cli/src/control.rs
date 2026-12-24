@@ -43,7 +43,7 @@ pub struct ForgetReport {
 pub fn validate_scope(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || trimmed == "."
+        || trimmed.starts_with('.')
         || trimmed == ".."
         || trimmed.contains('/')
         || trimmed.contains('\\')
@@ -249,7 +249,8 @@ fn execute_forget(
         return Ok(report);
     }
 
-    if let Ok(db) = StateDb::open_resilient(&ctx.state_db_path()) {
+    if !stage1.is_empty() || !sessions.is_empty() {
+        let db = StateDb::open_resilient(&ctx.state_db_path())?;
         for (conv_id, scope) in &stage1 {
             db.delete_stage1(conv_id, scope)?;
             report.deleted_stage1 += 1;

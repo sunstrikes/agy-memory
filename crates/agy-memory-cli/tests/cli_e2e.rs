@@ -167,7 +167,7 @@ fn rich_session() -> Vec<Value> {
         planner("Decision: use rusqlite bundled to avoid system sqlite. 决定使用 bundled SQLite。"),
         json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "exit_code": 0,
                "created_at": "2026-12-20T08:00:07Z",
-               "content": "Created At: x\nCompleted At: y\nCommand output:\nOK_TOOL_EVIDENCE_MARKER 42 tests passed\n"}),
+               "content": "Created At: x\nCompleted At: y\nCommand output:\nOn branch main\nOK_TOOL_EVIDENCE_MARKER 42 tests passed\n"}),
         tool_error(),
         planner("Fixed by installing build-essential; tests pass."),
     ]

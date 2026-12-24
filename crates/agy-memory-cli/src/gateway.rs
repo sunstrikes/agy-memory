@@ -447,30 +447,7 @@ fn call_gateway_raw(
             parse_anthropic_messages_response(&resp)
         }
         PROTOCOL_OPENAI_RESPONSES => {
-            let mut body = json!({
-                "model": model,
-                "max_output_tokens": max_output_tokens,
-                "instructions": req.system_prompt,
-                "input": [{ "role": "user", "content": req.user_input }],
-                "stream": true,
-                "text": {
-                    "format": {
-                        "type": "json_schema",
-                        "name": schema_name,
-                        "strict": true,
-                        "schema": schema
-                    }
-                }
-            });
-            if let Some(effort) = req.reasoning_effort.and_then(normalize_reasoning_effort)
-                && let Some(obj) = body.as_object_mut()
-            {
-                obj.insert("reasoning".to_string(), json!({ "effort": effort }));
-            } else if req.disable_thinking
-                && let Some(obj) = body.as_object_mut()
-            {
-                obj.insert("reasoning".to_string(), json!({ "effort": "low" }));
-            }
+            let body = build_openai_responses_body(model, max_output_tokens, req, schema_name, schema);
             let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
             if !api_key.is_empty() {
                 headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
@@ -516,6 +493,38 @@ fn call_gateway_raw(
         }
         _ => bail!("unsupported protocol: {protocol}"),
     }
+}
+
+fn build_openai_responses_body(
+    model: &str,
+    max_output_tokens: u64,
+    req: &GatewayExtractRequest<'_>,
+    schema_name: &str,
+    schema: Value,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "max_output_tokens": max_output_tokens,
+        "instructions": req.system_prompt,
+        "input": [{ "role": "user", "content": req.user_input }],
+        "stream": true,
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": schema_name,
+                "strict": true,
+                "schema": schema
+            }
+        }
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if req.disable_thinking {
+            obj.insert("reasoning".to_string(), json!({ "effort": "low" }));
+        } else if let Some(effort) = req.reasoning_effort.and_then(normalize_reasoning_effort) {
+            obj.insert("reasoning".to_string(), json!({ "effort": effort }));
+        }
+    }
+    body
 }
 
 fn ensure_http_ok(label: &str, code: u16, body: &str) -> Result<()> {
@@ -1030,5 +1039,29 @@ mod tests {
         let content = fs::read_to_string(&cfg.0).unwrap();
         assert_eq!(content.lines().count(), 1);
         assert!(content.contains("X-TestInjected: ab\\\"c"), "{content}");
+    }
+
+    #[test]
+    fn openai_responses_disable_thinking_overrides_reasoning_effort() {
+        let base_req = |disable_thinking: bool, reasoning_effort: Option<&'static str>| GatewayExtractRequest {
+            endpoint: "http://127.0.0.1:8241",
+            protocol: PROTOCOL_OPENAI_RESPONSES,
+            model: "mock-model",
+            api_key_env: None,
+            disable_thinking,
+            reasoning_effort,
+            max_output_tokens: None,
+            timeout_secs: None,
+            system_prompt: "sys",
+            user_input: "usr",
+        };
+        let b_dis = build_openai_responses_body("mock-model", 1024, &base_req(true, Some("high")), "s", json!({}));
+        assert_eq!(b_dis["reasoning"]["effort"], "low");
+
+        let b_med = build_openai_responses_body("mock-model", 1024, &base_req(false, Some("medium")), "s", json!({}));
+        assert_eq!(b_med["reasoning"]["effort"], "medium");
+
+        let b_none = build_openai_responses_body("mock-model", 1024, &base_req(false, None), "s", json!({}));
+        assert!(b_none.get("reasoning").is_none());
     }
 }

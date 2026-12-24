@@ -60,7 +60,7 @@ use crate::gateway::{
     GatewayExtractRequest, GatewayTokenUsage, consolidate_phase2_scope_via_gateway,
     extract_phase1_unit, probe_gateway,
 };
-use crate::repo_id::{find_git_root, hash8, read_git_branch, resolve_repo};
+use crate::repo_id::{hash8, read_git_branch, resolve_repo};
 use crate::sessions::{eligible_sessions, eligible_sessions_all_repos, load_index};
 use crate::state_db::{SessionRow, Stage1Row, StateDb, now_rfc3339, parse_utc_timestamp, status};
 use crate::transcript::{
@@ -511,11 +511,7 @@ pub fn prepare(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
                 continue;
             }
         };
-        let unit_branch = cand
-            .workspace
-            .as_deref()
-            .and_then(find_git_root)
-            .and_then(|root| read_git_branch(&root));
+        let unit_branch = parsed.git_branch.clone();
         let mut unit = ManifestUnit {
             conversation_id: cand.file.conversation_id.clone(),
             kind: UnitKind::Session,
@@ -966,6 +962,7 @@ pub fn run_phase1(ctx: &Ctx, run_id: &str, concurrency_override: Option<usize>) 
     let results_slots: Mutex<Vec<Option<(Value, Value, GatewayTokenUsage)>>> =
         Mutex::new(vec![None; work_units.len()]);
 
+    let started = Instant::now();
     std::thread::scope(|scope| {
         for _ in 0..concurrency {
             scope.spawn(|| {
@@ -1090,7 +1087,8 @@ pub fn run_phase1(ctx: &Ctx, run_id: &str, concurrency_override: Option<usize>) 
         unit_reports.push(rep);
     }
 
-    assert_lease_owner(&db, run_id, ctx.now)?;
+    let p1_now = ctx.now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+    assert_lease_owner(&db, run_id, p1_now)?;
 
     if extracted + noop == 0 && failed > 0 && ctx.phase1.fallback_to_native {
         let restaged = restage_for_native_limits(ctx, &mut manifest)?;
@@ -1994,7 +1992,7 @@ pub fn run_phase2(ctx: &Ctx, run_id: &str) -> Result<Value> {
 
     let manifest = load_manifest(ctx, run_id)?;
     let staging = staging_dir(ctx, run_id)?;
-    let applied: Applied = serde_json::from_str(
+    let mut applied: Applied = serde_json::from_str(
         &fs::read_to_string(staging.join("applied.json"))
             .with_context(|| format!("run {run_id}: apply-phase1 has not been run yet"))?,
     )?;
@@ -2068,7 +2066,13 @@ pub fn run_phase2(ctx: &Ctx, run_id: &str) -> Result<Value> {
     if notes_changed {
         dirty_scopes.insert(GLOBAL_SCOPE_ID.to_string());
         if !manifest.repo_id.trim().is_empty() {
-            dirty_scopes.insert(manifest.repo_id.clone());
+            let repo_dir = paths.project_dir(&manifest.repo_id);
+            let repo_has_memory = repo_dir.join("MEMORY.md").is_file()
+                || repo_dir.join("memory_summary.md").is_file()
+                || dir_has_md_files(&repo_dir.join("rollout_summaries"));
+            if repo_has_memory {
+                dirty_scopes.insert(manifest.repo_id.clone());
+            }
         }
     }
     for orphan in &manifest.orphan_scopes {
@@ -2093,10 +2097,16 @@ pub fn run_phase2(ctx: &Ctx, run_id: &str) -> Result<Value> {
     }
 
     let mut all_scopes = applied.scopes.clone();
+    let mut scopes_expanded = false;
     for s in &dirty_scopes {
         if !all_scopes.contains(s) {
             all_scopes.push(s.clone());
+            scopes_expanded = true;
         }
+    }
+    if scopes_expanded {
+        applied.scopes = all_scopes.clone();
+        write_json(&staging.join("applied.json"), &applied)?;
     }
 
     if dirty_scopes.is_empty()
@@ -2126,7 +2136,8 @@ pub fn run_phase2(ctx: &Ctx, run_id: &str) -> Result<Value> {
     let mut retries_used = 0usize;
 
     for scope_id in &dirty_scopes {
-        if let Err(err) = assert_lease_owner(&db, run_id, ctx.now) {
+        let heartbeat_now = ctx.now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+        if let Err(err) = assert_lease_owner(&db, run_id, heartbeat_now) {
             restore_snapshots(&paths, &snapshots);
             return Err(err);
         }
@@ -2353,6 +2364,17 @@ pub fn consolidate_auto(
             "reason": format!("configured phase1.gateway_model `{p1_model}` not found on gateway"),
         }));
     }
+    let effective_p2_model = if !ctx.phase2.gateway_model.trim().is_empty() {
+        ctx.phase2.gateway_model.trim()
+    } else {
+        p1_model
+    };
+    if !probe.models.is_empty() && !probe.models.iter().any(|m| m.id == effective_p2_model) {
+        return Ok(json!({
+            "status": "skipped",
+            "reason": format!("configured phase2 gateway model `{effective_p2_model}` not found on gateway"),
+        }));
+    }
 
     // Fast active-lease check before calling prepare.
     if let Ok(Some(db)) = StateDb::open_readonly(&ctx.state_db_path())
@@ -2393,6 +2415,13 @@ pub fn consolidate_auto(
             .ok_or_else(|| anyhow!("prepare returned no phase1_results_path"))?,
     );
 
+    let auto_started = Instant::now();
+    let heartbeat_step = |step: &str| -> Result<()> {
+        let db = StateDb::open_resilient(&ctx.state_db_path())?;
+        let now = ctx.now + chrono::Duration::from_std(auto_started.elapsed()).unwrap_or_default();
+        assert_lease_owner(&db, &run_id, now)
+            .with_context(|| format!("lease lost before {step}"))
+    };
     let pipeline = (|| -> Result<Value> {
         let p1 = run_phase1(ctx, &run_id, None)?;
         if p1["executed"].as_bool() != Some(true) {
@@ -2401,6 +2430,7 @@ pub fn consolidate_auto(
                 p1["reason"].as_str().unwrap_or("fallback required")
             );
         }
+        heartbeat_step("apply-phase1")?;
         let app = apply_phase1(ctx, &run_id, &results_path)?;
         if app["status"].as_str() == Some("failed") {
             return Ok(json!({
@@ -2418,6 +2448,7 @@ pub fn consolidate_auto(
                 "applied": app,
             }));
         }
+        heartbeat_step("run-phase2")?;
         let p2 = run_phase2(ctx, &run_id)?;
         if p2["executed"].as_bool() != Some(true) || p2["valid"].as_bool() != Some(true) {
             bail!(
@@ -2425,6 +2456,7 @@ pub fn consolidate_auto(
                 p2["reason"].as_str().unwrap_or("invalid output")
             );
         }
+        heartbeat_step("finalize")?;
         let fin = finalize(ctx, &run_id, false)?;
         Ok(json!({
             "status": "finished",
