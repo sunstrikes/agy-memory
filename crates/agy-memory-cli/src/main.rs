@@ -1,15 +1,17 @@
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agy_memory_cli::config::Ctx;
 use agy_memory_cli::consolidate::{self, PrepareOpts};
+use agy_memory_cli::control;
 use agy_memory_cli::gateway;
 use agy_memory_cli::hooks::{HookKind, run_hook_stdio};
 use agy_memory_cli::mcp_ui;
 use agy_memory_cli::repo_id::resolve_repo;
 use agy_memory_cli::status;
 use agy_memory_cli::updater;
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -52,6 +54,41 @@ enum Command {
     },
     /// Run the MCP App stdio server (memory dashboard UI + app-only tools).
     McpUi,
+    /// Manage authoritative user ad-hoc notes under `extensions/ad_hoc/notes/`.
+    Note {
+        #[command(subcommand)]
+        action: NoteAction,
+    },
+    /// Forget memory artifacts by session ID, topic key prefix, or keyword query.
+    #[command(group(
+        ArgGroup::new("forget_target")
+            .required(true)
+            .multiple(false)
+            .args(["session", "topic", "query"])
+    ))]
+    Forget {
+        /// Conversation/session ID to forget.
+        #[arg(long)]
+        session: Option<String>,
+        /// Topic key or prefix to forget (e.g. `consolidated/global/...`).
+        #[arg(long)]
+        topic: Option<String>,
+        /// Keyword query to match across Engram, stage1, and rollouts.
+        #[arg(long)]
+        query: Option<String>,
+        /// Preview matches without modifying files, state.db, or Engram.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Wipe a scope (`global`, `<repo_id>`, or `all`) and reset git to a fresh commit.
+    Reset {
+        /// Target scope: `global`, `<repo_id>`, or `all`.
+        #[arg(long)]
+        scope: String,
+        /// Explicit confirmation required for destructive reset.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Check for or apply updates for agy-memory and optionally engram.
     Update {
         /// Check only without installing.
@@ -71,6 +108,23 @@ enum Command {
         background: bool,
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum NoteAction {
+    /// Add a new authoritative ad-hoc note (reads stdin if `--content` is omitted).
+    Add {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        content: Option<String>,
+    },
+    /// List existing ad-hoc notes.
+    List,
+    /// Remove an ad-hoc note by filename.
+    Rm {
+        filename: String,
     },
 }
 
@@ -116,7 +170,24 @@ enum ConsolidateStep {
         #[arg(long)]
         concurrency: Option<usize>,
     },
-    /// Ingest Phase 1 JSON results, rebuild raw memories and write the Phase 2 diff.
+    /// Run scoped Phase 2 patch consolidation directly via the configured gateway API.
+    #[command(name = "run-phase2")]
+    RunPhase2 {
+        #[arg(long)]
+        run_id: String,
+    },
+    /// Run the full headless consolidation pipeline (prepare -> run-phase1 -> apply-phase1 -> run-phase2 -> finalize).
+    Auto {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        current_conversation: Option<String>,
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Ingest Phase 1 JSON results, rebuild rollout summaries and write the Phase 2 diff.
     #[command(name = "apply-phase1")]
     ApplyPhase1 {
         #[arg(long)]
@@ -218,6 +289,40 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        Command::Note { action } => match action {
+            NoteAction::Add { slug, content } => {
+                let text = match content {
+                    Some(c) => Ok(c),
+                    None => {
+                        let mut buf = String::new();
+                        std::io::stdin().read_to_string(&mut buf).map(|_| buf).map_err(anyhow::Error::from)
+                    }
+                };
+                ("note add", text.and_then(|t| control::note_add(&ctx, &slug, &t)))
+            }
+            NoteAction::List => ("note list", control::note_list(&ctx)),
+            NoteAction::Rm { filename } => ("note rm", control::note_rm(&ctx, &filename)),
+        },
+        Command::Forget { session, topic, query, dry_run } => {
+            let res = if let Some(id) = session {
+                control::forget_by_session(&ctx, &id, dry_run)
+            } else if let Some(key) = topic {
+                control::forget_by_topic(&ctx, &key, dry_run)
+            } else if let Some(kw) = query {
+                control::forget_by_query(&ctx, &kw, dry_run)
+            } else {
+                Err(anyhow::anyhow!("one of --session, --topic, or --query is required"))
+            };
+            ("forget", res.and_then(|r| Ok(serde_json::to_value(r)?)))
+        }
+        Command::Reset { scope, yes } => {
+            let res = if !yes {
+                Err(anyhow::anyhow!("refusing to reset scope `{scope}` without --yes"))
+            } else {
+                control::reset_scope(&ctx, &scope)
+            };
+            ("reset", res)
+        }
         Command::Update { check, channel, target, force, background, json: _ } => {
             if background {
                 updater::run_background_update(&ctx);
@@ -257,6 +362,16 @@ fn main() -> ExitCode {
             }
             ConsolidateStep::RunPhase1 { run_id, concurrency } => {
                 ("consolidate run-phase1", consolidate::run_phase1(&ctx, &run_id, concurrency))
+            }
+            ConsolidateStep::RunPhase2 { run_id } => {
+                ("consolidate run-phase2", consolidate::run_phase2(&ctx, &run_id))
+            }
+            ConsolidateStep::Auto { cwd, current_conversation, days, limit } => {
+                let resolved_cwd = agy_memory_cli::repo_id::canonical_or_lexical(&cwd_or_current(cwd));
+                (
+                    "consolidate auto",
+                    consolidate::consolidate_auto(&ctx, &resolved_cwd, current_conversation.as_deref(), days, limit),
+                )
             }
             ConsolidateStep::ApplyPhase1 { run_id, input } => {
                 ("consolidate apply-phase1", consolidate::apply_phase1(&ctx, &run_id, &input))

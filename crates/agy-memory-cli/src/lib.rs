@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod consolidate;
+pub mod control;
 pub mod engram;
 pub mod gateway;
 pub mod hooks;

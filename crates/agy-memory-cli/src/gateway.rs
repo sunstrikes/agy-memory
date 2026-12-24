@@ -14,21 +14,28 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use codex_memory_core::patch::{ScopedPhase2Output, scoped_phase2_output_schema};
 use codex_memory_core::phase1_output::{Phase1Output, phase1_output_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{
-    PROTOCOL_ANTHROPIC_MESSAGES, PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES, normalize_phase1_protocol,
+    PROTOCOL_ANTHROPIC_MESSAGES, PROTOCOL_OPENAI_CHAT, PROTOCOL_OPENAI_RESPONSES,
+    normalize_phase1_protocol, normalize_reasoning_effort,
 };
 
 const HEALTH_TIMEOUT_SECS: u64 = 3;
 const MODELS_TIMEOUT_SECS: u64 = 10;
 const EXTRACT_TIMEOUT_SECS: u64 = 90;
 const EXTRACT_MAX_OUTPUT_TOKENS: u64 = 4_096;
+pub const PHASE2_TIMEOUT_SECS: u64 = 180;
+pub const PHASE2_MAX_OUTPUT_TOKENS: u64 = 16_384;
+pub const MAX_GATEWAY_RETRIES: usize = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 10;
+const BASE_RETRY_BACKOFF_MS: u64 = 500;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -85,6 +92,9 @@ pub struct GatewayExtractRequest<'a> {
     pub model: &'a str,
     pub api_key_env: Option<&'a str>,
     pub disable_thinking: bool,
+    pub reasoning_effort: Option<&'a str>,
+    pub max_output_tokens: Option<u64>,
+    pub timeout_secs: Option<u64>,
     pub system_prompt: &'a str,
     pub user_input: &'a str,
 }
@@ -92,6 +102,13 @@ pub struct GatewayExtractRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct GatewayExtractOutcome {
     pub output: Phase1Output,
+    pub usage: GatewayTokenUsage,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GatewayScopedPhase2Outcome {
+    pub output: ScopedPhase2Output,
     pub usage: GatewayTokenUsage,
     pub duration_ms: u64,
 }
@@ -319,21 +336,89 @@ pub fn probe_gateway(endpoint: &str, api_key_env: Option<&str>) -> GatewayProbeR
 /// Run a single stateless Phase 1 extraction against the configured gateway using the exact model ID.
 pub fn extract_phase1_unit(req: &GatewayExtractRequest<'_>) -> Result<GatewayExtractOutcome> {
     let start = Instant::now();
+    let mut schema = phase1_output_schema();
+    // Strict OpenAI Responses JSON Schema requires every property in `required` and plain string types.
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert(
+            "properties".to_string(),
+            json!({
+                "rollout_summary": { "type": "string" },
+                "rollout_slug": { "type": "string" },
+                "raw_memory": { "type": "string" },
+                "global_raw_memory": { "type": "string" }
+            }),
+        );
+        obj.insert(
+            "required".to_string(),
+            json!(["rollout_summary", "rollout_slug", "raw_memory", "global_raw_memory"]),
+        );
+        obj.insert("additionalProperties".to_string(), json!(false));
+    }
+    let (raw_text, usage) = call_gateway_raw(
+        req,
+        "phase1_output",
+        schema,
+        EXTRACT_MAX_OUTPUT_TOKENS,
+        EXTRACT_TIMEOUT_SECS,
+    )?;
+    let model = req.model.trim();
+    let output = Phase1Output::parse_lenient(&raw_text)
+        .map_err(|e| anyhow!("invalid Phase 1 JSON from model `{model}`: {e}"))?;
+
+    Ok(GatewayExtractOutcome {
+        output,
+        usage,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+/// Run a single scoped Phase 2 patch consolidation call against the configured gateway.
+pub fn consolidate_phase2_scope_via_gateway(
+    req: &GatewayExtractRequest<'_>,
+) -> Result<GatewayScopedPhase2Outcome> {
+    let start = Instant::now();
+    let (raw_text, usage) = call_gateway_raw(
+        req,
+        "scoped_phase2_output",
+        scoped_phase2_output_schema(),
+        PHASE2_MAX_OUTPUT_TOKENS,
+        PHASE2_TIMEOUT_SECS,
+    )?;
+    let model = req.model.trim();
+    let output = ScopedPhase2Output::parse_lenient(&raw_text)
+        .map_err(|e| anyhow!("invalid Phase 2 JSON from model `{model}`: {e}"))?;
+
+    Ok(GatewayScopedPhase2Outcome {
+        output,
+        usage,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+fn call_gateway_raw(
+    req: &GatewayExtractRequest<'_>,
+    schema_name: &str,
+    schema: Value,
+    default_max_output_tokens: u64,
+    default_timeout_secs: u64,
+) -> Result<(String, GatewayTokenUsage)> {
     let base = normalize_gateway_base(req.endpoint)?;
     let model = req.model.trim();
     if model.is_empty() {
-        bail!("phase1.gateway_model is empty; connect to your gateway and select a model first");
+        bail!("gateway model is empty; connect to your gateway and select a model first");
     }
     let protocol = normalize_phase1_protocol(req.protocol)
-        .ok_or_else(|| anyhow!("unsupported phase1 gateway protocol: {:?}", req.protocol))?;
+        .ok_or_else(|| anyhow!("unsupported gateway protocol: {:?}", req.protocol))?;
     let api_key = resolve_api_key(req.api_key_env, &base)?;
     let loopback = is_loopback_url(&base);
+    let max_output_tokens = req.max_output_tokens.unwrap_or(default_max_output_tokens);
+    let timeout_secs = req.timeout_secs.unwrap_or(default_timeout_secs);
 
-    let (raw_text, usage) = match protocol {
+    match protocol {
         PROTOCOL_ANTHROPIC_MESSAGES => {
             let mut body = json!({
                 "model": model,
-                "max_tokens": EXTRACT_MAX_OUTPUT_TOKENS,
+                "max_tokens": max_output_tokens,
                 "system": req.system_prompt,
                 "messages": [{ "role": "user", "content": req.user_input }],
             });
@@ -350,51 +435,38 @@ pub fn extract_phase1_unit(req: &GatewayExtractRequest<'_>) -> Result<GatewayExt
                 headers.push(("x-api-key".to_string(), api_key));
             }
             let payload = serde_json::to_vec(&body)?;
-            let (code, resp) = curl_http(
+            let (code, resp) = curl_http_with_retry(
                 "POST",
                 &format!("{base}/v1/messages"),
                 &headers,
                 Some(&payload),
-                EXTRACT_TIMEOUT_SECS,
+                timeout_secs,
                 loopback,
             )?;
             ensure_http_ok("POST /v1/messages", code, &resp)?;
-            parse_anthropic_messages_response(&resp)?
+            parse_anthropic_messages_response(&resp)
         }
         PROTOCOL_OPENAI_RESPONSES => {
-            let mut schema = phase1_output_schema();
-            // Strict OpenAI Responses JSON Schema requires every property in `required` and plain string types.
-            if let Some(obj) = schema.as_object_mut() {
-                obj.insert(
-                    "properties".to_string(),
-                    json!({
-                        "rollout_summary": { "type": "string" },
-                        "rollout_slug": { "type": "string" },
-                        "raw_memory": { "type": "string" },
-                        "global_raw_memory": { "type": "string" }
-                    }),
-                );
-                obj.insert(
-                    "required".to_string(),
-                    json!(["rollout_summary", "rollout_slug", "raw_memory", "global_raw_memory"]),
-                );
-                obj.insert("additionalProperties".to_string(), json!(false));
-            }
             let mut body = json!({
                 "model": model,
+                "max_output_tokens": max_output_tokens,
                 "instructions": req.system_prompt,
                 "input": [{ "role": "user", "content": req.user_input }],
                 "stream": true,
                 "text": {
                     "format": {
                         "type": "json_schema",
-                        "name": "phase1_output",
+                        "name": schema_name,
                         "strict": true,
                         "schema": schema
                     }
                 }
             });
-            if req.disable_thinking
+            if let Some(effort) = req.reasoning_effort.and_then(normalize_reasoning_effort)
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("reasoning".to_string(), json!({ "effort": effort }));
+            } else if req.disable_thinking
                 && let Some(obj) = body.as_object_mut()
             {
                 obj.insert("reasoning".to_string(), json!({ "effort": "low" }));
@@ -404,22 +476,23 @@ pub fn extract_phase1_unit(req: &GatewayExtractRequest<'_>) -> Result<GatewayExt
                 headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
             }
             let payload = serde_json::to_vec(&body)?;
-            let (code, resp) = curl_http(
+            let (code, resp) = curl_http_with_retry(
                 "POST",
                 &format!("{base}/v1/responses"),
                 &headers,
                 Some(&payload),
-                EXTRACT_TIMEOUT_SECS,
+                timeout_secs,
                 loopback,
             )?;
             ensure_http_ok("POST /v1/responses", code, &resp)?;
-            parse_openai_responses_body(&resp)?
+            parse_openai_responses_body(&resp)
         }
         PROTOCOL_OPENAI_CHAT => {
             let body = json!({
                 "model": model,
-                "max_tokens": EXTRACT_MAX_OUTPUT_TOKENS,
+                "max_tokens": max_output_tokens,
                 "stream": false,
+                "response_format": { "type": "json_object" },
                 "messages": [
                     { "role": "system", "content": req.system_prompt },
                     { "role": "user", "content": req.user_input }
@@ -430,28 +503,19 @@ pub fn extract_phase1_unit(req: &GatewayExtractRequest<'_>) -> Result<GatewayExt
                 headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
             }
             let payload = serde_json::to_vec(&body)?;
-            let (code, resp) = curl_http(
+            let (code, resp) = curl_http_with_retry(
                 "POST",
                 &format!("{base}/v1/chat/completions"),
                 &headers,
                 Some(&payload),
-                EXTRACT_TIMEOUT_SECS,
+                timeout_secs,
                 loopback,
             )?;
             ensure_http_ok("POST /v1/chat/completions", code, &resp)?;
-            parse_openai_chat_response(&resp)?
+            parse_openai_chat_response(&resp)
         }
         _ => bail!("unsupported protocol: {protocol}"),
-    };
-
-    let output = Phase1Output::parse_lenient(&raw_text)
-        .map_err(|e| anyhow!("invalid Phase 1 JSON from model `{model}`: {e}"))?;
-
-    Ok(GatewayExtractOutcome {
-        output,
-        usage,
-        duration_ms: start.elapsed().as_millis() as u64,
-    })
+    }
 }
 
 fn ensure_http_ok(label: &str, code: u16, body: &str) -> Result<()> {
@@ -464,6 +528,9 @@ fn ensure_http_ok(label: &str, code: u16, body: &str) -> Result<()> {
 
 pub fn parse_anthropic_messages_response(raw: &str) -> Result<(String, GatewayTokenUsage)> {
     let v: Value = serde_json::from_str(raw.trim()).context("parse Anthropic /v1/messages JSON")?;
+    if v.get("stop_reason").and_then(Value::as_str) == Some("max_tokens") {
+        bail!("Anthropic /v1/messages response was truncated (stop_reason == \"max_tokens\")");
+    }
     let mut text = String::new();
     if let Some(blocks) = v.get("content").and_then(Value::as_array) {
         for block in blocks {
@@ -494,6 +561,14 @@ pub fn parse_openai_responses_body(raw: &str) -> Result<(String, GatewayTokenUsa
     // Handle non-streaming JSON fallback if a gateway returns a plain JSON object.
     if trimmed.starts_with('{') {
         let v: Value = serde_json::from_str(trimmed).context("parse /v1/responses JSON")?;
+        if v.get("status").and_then(Value::as_str) == Some("incomplete") {
+            let reason = v
+                .get("incomplete_details")
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            bail!("/v1/responses output was incomplete/truncated (reason: {reason})");
+        }
         let text = extract_responses_object_text(&v)
             .ok_or_else(|| anyhow!("/v1/responses JSON contained no output text"))?;
         let usage = extract_responses_usage(v.get("usage"));
@@ -525,11 +600,28 @@ pub fn parse_openai_responses_body(raw: &str) -> Result<(String, GatewayTokenUsa
             }
             "response.completed" => {
                 if let Some(resp) = ev.get("response") {
+                    if resp.get("status").and_then(Value::as_str) == Some("incomplete") {
+                        let reason = resp
+                            .get("incomplete_details")
+                            .and_then(|d| d.get("reason"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        bail!("/v1/responses stream ended incomplete/truncated (reason: {reason})");
+                    }
                     usage = extract_responses_usage(resp.get("usage"));
                     if completed_text.is_none() {
                         completed_text = extract_responses_object_text(resp);
                     }
                 }
+            }
+            "response.incomplete" => {
+                let reason = ev
+                    .get("response")
+                    .and_then(|r| r.get("incomplete_details"))
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                bail!("/v1/responses stream was incomplete/truncated (reason: {reason})");
             }
             "error" | "response.failed" => {
                 let msg = ev
@@ -589,11 +681,16 @@ fn extract_responses_usage(u: Option<&Value>) -> GatewayTokenUsage {
 
 pub fn parse_openai_chat_response(raw: &str) -> Result<(String, GatewayTokenUsage)> {
     let v: Value = serde_json::from_str(raw.trim()).context("parse /v1/chat/completions JSON")?;
-    let content = v
+    let choice = v
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|c| c.first())
-        .and_then(|c| c.get("message"))
+        .ok_or_else(|| anyhow!("/v1/chat/completions response has no choices[0]"))?;
+    if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
+        bail!("/v1/chat/completions response was truncated (finish_reason == \"length\")");
+    }
+    let content = choice
+        .get("message")
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("/v1/chat/completions response has no choices[0].message.content"))?;
@@ -621,27 +718,110 @@ impl Drop for TempFileGuard {
     }
 }
 
+fn create_unique_private_file(prefix: &str, ext: &str) -> Result<(TempFileGuard, fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{pid}-{seq}.{ext}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(file) => return Ok((TempFileGuard(path), file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("create private temp file {}", path.display()));
+            }
+        }
+    }
+    bail!("failed to allocate unique private temporary file for {prefix}")
+}
+
+fn strip_header_crlf(s: &str) -> String {
+    s.chars().filter(|&c| c != '\r' && c != '\n').collect()
+}
+
 fn create_private_curl_config(headers: &[(String, String)]) -> Result<Option<TempFileGuard>> {
     if headers.is_empty() {
         return Ok(None);
     }
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("agy-memory-curl-{}-{seq}.cfg", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&path)
-        .with_context(|| format!("create temporary curl header config {}", path.display()))?;
+    let (guard, mut file) = create_unique_private_file("agy-memory-curl", "cfg")?;
     for (k, v) in headers {
-        let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
-        writeln!(file, "header = \"{k}: {escaped}\"")?;
+        let clean_k = strip_header_crlf(k).trim().to_string();
+        if clean_k.is_empty() {
+            continue;
+        }
+        let clean_v = strip_header_crlf(v);
+        let escaped = clean_v.replace('\\', "\\\\").replace('"', "\\\"");
+        writeln!(file, "header = \"{clean_k}: {escaped}\"")?;
     }
-    Ok(Some(TempFileGuard(path)))
+    Ok(Some(guard))
+}
+
+fn is_retryable_http_status(code: u16) -> bool {
+    matches!(code, 429 | 500 | 502 | 503 | 504)
+}
+
+fn is_retryable_curl_exit(code: Option<i32>) -> bool {
+    matches!(code, Some(28 | 52 | 56))
+}
+
+fn parse_retry_after_secs(headers_raw: &str) -> Option<u64> {
+    let mut found = None;
+    for line in headers_raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("retry-after")
+            && let Ok(secs) = val.trim().parse::<u64>()
+        {
+            found = Some(secs.min(MAX_RETRY_AFTER_SECS));
+        }
+    }
+    found
+}
+
+fn compute_retry_delay(attempt: usize, retry_after_secs: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
+    }
+    let mult = 1u64.checked_shl(attempt.min(6) as u32).unwrap_or(64);
+    Duration::from_millis((BASE_RETRY_BACKOFF_MS.saturating_mul(mult)).min(MAX_RETRY_AFTER_SECS * 1000))
+}
+
+fn curl_http_with_retry(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout_secs: u64,
+    bypass_proxy: bool,
+) -> Result<(u16, String)> {
+    for attempt in 0..=MAX_GATEWAY_RETRIES {
+        match curl_http_once(method, url, headers, body, timeout_secs, bypass_proxy) {
+            Ok((code, resp_body, retry_after)) => {
+                if is_retryable_http_status(code) && attempt < MAX_GATEWAY_RETRIES {
+                    std::thread::sleep(compute_retry_delay(attempt, retry_after));
+                    continue;
+                }
+                return Ok((code, resp_body));
+            }
+            Err((exit_code, err)) => {
+                if is_retryable_curl_exit(exit_code) && attempt < MAX_GATEWAY_RETRIES {
+                    std::thread::sleep(compute_retry_delay(attempt, None));
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    unreachable!("retry loop always returns on attempt == MAX_GATEWAY_RETRIES")
 }
 
 fn curl_http(
@@ -652,7 +832,24 @@ fn curl_http(
     timeout_secs: u64,
     bypass_proxy: bool,
 ) -> Result<(u16, String)> {
-    let header_cfg = create_private_curl_config(headers)?;
+    curl_http_once(method, url, headers, body, timeout_secs, bypass_proxy)
+        .map(|(code, body, _)| (code, body))
+        .map_err(|(_, err)| err)
+}
+
+type CurlOnceResult = std::result::Result<(u16, String, Option<u64>), (Option<i32>, anyhow::Error)>;
+
+fn curl_http_once(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout_secs: u64,
+    bypass_proxy: bool,
+) -> CurlOnceResult {
+    let header_cfg = create_private_curl_config(headers).map_err(|e| (None, e))?;
+    let (dump_guard, _dump_file) = create_unique_private_file("agy-memory-hdr", "txt").map_err(|e| (None, e))?;
+    drop(_dump_file);
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
@@ -660,6 +857,8 @@ fn curl_http(
         "5",
         "--max-time",
         &timeout_secs.to_string(),
+        "-D",
+        &dump_guard.0.to_string_lossy(),
         "-X",
         method,
         "-w",
@@ -679,25 +878,36 @@ fn curl_http(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().context("spawn curl")?;
+    let mut child = cmd.spawn().context("spawn curl").map_err(|e| (None, e))?;
     if let Some(bytes) = body {
-        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("missing curl stdin pipe"))?;
-        stdin.write_all(bytes).context("write request body to curl stdin")?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| (None, anyhow!("missing curl stdin pipe")))?;
+        stdin
+            .write_all(bytes)
+            .context("write request body to curl stdin")
+            .map_err(|e| (None, e))?;
     }
-    let output = child.wait_with_output().context("wait for curl")?;
+    let output = child.wait_with_output().context("wait for curl").map_err(|e| (None, e))?;
     if !output.status.success() {
+        let exit_code = output.status.code();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("curl failed (exit {}): {stderr}", output.status);
+        return Err((exit_code, anyhow!("curl failed (exit {}): {stderr}", output.status)));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let (resp_body, status_str) = stdout
         .rsplit_once('\n')
-        .ok_or_else(|| anyhow!("unexpected curl output format"))?;
+        .ok_or_else(|| (None, anyhow!("unexpected curl output format")))?;
     let code: u16 = status_str
         .trim()
         .parse()
-        .with_context(|| format!("parse HTTP status code {status_str:?}"))?;
-    Ok((code, resp_body.to_string()))
+        .with_context(|| format!("parse HTTP status code {status_str:?}"))
+        .map_err(|e| (None, e))?;
+    let retry_after = fs::read_to_string(&dump_guard.0)
+        .ok()
+        .and_then(|raw| parse_retry_after_secs(&raw));
+    Ok((code, resp_body.to_string(), retry_after))
 }
 
 #[cfg(test)]
@@ -788,5 +998,37 @@ mod tests {
         let (t3, u3) = parse_openai_chat_response(chat).unwrap();
         assert!(t3.contains("\"rollout_slug\":\"c\""));
         assert_eq!((u3.input_tokens, u3.cached_tokens, u3.output_tokens), (800, 200, 55));
+    }
+
+    #[test]
+    fn rejects_truncated_responses_and_parses_retry_after() {
+        let anth_trunc = r#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"{\"a\":1"}]}"#;
+        assert!(parse_anthropic_messages_response(anth_trunc).unwrap_err().to_string().contains("truncated"));
+
+        let chat_trunc = r#"{"choices":[{"finish_reason":"length","message":{"content":"{\"a\":"}}]}"#;
+        assert!(parse_openai_chat_response(chat_trunc).unwrap_err().to_string().contains("truncated"));
+
+        let resp_trunc = r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output_text":"{}"}"#;
+        assert!(parse_openai_responses_body(resp_trunc).unwrap_err().to_string().contains("incomplete"));
+
+        let resp_sse_trunc = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n";
+        assert!(parse_openai_responses_body(resp_sse_trunc).unwrap_err().to_string().contains("incomplete"));
+
+        assert_eq!(parse_retry_after_secs("HTTP/1.1 429 Too Many\r\nRetry-After: 4\r\n\r\n"), Some(4));
+        assert_eq!(parse_retry_after_secs("retry-after: 999\r\n"), Some(MAX_RETRY_AFTER_SECS));
+        assert_eq!(parse_retry_after_secs("HTTP/1.1 500 Err\r\n\r\n"), None);
+
+        assert!(is_retryable_http_status(429));
+        assert!(is_retryable_http_status(503));
+        assert!(!is_retryable_http_status(400));
+        assert!(is_retryable_curl_exit(Some(28)));
+        assert!(is_retryable_curl_exit(Some(52)));
+        assert!(is_retryable_curl_exit(Some(56)));
+        assert!(!is_retryable_curl_exit(Some(7)));
+
+        let cfg = create_private_curl_config(&[("X-Test\r\nInjected".into(), "a\r\nb\"c".into())]).unwrap().unwrap();
+        let content = fs::read_to_string(&cfg.0).unwrap();
+        assert_eq!(content.lines().count(), 1);
+        assert!(content.contains("X-TestInjected: ab\\\"c"), "{content}");
     }
 }

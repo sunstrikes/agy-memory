@@ -5,17 +5,18 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::Result;
+use codex_memory_core::extensions::list_ad_hoc_notes;
 use codex_memory_core::prompts::{
     DEFAULT_GLOBAL_MAX_CHARS, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS, DEFAULT_PROJECT_MAX_TOKENS,
 };
 use codex_memory_core::redact::estimate_tokens;
 use serde_json::{Value, json};
 
-use crate::config::Ctx;
+use crate::config::{BACKEND_GATEWAY, Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
 use crate::engram::EngramReader;
 use crate::hooks::{BACKLOG_WINDOW_DAYS, evaluate_auto_consolidate};
 use crate::repo_id::resolve_repo;
-use crate::sessions::count_backlog;
+use crate::sessions::{count_backlog, count_backlog_global};
 use crate::state_db::StateDb;
 
 fn file_stats(path: &Path, max_tokens: Option<usize>, max_chars: Option<usize>) -> Value {
@@ -79,16 +80,32 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
         Err(e) => (None, None, Some(format!("{e:#}"))),
     };
 
-    let (last_run_repo, last_run_any) = match StateDb::open_readonly(&ctx.state_db_path()) {
+    let (last_run_repo, last_run_any, active_lease, failed_sessions_count) = match StateDb::open_readonly(&ctx.state_db_path()) {
         Ok(Some(db)) => (
             db.last_finished_run(Some(&repo.repo_id)).ok().flatten(),
             db.last_finished_run(None).ok().flatten(),
+            db.active_workspace_lease(ctx.now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
+                .ok()
+                .flatten(),
+            db.list_failed_sessions(1_000).map(|v| v.len()).unwrap_or(0),
         ),
-        Ok(None) | Err(_) => (None, None),
+        Ok(None) | Err(_) => (None, None, None, 0),
     };
 
-    let unconsolidated = count_backlog(ctx, Some(&repo.repo_id), None, BACKLOG_WINDOW_DAYS);
-    let auto_eval = evaluate_auto_consolidate(ctx, Some(&repo.repo_id), unconsolidated, false);
+    let is_gateway = ctx.phase1.backend == BACKEND_GATEWAY;
+    let unconsolidated = if is_gateway {
+        count_backlog_global(ctx, None, BACKLOG_WINDOW_DAYS)
+    } else {
+        count_backlog(ctx, Some(&repo.repo_id), None, BACKLOG_WINDOW_DAYS)
+    };
+    let eval_scope = (!is_gateway).then_some(repo.repo_id.as_str());
+    let auto_eval = evaluate_auto_consolidate(ctx, eval_scope, unconsolidated, false);
+    let ad_hoc_notes_count = list_ad_hoc_notes(paths.root()).map(|v| v.len()).unwrap_or(0);
+    let effective_p2_model = if !ctx.phase2.gateway_model.trim().is_empty() {
+        ctx.phase2.gateway_model.trim()
+    } else {
+        ctx.phase1.gateway_model.trim()
+    };
 
     Ok(json!({
         "repo": repo,
@@ -117,11 +134,44 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
         "backlog": {
             "window_days": BACKLOG_WINDOW_DAYS,
             "unconsolidated_sessions": unconsolidated,
+            "scope": if is_gateway { "global" } else { "repo" },
+            "failed_sessions": failed_sessions_count,
         },
         "last_consolidation": { "repo": last_run_repo, "any": last_run_any },
+        "active_lease": active_lease,
+        "failed_sessions_count": failed_sessions_count,
+        "ad_hoc_notes_count": ad_hoc_notes_count,
         "auto_consolidate_due": auto_eval.due,
         "auto_consolidate_reason": auto_eval.reason,
         "last_auto_trigger_at": auto_eval.last_auto_trigger_at,
+        "auto_consolidate": {
+            "enabled": ctx.auto_consolidate.enabled,
+            "model": ctx.auto_consolidate.model,
+            "min_sessions": ctx.auto_consolidate.min_sessions,
+            "max_hours": ctx.auto_consolidate.max_hours,
+            "cooldown_minutes": ctx.auto_consolidate.cooldown_minutes,
+            "due": auto_eval.due,
+            "reason": auto_eval.reason,
+            "in_flight": auto_eval.in_flight,
+            "in_cooldown": auto_eval.in_cooldown,
+            "last_auto_trigger_at": auto_eval.last_auto_trigger_at,
+        },
+        "phase1": {
+            "backend": ctx.phase1.backend,
+            "native_model": ctx.phase1.native_model,
+            "gateway_url": ctx.phase1.gateway_url,
+            "gateway_model": ctx.phase1.gateway_model,
+            "gateway_protocol": ctx.phase1.gateway_protocol,
+            "disable_thinking": ctx.phase1.disable_thinking,
+            "concurrency": ctx.phase1.concurrency,
+            "fallback_to_native": ctx.phase1.fallback_to_native,
+        },
+        "phase2": {
+            "gateway_model": ctx.phase2.gateway_model,
+            "effective_gateway_model": effective_p2_model,
+            "disable_thinking": ctx.phase2.disable_thinking,
+            "reasoning_effort": ctx.phase2.reasoning_effort,
+        },
         "models": {
             "manual": ctx.manual_model,
             "auto": ctx.auto_consolidate.model,
@@ -191,13 +241,47 @@ pub fn render_human(v: &Value) -> String {
         ));
     }
     let last_trigger = v["last_auto_trigger_at"].as_str().unwrap_or("never");
+    let cooldown = v["auto_consolidate"]["cooldown_minutes"].as_u64().unwrap_or(60);
+    let in_flight = v["auto_consolidate"]["in_flight"].as_bool().unwrap_or(false);
+    let in_cooldown = v["auto_consolidate"]["in_cooldown"].as_bool().unwrap_or(false);
     if v["auto_consolidate_due"].as_bool() == Some(true) {
         out.push(format!(
-            "Auto-consolidate: due ({}, last auto-trigger: {last_trigger})",
+            "Auto-consolidate: due ({}, last auto-trigger: {last_trigger}, cooldown: {cooldown}m, in_flight: {in_flight}, in_cooldown: {in_cooldown})",
             v["auto_consolidate_reason"].as_str().unwrap_or("threshold met")
         ));
     } else {
-        out.push(format!("Auto-consolidate: not due (last auto-trigger: {last_trigger})"));
+        out.push(format!(
+            "Auto-consolidate: not due (last auto-trigger: {last_trigger}, cooldown: {cooldown}m, in_flight: {in_flight}, in_cooldown: {in_cooldown})"
+        ));
+    }
+    if !v["active_lease"].is_null() {
+        out.push(format!(
+            "Active lease: run {} (repo {}, expires {})",
+            v["active_lease"]["run_id"].as_str().unwrap_or("?"),
+            v["active_lease"]["repo_id"].as_str().unwrap_or("?"),
+            v["active_lease"]["lease_expires_at"].as_str().unwrap_or("?")
+        ));
+    }
+    out.push(format!(
+        "Failed sessions: {} | Ad-hoc notes: {}",
+        v["failed_sessions_count"].as_u64().unwrap_or(0),
+        v["ad_hoc_notes_count"].as_u64().unwrap_or(0)
+    ));
+    if let Some(p1) = v.get("phase1") {
+        let p2 = &v["phase2"];
+        out.push(format!(
+            "Phase 1: backend={}, model={}, thinking_disabled={} | Phase 2: model={}, thinking_disabled={}, reasoning_effort={}",
+            p1["backend"].as_str().unwrap_or("?"),
+            if p1["backend"].as_str() == Some(BACKEND_GATEWAY) {
+                p1["gateway_model"].as_str().unwrap_or("")
+            } else {
+                p1["native_model"].as_str().unwrap_or("")
+            },
+            p1["disable_thinking"].as_bool().unwrap_or(true),
+            p2["effective_gateway_model"].as_str().unwrap_or(""),
+            p2["disable_thinking"].as_bool().unwrap_or(false),
+            p2["reasoning_effort"].as_str().unwrap_or("medium"),
+        ));
     }
     if let Some(models) = v.get("models") {
         out.push(format!(

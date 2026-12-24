@@ -491,8 +491,16 @@ fn full_consolidation_pipeline() {
     let project_dir = env.memory_root().join("projects").join(&repo_id);
     let rollouts: Vec<_> = fs::read_dir(project_dir.join("rollout_summaries")).unwrap().flatten().collect();
     assert_eq!(rollouts.len(), 1 + expected_obs);
-    assert!(fs::read_to_string(project_dir.join("raw_memories.md")).unwrap().contains("rusqlite"));
-    assert!(fs::read_to_string(env.memory_root().join("global/raw_memories.md")).unwrap().contains("prefers replies in Chinese"));
+    // Slim dual-layer: no raw_memories.md, compact <= 2 KB global signal, ad_hoc extension seeded.
+    assert!(!project_dir.join("raw_memories.md").exists(), "raw_memories.md must be removed");
+    assert!(!env.memory_root().join("global/raw_memories.md").exists(), "global raw_memories.md must be removed");
+    assert!(env.memory_root().join("extensions/ad_hoc/instructions.md").is_file(), "ad_hoc instructions must be seeded");
+    let global_rollouts: Vec<_> = fs::read_dir(env.memory_root().join("global/rollout_summaries")).unwrap().flatten().collect();
+    assert_eq!(global_rollouts.len(), 1);
+    let global_sig = fs::read_to_string(global_rollouts[0].path()).unwrap();
+    assert!(global_sig.len() <= 2_048, "global signal too large: {}", global_sig.len());
+    assert!(global_sig.contains("prefers replies in Chinese"));
+    assert!(!global_sig.contains("Decided to use rusqlite bundled"), "global signal must not duplicate project rollout_summary");
 
     // ---- simulated Phase 2 edits (first test strict validation rejection + baseline preservation)
     let valid_global_summary = format!(
@@ -505,14 +513,17 @@ fn full_consolidation_pipeline() {
     fs::write(env.memory_root().join("global/MEMORY.md"), format!("# Global\npassword = hunter2hunter2\n{SECRET_OPENAI}\n")).unwrap();
     let long = format!("v1\n\n## User Profile\nX\n\n## User preferences\n- Y\n\n## General Tips\n- Z\n\n## What's in Memory\n{}", "- bundled sqlite decision and linker fix details\n".repeat(300));
     fs::write(project_dir.join("memory_summary.md"), &long).unwrap();
-    fs::write(project_dir.join("MEMORY.md"), "# Task Group: build\n- rusqlite bundled\n").unwrap();
+    fs::write(project_dir.join("MEMORY.md"), "# Task Group: build\n- see rollout_summaries/nonexistent.md\n").unwrap();
 
     let invalid_val = env.json(&["consolidate", "validate", "--run-id", run_id.as_str()], None);
     assert_eq!(invalid_val["valid"], json!(false), "{invalid_val}");
-    assert!(invalid_val["errors"][0].as_str().unwrap().contains("exceeds budget"), "{invalid_val}");
+    let err_str = invalid_val["errors"][0].as_str().unwrap();
+    assert!(err_str.contains("exceeds budget"), "{invalid_val}");
+    assert!(err_str.contains("nonexistent.md"), "strict citation check must reject missing rollout: {invalid_val}");
 
-    // Fix summary to strictly valid 4-heading within-budget version -> validate passes.
+    // Fix summary and MEMORY.md to strictly valid versions -> validate passes.
     fs::write(project_dir.join("memory_summary.md"), valid_project_summary).unwrap();
+    fs::write(project_dir.join("MEMORY.md"), "# Task Group: build\n- rusqlite bundled\n").unwrap();
     let ok_val = env.json(&["consolidate", "validate", "--run-id", run_id.as_str()], None);
     assert_eq!(ok_val["valid"], json!(true), "{ok_val}");
 
@@ -592,23 +603,20 @@ fn full_consolidation_pipeline() {
     assert!(msg.contains("Engram project: demo-repo"));
     assert!(!msg.contains("<auto-consolidate-due>"), "{msg}");
 
-    // ---- second run: nothing new -> no-change short circuit.
+    // ---- second run: nothing new -> no lease acquired, no staging dir created.
     let prep2 = env.json(&["consolidate", "prepare", "--cwd", &repo, "--current-conversation", "current"], None);
     assert_eq!(prep2["sessions"], json!([]), "{prep2}");
     assert_eq!(prep2["engram_observations_count"], json!(0), "own consolidated/ upserts must not loop back: {prep2}");
     assert_eq!(prep2["nothing_to_do"], json!(true));
+    assert_eq!(prep2["lease_acquired"], json!(false));
+    assert!(prep2["staging_dir"].is_null());
     let run2 = prep2["run_id"].as_str().unwrap().to_string();
-    let staging2 = PathBuf::from(prep2["staging_dir"].as_str().unwrap());
-    let empty = staging2.join("phase1_results.json");
-    fs::write(&empty, "[]").unwrap();
-    let applied2 = env.json(&["consolidate", "apply-phase1", "--run-id", &run2, "--input", empty.to_str().unwrap()], None);
-    assert_eq!(applied2["has_changes"], json!(false), "{applied2}");
-    assert_eq!(applied2["finalized"], json!(true));
-    assert!(!staging2.exists());
+    let lease_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM consolidation_runs WHERE run_id = ?1", [&run2], |r| r.get(0))
+        .unwrap();
+    assert_eq!(lease_count, 0, "nothing_to_do must not create a consolidation_runs lease");
     assert!(!env.memory_root().join("phase2_workspace_diff.md").exists());
     assert_eq!(git(&["rev-parse", "HEAD"]), sha, "no new commit without changes");
-    let again = env.json(&["consolidate", "finalize", "--run-id", &run2], None);
-    assert_eq!(again["already_finalized"], json!(true));
 
     // Resumed conversation becomes eligible again; verify strict finalize failure rejects + preserves baseline.
     env.transcript("rich", &[rich_session(), vec![user("one more thing")]].concat(), Duration::from_secs(600));
@@ -644,12 +652,14 @@ fn full_consolidation_pipeline() {
     assert_eq!(r3_status, "failed");
     assert!(r3_err.unwrap().contains("missing required heading"));
 
-    // ---- status (last finished run remains run2, not failed run3)
+    // ---- status (last finished run remains run_id, not failed run3)
     let st = env.json(&["status", "--cwd", &repo, "--json"], None);
     assert_eq!(st["repo"]["repo_id"], json!(repo_id));
     assert_eq!(st["global"]["memory_summary"]["exists"], json!(true));
     assert_eq!(st["project"]["memory_summary"]["over_budget"], json!(false));
-    assert_eq!(st["last_consolidation"]["repo"]["run_id"], json!(run2));
+    assert_eq!(st["last_consolidation"]["repo"]["run_id"], json!(run_id));
+    assert!(st["active_lease"].is_null());
+    assert!(st["phase2"]["reasoning_effort"].is_string());
     assert_eq!(st["auto_consolidate_due"], json!(false));
     assert!(st["auto_consolidate_reason"].is_null());
     assert!(st["last_auto_trigger_at"].is_string());
@@ -754,7 +764,7 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
         for (title, content, mem_type, project, topic) in [
             ("ADR UniqueAlpha", "RingBuffer architectural decision details", "decision", "demo-repo", "adr/ring"),
             ("Bugfix Beta", "Fixed CUDA stream stall", "bugfix", "demo-repo", "fix/cuda"),
-            ("Consolidated Rollout", "Rolled up session content", "summary", "global", "consolidated/global/2026-12-23-ui-test-rollout-abcd"),
+            ("Consolidated Rollout", "Rolled up session content", "summary", "global", "consolidated/global/2026-12-23_ui_test_rollout-abcd"),
         ] {
             let out = Command::new(bin)
                 .args(["save", title, content, "--type", mem_type, "--project", project, "--topic", topic])
@@ -955,4 +965,390 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
     assert_eq!(cfg_sc["config"]["update"]["channel"], "beta");
     assert_eq!(cfg_sc["env_overrides"]["auto_consolidate.model"]["env_var"], "AGY_MEMORY_AUTO_MODEL");
     assert!(env.memory_root().join("config.json").is_file());
+}
+
+// ------------------------------------------------------------ Wave 2 E2E tests
+
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, String) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut req_line = String::new();
+    reader.read_line(&mut req_line).unwrap();
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let mut content_len = 0usize;
+    let mut expect_continue = false;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("expect") && v.to_ascii_lowercase().contains("100-continue") {
+                expect_continue = true;
+            }
+        }
+    }
+    if expect_continue {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        use std::io::Read;
+        reader.read_exact(&mut body).unwrap();
+    }
+    (method, path, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn send_http_json(stream: &mut std::net::TcpStream, status: u16, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        _ => "Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).unwrap();
+    let _ = stream.flush();
+}
+
+fn start_mock_gateway<F>(handler: F) -> (String, std::thread::JoinHandle<()>)
+where
+    F: Fn(&str, &str, &str) -> (u16, String) + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://127.0.0.1:{}", addr.port());
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let (method, path, body) = read_http_request(&mut s);
+            if method.is_empty() {
+                continue;
+            }
+            if path == "/__shutdown" {
+                send_http_json(&mut s, 200, "{}");
+                break;
+            }
+            let (code, resp_body) = handler(&method, &path, &body);
+            send_http_json(&mut s, code, &resp_body);
+        }
+    });
+    (url, handle)
+}
+
+fn shutdown_mock_gateway(url: &str, handle: std::thread::JoinHandle<()>) {
+    let _ = Command::new("curl")
+        .args(["-sS", "--noproxy", "*", &format!("{url}/__shutdown")])
+        .output();
+    let _ = handle.join();
+}
+
+#[test]
+fn nothing_to_do_leaves_no_active_lease_and_marks_auto_noop() {
+    let env = Env::new();
+    let repo = env.repo.to_str().unwrap();
+    env.transcript("nouser-only", &[planner("no user turn here")], Duration::from_secs(3600));
+    env.index(&[("nouser-only", repo, "")]);
+
+    let prep = env.json(&["consolidate", "prepare", "--cwd", repo], None);
+    assert_eq!(prep["nothing_to_do"], json!(true), "{prep}");
+    assert_eq!(prep["lease_acquired"], json!(false), "{prep}");
+    assert_eq!(prep["auto_noop_marked"], json!(1), "{prep}");
+    assert!(prep["staging_dir"].is_null());
+
+    let conn = Connection::open(env.memory_root().join("state.db")).unwrap();
+    let runs: i64 = conn.query_row("SELECT COUNT(*) FROM consolidation_runs", [], |r| r.get(0)).unwrap();
+    assert_eq!(runs, 0, "no lease row should exist");
+    let (st, cat): (String, Option<String>) = conn
+        .query_row(
+            "SELECT status, consolidated_at FROM sessions WHERE conversation_id = 'nouser-only'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(st, "noop");
+    assert!(cat.is_some(), "auto_noop session must have consolidated_at set");
+}
+
+#[test]
+fn gateway_run_phase2_scoped_patch_retry_truncation_and_auto_e2e() {
+    let env = Env::new();
+    let repo = env.repo.to_str().unwrap();
+    let repo_id = env.repo_id();
+    env.transcript("s-gw", &[user("Use offline cargo"), planner("Always run cargo --offline")], Duration::from_secs(3600));
+    env.index(&[("s-gw", repo, "")]);
+
+    // Pre-seed existing MEMORY.md/memory_summary.md so Scoped Patch updates them incrementally.
+    let proj_dir = env.memory_root().join("projects").join(&repo_id);
+    fs::create_dir_all(proj_dir.join("rollout_summaries")).unwrap();
+    let global_dir = env.memory_root().join("global");
+    fs::create_dir_all(global_dir.join("rollout_summaries")).unwrap();
+    fs::write(global_dir.join("MEMORY.md"), "# Task Group: old\n- obsolete fact\n\n# Task Group: style\n- concise replies\n").unwrap();
+    fs::write(global_dir.join("memory_summary.md"), "v1\n\n## User Profile\nDev\n\n## User preferences\n- concise\n\n## General Tips\n- check logs\n\n## What's in Memory\n- style\n").unwrap();
+    fs::write(proj_dir.join("MEMORY.md"), "# Task Group: build\n- old build command\n\n# Task Group: stale\n- remove me\n").unwrap();
+    fs::write(proj_dir.join("memory_summary.md"), "v1\n\n## User Profile\nRepo\n\n## User preferences\n- rust\n\n## General Tips\n- test\n\n## What's in Memory\n- build\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "agy-memory"][..],
+        &["config", "user.email", "agy-memory@local"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "baseline"][..],
+    ] {
+        assert!(Command::new("git").arg("-C").arg(env.memory_root()).args(args).status().unwrap().success());
+    }
+
+    let p2_calls = Arc::new(Mutex::new(0usize));
+    let p2_calls_srv = Arc::clone(&p2_calls);
+    let saw_retry_feedback = Arc::new(Mutex::new(false));
+    let saw_retry_srv = Arc::clone(&saw_retry_feedback);
+    let truncate_mode = Arc::new(Mutex::new(false));
+    let truncate_srv = Arc::clone(&truncate_mode);
+
+    let (gw_url, handle) = start_mock_gateway(move |method, path, body| {
+        if method == "GET" && path == "/healthz" {
+            return (200, "{}".into());
+        }
+        if method == "GET" && path == "/v1/models" {
+            return (200, r#"{"data":[{"id":"mock-model","protocol":"openai_chat"}]}"#.into());
+        }
+        if method == "POST" && path == "/v1/chat/completions" {
+            let req: Value = serde_json::from_str(body).unwrap_or_default();
+            let sys = req["messages"][0]["content"].as_str().unwrap_or("");
+            let usr = req["messages"][1]["content"].as_str().unwrap_or("");
+            if *truncate_srv.lock().unwrap() {
+                return (
+                    200,
+                    json!({
+                        "choices": [{"finish_reason": "length", "message": {"content": "{\"memory_summary\":\"v1"}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+                    })
+                    .to_string(),
+                );
+            }
+            if sys.contains("ScopedPhase2Output") {
+                let mut n = p2_calls_srv.lock().unwrap();
+                *n += 1;
+                let call_idx = *n;
+                if call_idx == 1 {
+                    // Test silent empty-output rejection on dirty scope!
+                    return (
+                        200,
+                        json!({
+                            "choices": [{"finish_reason": "stop", "message": {"content": json!({
+                                "memory_summary": "",
+                                "memory_patches": [],
+                                "memory_full_replacement": null,
+                                "no_changes": true
+                            }).to_string()}}],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 10}
+                        })
+                        .to_string(),
+                    );
+                }
+                if usr.contains("RETRY FEEDBACK") {
+                    *saw_retry_srv.lock().unwrap() = true;
+                }
+                let is_global = sys.contains("scope `global`");
+                let out = if is_global {
+                    json!({
+                        "memory_summary": "v1\n\n## User Profile\nDev\n\n## User preferences\n- Always offline cargo\n\n## General Tips\n- concise\n\n## What's in Memory\n- style\n",
+                        "memory_patches": [
+                            {"op": "remove_group", "heading": "old"},
+                            {"op": "upsert_group", "heading": "cargo", "body": "- Prefer `cargo --offline`"}
+                        ],
+                        "memory_full_replacement": null,
+                        "no_changes": false
+                    })
+                } else {
+                    json!({
+                        "memory_summary": "v1\n\n## User Profile\nRepo\n\n## User preferences\n- Offline cargo\n\n## General Tips\n- Run tests offline\n\n## What's in Memory\n- build\n",
+                        "memory_patches": [
+                            {"op": "remove_group", "heading": "stale"},
+                            {"op": "replace_block", "target": "old build command", "replacement": "new cargo --offline command"}
+                        ],
+                        "memory_full_replacement": null,
+                        "no_changes": false
+                    })
+                };
+                return (
+                    200,
+                    json!({
+                        "choices": [{"finish_reason": "stop", "message": {"content": out.to_string()}}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 30}
+                    })
+                    .to_string(),
+                );
+            }
+            // Phase 1 response.
+            let p1 = json!({
+                "rollout_slug": "offline-cargo",
+                "rollout_summary": "# Offline Cargo\nAlways run cargo --offline.",
+                "raw_memory": "- Use cargo --offline",
+                "global_raw_memory": "- Prefer offline builds"
+            });
+            return (
+                200,
+                json!({
+                    "choices": [{"finish_reason": "stop", "message": {"content": p1.to_string()}}],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 20}
+                })
+                .to_string(),
+            );
+        }
+        (404, "{}".into())
+    });
+
+    let gw_env = [
+        ("AGY_MEMORY_PHASE1_BACKEND", "gateway"),
+        ("AGY_MEMORY_PHASE1_GATEWAY_URL", gw_url.as_str()),
+        ("AGY_MEMORY_PHASE1_GATEWAY_MODEL", "mock-model"),
+        ("AGY_MEMORY_PHASE1_GATEWAY_PROTOCOL", "openai_chat"),
+    ];
+    let auto = env.json_with_env(&["consolidate", "auto", "--cwd", repo], None, &gw_env);
+    assert_eq!(auto["status"], json!("finished"), "{auto}");
+    assert_eq!(auto["phase2"]["retries_used"], json!(1), "{auto}");
+    assert!(*saw_retry_feedback.lock().unwrap(), "retry must include RETRY FEEDBACK");
+    let g_mem = fs::read_to_string(global_dir.join("MEMORY.md")).unwrap();
+    assert!(!g_mem.contains("obsolete fact"), "{g_mem}");
+    assert!(g_mem.contains("cargo --offline"), "{g_mem}");
+    let p_mem = fs::read_to_string(proj_dir.join("MEMORY.md")).unwrap();
+    assert!(!p_mem.contains("remove me"), "{p_mem}");
+    assert!(p_mem.contains("new cargo --offline command"), "{p_mem}");
+
+    // Test truncation rejection leaves run cleanly failed with no lingering lease.
+    *truncate_mode.lock().unwrap() = true;
+    env.transcript("s-trunc", &[user("Trigger truncation"), planner("resp")], Duration::from_secs(3600));
+    env.index(&[("s-trunc", repo, "")]);
+    let prep_t = env.json_with_env(&["consolidate", "prepare", "--cwd", repo], None, &gw_env);
+    let run_t = prep_t["run_id"].as_str().unwrap();
+    let res_t = PathBuf::from(prep_t["staging_dir"].as_str().unwrap()).join("phase1_results.json");
+    fs::write(
+        &res_t,
+        json!([{"conversation_id":"s-trunc","status":"ok","rollout_slug":"trunc","rollout_summary":"sum","raw_memory":"mem"}]).to_string(),
+    )
+    .unwrap();
+    env.json_with_env(&["consolidate", "apply-phase1", "--run-id", run_t, "--input", res_t.to_str().unwrap()], None, &gw_env);
+    let p2_bad = env.run_with_env(&["consolidate", "run-phase2", "--run-id", run_t], None, &gw_env);
+    assert!(!p2_bad.status.success(), "truncated phase2 output must fail");
+    assert!(String::from_utf8_lossy(&p2_bad.stdout).contains("truncated"));
+    env.json(&["consolidate", "fail", "--run-id", run_t, "--reason", "cleanup"], None);
+
+    shutdown_mock_gateway(&gw_url, handle);
+}
+
+#[test]
+fn note_forget_reset_and_fail_rollback_e2e() {
+    let env = Env::new();
+    let repo = env.repo.to_str().unwrap();
+    let repo_id = env.repo_id();
+
+    // 1. note add (arg + stdin), list, rm, traversal reject.
+    let added = env.json(&["note", "add", "--slug", "My Pref", "--content", "Always use offline cargo"], None);
+    let fname = added["filename"].as_str().unwrap().to_string();
+    let added_stdin = env.json(&["note", "add", "--slug", "From Stdin"], Some("Prefer concise diffs\n"));
+    let fname2 = added_stdin["filename"].as_str().unwrap().to_string();
+    let listed = env.json(&["note", "list"], None);
+    assert_eq!(listed["count"], json!(2), "{listed}");
+    let bad_rm = env.run(&["note", "rm", "../escape.md"], None);
+    assert!(!bad_rm.status.success());
+    let rm_ok = env.json(&["note", "rm", &fname], None);
+    assert_eq!(rm_ok["removed"], json!(true));
+    let _ = env.json(&["note", "rm", &fname2], None);
+
+    // 2. Seed a consolidated run, then test forget (--dry-run + real).
+    env.transcript("s-fgt", &[user("Remember SECRET_TOPIC_ZZZ"), planner("Noted SECRET_TOPIC_ZZZ")], Duration::from_secs(3600));
+    env.index(&[("s-fgt", repo, "")]);
+    let prep = env.json(&["consolidate", "prepare", "--cwd", repo], None);
+    let run_id = prep["run_id"].as_str().unwrap().to_string();
+    let staging = PathBuf::from(prep["staging_dir"].as_str().unwrap());
+    let res_path = staging.join("phase1_results.json");
+    fs::write(
+        &res_path,
+        json!([{
+            "conversation_id": "s-fgt",
+            "status": "ok",
+            "rollout_slug": "zzz-slug",
+            "rollout_summary": "Details about SECRET_TOPIC_ZZZ",
+            "raw_memory": "- SECRET_TOPIC_ZZZ fact",
+            "global_raw_memory": "- global SECRET_TOPIC_ZZZ"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    env.json(&["consolidate", "apply-phase1", "--run-id", &run_id, "--input", res_path.to_str().unwrap()], None);
+    let proj_dir = env.memory_root().join("projects").join(&repo_id);
+    fs::write(env.memory_root().join("global/MEMORY.md"), "# Global\n- zzz\n").unwrap();
+    fs::write(env.memory_root().join("global/memory_summary.md"), "v1\n\n## User Profile\nDev\n\n## User preferences\n- p\n\n## General Tips\n- t\n\n## What's in Memory\n- z\n").unwrap();
+    fs::write(proj_dir.join("MEMORY.md"), "# Project\n- zzz\n").unwrap();
+    fs::write(proj_dir.join("memory_summary.md"), "v1\n\n## User Profile\nRepo\n\n## User preferences\n- p\n\n## General Tips\n- t\n\n## What's in Memory\n- z\n").unwrap();
+    let mut fin_args = vec!["consolidate", "finalize", "--run-id", &run_id];
+    if env.engram_bin.is_none() {
+        fin_args.push("--no-engram-sync");
+    }
+    env.json(&fin_args, None);
+
+    // Dry run must NOT delete anything.
+    let dry = env.json(&["forget", "--session", "s-fgt", "--dry-run"], None);
+    assert_eq!(dry["dry_run"], json!(true));
+    assert_eq!(dry["matched_sessions"], json!(["s-fgt"]));
+    assert_eq!(dry["matched_rollouts"].as_array().unwrap().len(), 2);
+    assert_eq!(dry["deleted_sessions"], json!(0));
+
+    // Real forget deletes stage1, session, rollouts, and Engram observations.
+    let real = env.json(&["forget", "--query", "SECRET_TOPIC_ZZZ"], None);
+    assert_eq!(real["deleted_sessions"], json!(1), "{real}");
+    assert_eq!(real["deleted_stage1"], json!(2), "{real}");
+    assert_eq!(real["deleted_rollouts"].as_array().unwrap().len(), 2, "{real}");
+    if env.engram_bin.is_some() {
+        assert!(!real["deleted_engram_ids"].as_array().unwrap().is_empty(), "{real}");
+    }
+
+    // 3. Test fail rolls back stage1_outputs and removes stray root skills/.
+    env.transcript("s-fail", &[user("Do fail test"), planner("ok")], Duration::from_secs(3600));
+    env.index(&[("s-fail", repo, "")]);
+    let prep_f = env.json(&["consolidate", "prepare", "--cwd", repo], None);
+    let run_f = prep_f["run_id"].as_str().unwrap().to_string();
+    let staging_f = PathBuf::from(prep_f["staging_dir"].as_str().unwrap());
+    let res_f = staging_f.join("phase1_results.json");
+    fs::write(
+        &res_f,
+        json!([{"conversation_id":"s-fail","status":"ok","rollout_slug":"fail-s","rollout_summary":"sum","raw_memory":"mem"}]).to_string(),
+    )
+    .unwrap();
+    env.json(&["consolidate", "apply-phase1", "--run-id", &run_f, "--input", res_f.to_str().unwrap()], None);
+    let skills_dir = env.memory_root().join("skills");
+    fs::create_dir_all(&skills_dir).unwrap();
+    fs::write(skills_dir.join("bad.md"), "disallowed").unwrap();
+    let fail_res = env.json(&["consolidate", "fail", "--run-id", &run_f, "--reason", "test rollback"], None);
+    assert_eq!(fail_res["stage1_deleted"], json!(1), "{fail_res}");
+    assert!(!skills_dir.exists(), "consolidate fail must remove disallowed root skills/");
+
+    // 4. Test reset requires --yes, then wipes scope and resets git to 1 commit.
+    let no_yes = env.run(&["reset", "--scope", "global"], None);
+    assert!(!no_yes.status.success(), "reset without --yes must fail");
+    let rst = env.json(&["reset", "--scope", "all", "--yes"], None);
+    assert_eq!(rst["ok"], json!(true), "{rst}");
+    assert!(!env.memory_root().join("global/MEMORY.md").exists());
+    assert!(!proj_dir.exists());
+    let commits = String::from_utf8_lossy(
+        &Command::new("git").arg("-C").arg(env.memory_root()).args(["rev-list", "--count", "HEAD"]).output().unwrap().stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(commits, "1", "reset must leave single-commit baseline");
 }

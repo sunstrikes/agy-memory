@@ -18,10 +18,10 @@ use codex_memory_core::redact::redact_text;
 use codex_memory_core::storage::truncate_memory_summary;
 use serde_json::{Value, json};
 
-use crate::config::{Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
+use crate::config::{BACKEND_GATEWAY, Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
 use crate::engram::{CONSOLIDATED_TOPIC_PREFIX, EngramReader};
 use crate::repo_id::resolve_repo;
-use crate::sessions::count_backlog;
+use crate::sessions::{count_backlog, count_backlog_global};
 use crate::state_db::{StateDb, now_rfc3339, parse_utc_timestamp};
 use crate::transcript::uri_to_path;
 
@@ -167,7 +167,7 @@ pub fn evaluate_auto_consolidate(
             Ok(Some(db)) => {
                 let last_run = db.last_finished_run(repo_id).ok().flatten().and_then(|r| r.finished_at);
                 let in_flight = db
-                    .has_active_lease_for_scope(repo_id, ctx.now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
+                    .has_active_workspace_lease(ctx.now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
                     .unwrap_or(false);
                 let last_trigger = db.get_meta(&meta_key).ok().flatten();
                 (last_run, in_flight, last_trigger)
@@ -243,12 +243,16 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     let project = project_dir
         .as_ref()
         .and_then(|d| read_summary(&d.join("memory_summary.md"), DEFAULT_PROJECT_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS));
+    let is_gateway = ctx.phase1.backend == BACKEND_GATEWAY;
+    let eval_scope = (!is_gateway).then_some(repo_id.as_deref()).flatten();
     let backlog = if !ctx.auto_consolidate.enabled {
         0
+    } else if is_gateway {
+        count_backlog_global(ctx, current, BACKLOG_WINDOW_DAYS)
     } else {
         count_backlog(ctx, repo_id.as_deref(), current, BACKLOG_WINDOW_DAYS)
     };
-    let auto_eval = evaluate_auto_consolidate(ctx, repo_id.as_deref(), backlog, false);
+    let auto_eval = evaluate_auto_consolidate(ctx, eval_scope, backlog, false);
 
     // Fire-and-forget background update check for root sessions (never awaited, never slows hook).
     if ctx.auto_update.auto_enabled && crate::updater::is_background_check_due(ctx) {
@@ -275,7 +279,7 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
                 }
             }
             if auto_eval.due {
-                let meta_key = StateDb::auto_trigger_meta_key(repo_id.as_deref());
+                let meta_key = StateDb::auto_trigger_meta_key(eval_scope);
                 if let Err(err) = db.set_meta(&meta_key, &now_rfc3339(ctx.now)) {
                     eprintln!("agy-memory hook: failed to record auto-trigger cooldown: {err:#}");
                 }
@@ -284,6 +288,15 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
         Err(err) => {
             eprintln!("agy-memory hook: failed to open state.db in session-start: {err:#}");
         }
+    }
+
+    // In gateway mode, run headless consolidation directly in the background with zero LLM subagent cost.
+    if auto_eval.due && is_gateway {
+        spawn_background_auto_consolidate(cwd.as_deref(), current);
+    }
+
+    if global.is_none() && project.is_none() && (!auto_eval.due || is_gateway) {
+        return Ok(json!({}));
     }
 
     let mut msg = String::from("<agy-memory-context>\n");
@@ -311,7 +324,7 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
         msg.push_str(text);
         msg.push('\n');
     }
-    if auto_eval.due {
+    if auto_eval.due && !is_gateway {
         let reason = auto_eval.reason.as_deref().unwrap_or("threshold met");
         let cwd_display = cwd
             .as_ref()
@@ -334,6 +347,22 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     }
     msg.push_str("</agy-memory-context>");
     Ok(json!({ "injectSteps": [ { "systemMessage": { "systemMessage": msg } } ] }))
+}
+
+fn spawn_background_auto_consolidate(cwd: Option<&Path>, current_conv: Option<&str>) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["consolidate", "auto"]);
+    if let Some(dir) = cwd {
+        cmd.arg("--cwd").arg(dir);
+    }
+    if let Some(conv) = current_conv {
+        cmd.args(["--current-conversation", conv]);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
 }
 
 fn spawn_background_update() {
@@ -450,18 +479,111 @@ fn file_event(ctx: &Ctx, raw: &str) -> Option<UsageEvent> {
         return None;
     }
     let first = rel.components().next()?.as_os_str().to_string_lossy().to_string();
-    if first.starts_with('.') || first.starts_with("state.db") {
+    if first.starts_with('.')
+        || first.starts_with("state.db")
+        || first.starts_with("config.json")
+        || first.starts_with("update-state.json")
+        || first == "phase2_workspace_diff.md"
+    {
+        return None;
+    }
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    // Ignore directory-only paths that carry no specific file read signal.
+    let is_known_dir = matches!(
+        parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        ["global"]
+            | ["projects"]
+            | ["global", "rollout_summaries"]
+            | ["projects", _]
+            | ["projects", _, "rollout_summaries"]
+            | ["extensions"]
+            | ["extensions", "ad_hoc"]
+            | ["extensions", "ad_hoc", "notes"]
+    );
+    if is_known_dir || path.is_dir() {
         return None;
     }
     let repo_id = match first.as_str() {
-        "projects" => rel.components().nth(1).map(|c| c.as_os_str().to_string_lossy().to_string()),
+        "projects" => parts.get(1).cloned(),
         "global" => Some("global".to_string()),
         _ => None,
     };
     Some(UsageEvent { item_key: format!("file:{rel_str}"), kind: "file", repo_id })
 }
 
-/// Memory-root paths referenced by a shell command line.
+const CONTENT_READ_COMMANDS: &[&str] = &["cat", "sed", "head", "tail", "rg", "grep", "awk", "bat"];
+
+fn split_command_segments(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let bytes = command.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b';' | b'\n' => {
+                segments.push(&command[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                segments.push(&command[start..i]);
+                i += 2;
+                start = i;
+            }
+            b'|' => {
+                segments.push(&command[start..i]);
+                i += if bytes.get(i + 1) == Some(&b'|') { 2 } else { 1 };
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < command.len() {
+        segments.push(&command[start..]);
+    }
+    segments
+}
+
+fn segment_is_content_reader(segment: &str) -> bool {
+    for raw in segment.split_whitespace() {
+        let tok = raw.trim_matches(['"', '\'', '(', ')']);
+        if tok.is_empty() {
+            continue;
+        }
+        // Skip leading shell environment assignments (`FOO=bar`).
+        if let Some((name, _)) = tok.split_once('=')
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        return CONTENT_READ_COMMANDS.contains(&base);
+    }
+    false
+}
+
+/// Memory-root paths referenced by content-reading shell command segments.
 fn command_paths(ctx: &Ctx, command: &str) -> Vec<String> {
     let root = ctx.memory_root.to_string_lossy().to_string();
     let root_name = ctx.memory_root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -472,15 +594,32 @@ fn command_paths(ctx: &Ctx, command: &str) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    for token in command.split(|c: char| c.is_whitespace() || "\"'`;|&()<>=,".contains(c)) {
-        if prefixes.iter().any(|p| token == p || token.starts_with(&format!("{p}/"))) {
-            out.push(token.to_string());
+    for seg in split_command_segments(command) {
+        if !segment_is_content_reader(seg) {
+            continue;
+        }
+        for token in seg.split(|c: char| c.is_whitespace() || "\"'`;|&()<>=,".contains(c)) {
+            if prefixes.iter().any(|p| token == p || token.starts_with(&format!("{p}/"))) {
+                out.push(token.to_string());
+            }
         }
     }
     out
 }
 
+fn decode_json_array_arg(args: Option<&Value>, key: &str) -> Option<Vec<Value>> {
+    let v = args?.get(key)?;
+    match v {
+        Value::Array(arr) => Some(arr.clone()),
+        Value::String(s) => serde_json::from_str::<Vec<Value>>(s).ok(),
+        _ => None,
+    }
+}
+
 pub fn usage_events(input: &Value, ctx: &Ctx) -> Vec<UsageEvent> {
+    if is_subagent_session(input) {
+        return Vec::new();
+    }
     let mut events = BTreeSet::new();
     if input.get("error").and_then(Value::as_str).is_some_and(|e| !e.trim().is_empty()) {
         return Vec::new();
@@ -498,6 +637,24 @@ pub fn usage_events(input: &Value, ctx: &Ctx) -> Vec<UsageEvent> {
             if let Some(cmd) = arg_str(args.as_ref(), &["CommandLine", "command", "Command"]) {
                 for token in command_paths(ctx, &cmd) {
                     events.extend(file_event(ctx, &token));
+                }
+            }
+        }
+        n if n == "mcp_agy-fast_fast_read_slices" || n.ends_with("fast_read_slices") => {
+            if let Some(slices) = decode_json_array_arg(args.as_ref(), "slices") {
+                for slice in slices {
+                    if let Some(path) = arg_str(Some(&slice), &["path", "Path"]) {
+                        events.extend(file_event(ctx, &path));
+                    }
+                }
+            }
+        }
+        n if n == "mcp_agy-fast_fast_batch_search" || n.ends_with("fast_batch_search") => {
+            if let Some(queries) = decode_json_array_arg(args.as_ref(), "queries") {
+                for q in queries {
+                    if let Some(path) = arg_str(Some(&q), &["path", "Path", "cwd", "Cwd"]) {
+                        events.extend(file_event(ctx, &path));
+                    }
                 }
             }
         }
@@ -525,6 +682,9 @@ pub fn usage_events(input: &Value, ctx: &Ctx) -> Vec<UsageEvent> {
 }
 
 pub fn post_tool_use(input: &Value, ctx: &Ctx) -> Result<Value> {
+    if is_subagent_session(input) {
+        return Ok(json!({}));
+    }
     let events = usage_events(input, ctx);
     if events.is_empty() {
         return Ok(json!({}));
@@ -642,6 +802,13 @@ mod tests {
             json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls ~/.agy-memory"}}}),
             json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "sqlite3 ~/.agy-memory/state.db .tables"}}}),
             json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/.staging/x/manifest.json"}}}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/config.json"}}}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/update-state.json"}}}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/phase2_workspace_diff.md"}}}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/global"}}}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/projects/p__12345678/rollout_summaries"}}}),
+            json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "rm ~/.agy-memory/global/MEMORY.md && stat ~/.agy-memory/projects/p__12345678/MEMORY.md"}}}),
+            json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/global/MEMORY.md"}}, "conversationId": "sub-1", "rootConversationId": "root-1"}),
             json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/../.ssh/id_rsa"}}}),
             json!({"toolCall": {"name": "mem_save", "args": {"title": "x"}}}),
             json!({"toolCall": {"name": "read_file", "args": {"Path": "~/.agy-memory/global/MEMORY.md"}}, "error": "not found"}),
@@ -692,20 +859,71 @@ mod tests {
         assert_eq!(v.as_object().unwrap().len(), 1);
     }
 
-    fn seed_sessions(c: &Ctx, count: usize) {
+    fn seed_sessions(c: &Ctx, count: usize, ws: &str) {
         let brain = &c.brain_dirs[0];
+        let app_dir = brain.parent().unwrap();
+        fs::create_dir_all(app_dir).unwrap();
+        let conn = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '',
+                workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '',
+                status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false);",
+        )
+        .unwrap();
+        let uris = json!([format!("file://{ws}")]).to_string();
         for i in 0..count {
-            let dir = brain.join(format!("conv-{i}/.system_generated/logs"));
+            let cid = format!("conv-{i}");
+            let dir = brain.join(format!("{cid}/.system_generated/logs"));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("transcript.jsonl"), "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n").unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO conversation_summaries VALUES (?1, ?2, ?3, '', 'IDLE', 0)",
+                rusqlite::params![cid, cid, uris],
+            )
+            .unwrap();
         }
+    }
+
+    #[test]
+    fn post_tool_use_handles_agy_fast_tools() {
+        let tmp = TempDir::new().unwrap();
+        let c = ctx(&tmp);
+        let p1 = json!({
+            "toolCall": {
+                "name": "mcp_agy-fast_fast_read_slices",
+                "args": {
+                    "slices": [
+                        {"path": "~/.agy-memory/global/MEMORY.md", "lineRanges": ["1-20"]},
+                        {"path": "~/.agy-memory/projects/p__12345678/rollout_summaries", "symbols": ["foo"]}
+                    ]
+                }
+            }
+        });
+        let p2 = json!({
+            "toolCall": {
+                "name": "mcp_agy-fast_fast_batch_search",
+                "args": {
+                    "queries": [
+                        {"query": "sqlite", "path": "~/.agy-memory/projects/p__12345678/MEMORY.md"},
+                        {"query": "pref", "cwd": "~/.agy-memory/global"}
+                    ]
+                }
+            }
+        });
+        assert_eq!(run_hook_on_input(HookKind::PostToolUse, &p1.to_string(), &c), "{}");
+        assert_eq!(run_hook_on_input(HookKind::PostToolUse, &p2.to_string(), &c), "{}");
+        let db = StateDb::open(&c.state_db_path()).unwrap();
+        let usage = db.all_usage().unwrap();
+        assert_eq!(usage.len(), 2, "{usage:?}");
+        assert_eq!(usage["file:global/MEMORY.md"].usage_count, 1);
+        assert_eq!(usage["file:projects/p__12345678/MEMORY.md"].usage_count, 1);
     }
 
     #[test]
     fn session_start_auto_consolidate_backlog_threshold_and_cooldown() {
         let tmp = TempDir::new().unwrap();
         let c = ctx(&tmp);
-        seed_sessions(&c, 6);
+        seed_sessions(&c, 6, "/nonexistent/ws");
         let mut later = c.clone();
         later.now = c.now + chrono::Duration::seconds(600);
         // Even with a recent consolidation (< 24h), backlog >= 5 triggers.
@@ -731,13 +949,9 @@ mod tests {
         let out2 = run_hook_on_input(HookKind::SessionStart, &input, &later);
         assert_eq!(out2, "{}");
 
-        // Different repo is NOT suppressed by first repo's cooldown.
+        // Different repo with no attributed sessions is NOT due (unassociated/other-repo excluded).
         let other_input = json!({"cwd": "/nonexistent/other-ws", "conversationId": "conv-0"}).to_string();
-        let v_other: Value = serde_json::from_str(&run_hook_on_input(HookKind::SessionStart, &other_input, &later)).unwrap();
-        assert!(v_other["injectSteps"][0]["systemMessage"]["systemMessage"]
-            .as_str()
-            .unwrap()
-            .contains("<auto-consolidate-due>"));
+        assert_eq!(run_hook_on_input(HookKind::SessionStart, &other_input, &later), "{}");
 
         // After cooldown (60 min) elapses, original repo triggers again.
         let mut after_cd = later.clone();
@@ -756,10 +970,10 @@ mod tests {
     fn session_start_auto_consolidate_time_threshold_and_never_run() {
         let tmp = TempDir::new().unwrap();
         let c = ctx(&tmp);
-        seed_sessions(&c, 2); // conv-0 (current) + conv-1 (1 unconsolidated)
+        let ws = "/nonexistent/time-ws";
+        seed_sessions(&c, 2, ws); // conv-0 (current) + conv-1 (1 unconsolidated)
         let mut later = c.clone();
         later.now = c.now + chrono::Duration::seconds(600);
-        let ws = "/nonexistent/time-ws";
         let repo = resolve_repo(Path::new(ws));
         let input = json!({"cwd": ws, "conversationId": "conv-0"}).to_string();
 
@@ -791,10 +1005,10 @@ mod tests {
     fn session_start_anti_recursion_disabled_and_in_flight_guards() {
         let tmp = TempDir::new().unwrap();
         let c = ctx(&tmp);
-        seed_sessions(&c, 6);
+        let ws = "/nonexistent/guard-ws";
+        seed_sessions(&c, 6, ws);
         let mut later = c.clone();
         later.now = c.now + chrono::Duration::seconds(600);
-        let ws = "/nonexistent/guard-ws";
         let repo = resolve_repo(Path::new(ws));
 
         // 1) Subagent (rootConversationId != conversationId) never receives memory summaries,
@@ -866,7 +1080,7 @@ mod tests {
         fs::create_dir_all(c.project_dir(&repo.repo_id)).unwrap();
         fs::write(c.global_dir().join("memory_summary.md"), "v1\n- Global pref\n").unwrap();
         fs::write(c.project_dir(&repo.repo_id).join("memory_summary.md"), "v1\n- Repo fact\n").unwrap();
-        seed_sessions(&c, 6);
+        seed_sessions(&c, 6, &work.display().to_string());
         let mut later = c.clone();
         later.now = c.now + chrono::Duration::seconds(600);
 
