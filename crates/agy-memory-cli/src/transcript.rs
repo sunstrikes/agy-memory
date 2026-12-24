@@ -576,6 +576,7 @@ pub fn parse_transcript(path: &Path) -> Result<ParsedTranscript> {
     let mut out = ParsedTranscript::default();
     let mut pending_calls: VecDeque<PendingToolCall> = VecDeque::new();
     let mut backfill: HashMap<i64, BackfillTarget> = HashMap::new();
+    let mut git_branch_step: Option<i64> = None;
     for line in reader.split(b'\n') {
         let Ok(bytes) = line else { break };
         if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -588,14 +589,26 @@ pub fn parse_transcript(path: &Path) -> Result<ParsedTranscript> {
         }
         let text = String::from_utf8_lossy(&bytes);
         match serde_json::from_str::<Value>(&text) {
-            Ok(step) => parse_step(&step, &mut out, &mut pending_calls, &mut backfill),
+            Ok(step) => parse_step(&step, &mut out, &mut pending_calls, &mut backfill, &mut git_branch_step),
             Err(_) => out.bad_lines += 1,
         }
     }
     if !backfill.is_empty() {
-        backfill_from_full(&path.with_file_name("transcript_full.jsonl"), &mut out, &backfill);
+        backfill_from_full(
+            &path.with_file_name("transcript_full.jsonl"),
+            &mut out,
+            &backfill,
+            &mut git_branch_step,
+        );
     }
     Ok(out)
+}
+
+fn set_git_branch(out: &mut ParsedTranscript, branch_step: &mut Option<i64>, step_index: i64, branch: String) {
+    if branch_step.is_none_or(|prev| step_index >= prev) {
+        out.git_branch = Some(branch);
+        *branch_step = Some(step_index);
+    }
 }
 
 fn has_truncated_content(step: &Value) -> bool {
@@ -604,7 +617,12 @@ fn has_truncated_content(step: &Value) -> bool {
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("content")))
 }
 
-fn backfill_from_full(full_path: &Path, out: &mut ParsedTranscript, targets: &HashMap<i64, BackfillTarget>) {
+fn backfill_from_full(
+    full_path: &Path,
+    out: &mut ParsedTranscript,
+    targets: &HashMap<i64, BackfillTarget>,
+    git_branch_step: &mut Option<i64>,
+) {
     let Ok(file) = File::open(full_path) else { return };
     let reader = BufReader::new(file);
     let mut found: HashMap<i64, String> = HashMap::with_capacity(targets.len());
@@ -629,11 +647,14 @@ fn backfill_from_full(full_path: &Path, out: &mut ParsedTranscript, targets: &Ha
     if found.is_empty() {
         return;
     }
+    let mut target_steps: Vec<i64> = targets.keys().copied().collect();
+    target_steps.sort_unstable();
     let mut inserted_new = false;
-    for (&step_index, target) in targets {
+    for step_index in target_steps {
+        let target = &targets[&step_index];
         let Some(full_content) = found.get(&step_index) else { continue };
         if let Some(branch) = extract_git_branch(full_content) {
-            out.git_branch = Some(branch);
+            set_git_branch(out, git_branch_step, step_index, branch);
         }
         let (tier, raw) = if target.is_user_input {
             let cleaned = clean_user_input(full_content);
@@ -697,7 +718,7 @@ fn is_valid_branch_name(raw: &str) -> bool {
     )
 }
 
-fn take_branch_token(rest: &str) -> Option<String> {
+fn take_branch_token(rest: &str, allow_semicolon: bool) -> Option<String> {
     let trimmed = rest.trim_start();
     let (token, after) = if let Some(inner) = trimmed.strip_prefix('`') {
         let end = inner.find('`')?;
@@ -716,7 +737,7 @@ fn take_branch_token(rest: &str) -> Option<String> {
     };
     // Reject Rust/JSON field expressions like `git_branch: unit_branch.clone(),`.
     if let Some(next_ch) = after.chars().next()
-        && matches!(next_ch, ',' | '(' | ')' | '{' | '}' | ':' | ';')
+        && (matches!(next_ch, ',' | '(' | ')' | '{' | '}' | ':') || (!allow_semicolon && next_ch == ';'))
     {
         return None;
     }
@@ -729,7 +750,7 @@ fn extract_checkout_branch(text: &str) -> Option<String> {
         let mut rest = text;
         while let Some(idx) = rest.find(needle) {
             let after = &rest[idx + needle.len()..];
-            if let Some(branch) = take_branch_token(after) {
+            if let Some(branch) = take_branch_token(after, true) {
                 found = Some(branch);
             }
             rest = after;
@@ -757,19 +778,19 @@ fn extract_git_branch(text: &str) -> Option<String> {
             }
         }
         if let Some(rest) = stripped.strip_prefix("git_branch:")
-            && let Some(branch) = take_branch_token(rest)
+            && let Some(branch) = take_branch_token(rest, false)
         {
             found = Some(branch);
         }
         if let Some(rest) = stripped.strip_prefix("On branch ")
-            && let Some(branch) = take_branch_token(rest)
+            && let Some(branch) = take_branch_token(rest, false)
         {
             found = Some(branch);
         }
         if let Some(rest) = stripped
             .strip_prefix("Switched to a new branch ")
             .or_else(|| stripped.strip_prefix("Switched to branch "))
-            && let Some(branch) = take_branch_token(rest)
+            && let Some(branch) = take_branch_token(rest, false)
         {
             found = Some(branch);
         }
@@ -814,6 +835,7 @@ fn parse_step(
     out: &mut ParsedTranscript,
     pending_calls: &mut VecDeque<PendingToolCall>,
     backfill: &mut HashMap<i64, BackfillTarget>,
+    git_branch_step: &mut Option<i64>,
 ) {
     let step_type = step.get("type").and_then(Value::as_str).unwrap_or("");
     let step_index = step.get("step_index").and_then(Value::as_i64).unwrap_or(-1);
@@ -828,7 +850,7 @@ fn parse_step(
     if matches!(step_type, "USER_INPUT" | "SYSTEM_MESSAGE" | "GENERIC" | "CHECKPOINT")
         && let Some(branch) = extract_git_branch(content)
     {
-        out.git_branch = Some(branch);
+        set_git_branch(out, git_branch_step, step_index, branch);
     }
     let push = |out: &mut ParsedTranscript, tier: EvidenceTier, raw: String| -> Option<usize> {
         let clipped = clip(raw.trim(), MAX_ROW_CHARS);
@@ -882,7 +904,7 @@ fn parse_step(
                             .map(decode_arg)
                         && let Some(branch) = extract_checkout_branch(&cmd)
                     {
-                        out.git_branch = Some(branch);
+                        set_git_branch(out, git_branch_step, step_index, branch);
                     }
                     let question_summary = if name == "ask_question" {
                         summarize_ask_question(call.get("args").and_then(Value::as_object))
@@ -1419,6 +1441,8 @@ mod tests {
         assert_eq!(extract_git_branch("On branch fix/multi-gap\n").as_deref(), Some("fix/multi-gap"));
         assert_eq!(extract_git_branch("Switched to a new branch 'feat/new-one'\n").as_deref(), Some("feat/new-one"));
         assert_eq!(extract_checkout_branch("git status && git checkout -b feat/cmd-branch && ls").as_deref(), Some("feat/cmd-branch"));
+        assert_eq!(extract_checkout_branch("git checkout -b feat/semi; cargo test").as_deref(), Some("feat/semi"));
+        assert_eq!(extract_git_branch("git_branch: main;"), None);
         assert_eq!(extract_git_branch("pub git_branch: Option<String>,"), None);
         assert_eq!(extract_git_branch("git_branch: unit_branch.clone(),"), None);
         assert_eq!(extract_git_branch("no branch here"), None);
@@ -1431,6 +1455,56 @@ mod tests {
         ];
         let path = write_transcript(tmp.path(), "br", &lines);
         assert_eq!(parse_transcript(&path).unwrap().git_branch.as_deref(), Some("feat/history"));
+
+        // Backfilling an earlier truncated step (step 0: main) must NOT clobber a later branch (step 5: feat/new).
+        let bf_lines = vec![
+            serde_json::json!({"step_index":0,"type":"USER_INPUT","created_at":"t0",
+                "content":"<USER_REQUEST>\nshort", "truncated_fields":["content"]}),
+            serde_json::json!({"step_index":5,"type":"PLANNER_RESPONSE","created_at":"t5","content":"",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"\"git checkout -b feat/new; cargo test\""}}]}),
+            serde_json::json!({"step_index":2,"type":"PLANNER_RESPONSE","created_at":"t2",
+                "content":"partial", "truncated_fields":["content"]}),
+        ];
+        let bf_path = write_transcript(tmp.path(), "br_bf", &bf_lines);
+        let mut full = File::create(bf_path.with_file_name("transcript_full.jsonl")).unwrap();
+        writeln!(
+            full,
+            "{}",
+            serde_json::json!({"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\n[agy-fast startup snapshot] Git: branch `main`\n</USER_REQUEST>"})
+        )
+        .unwrap();
+        writeln!(
+            full,
+            "{}",
+            serde_json::json!({"step_index":2,"type":"PLANNER_RESPONSE","content":"git_branch: feat/mid"})
+        )
+        .unwrap();
+        drop(full);
+        assert_eq!(parse_transcript(&bf_path).unwrap().git_branch.as_deref(), Some("feat/new"));
+
+        // Backfilling multiple steps where the latest step carries the branch picks the highest step_index deterministically.
+        let bf_later = vec![
+            serde_json::json!({"step_index":1,"type":"USER_INPUT","created_at":"t1",
+                "content":"<USER_REQUEST>\nshort", "truncated_fields":["content"]}),
+            serde_json::json!({"step_index":9,"type":"USER_INPUT","created_at":"t9",
+                "content":"<USER_REQUEST>\nshort", "truncated_fields":["content"]}),
+        ];
+        let bf_later_path = write_transcript(tmp.path(), "br_bf2", &bf_later);
+        let mut full2 = File::create(bf_later_path.with_file_name("transcript_full.jsonl")).unwrap();
+        writeln!(
+            full2,
+            "{}",
+            serde_json::json!({"step_index":1,"type":"USER_INPUT","content":"<USER_REQUEST>\nOn branch feat/early\n</USER_REQUEST>"})
+        )
+        .unwrap();
+        writeln!(
+            full2,
+            "{}",
+            serde_json::json!({"step_index":9,"type":"USER_INPUT","content":"<USER_REQUEST>\nOn branch feat/latest\n</USER_REQUEST>"})
+        )
+        .unwrap();
+        drop(full2);
+        assert_eq!(parse_transcript(&bf_later_path).unwrap().git_branch.as_deref(), Some("feat/latest"));
 
         let none_path = write_transcript(tmp.path(), "nobr", &[serde_json::json!({"step_index":0,"type":"USER_INPUT","content":"hello"})]);
         assert_eq!(parse_transcript(&none_path).unwrap().git_branch, None);
