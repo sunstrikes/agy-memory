@@ -300,7 +300,7 @@ export class MemoryApiBridge {
     try {
       const initResult = (await this.sendRequest('ui/initialize', {
         appCapabilities: {},
-        appInfo: { name: 'agy-memory', version: '0.1.1' },
+        appInfo: { name: 'agy-memory', version: '0.1.2' },
         protocolVersion: PROTOCOL_VERSION,
       })) as { hostContext?: HostContextLike } | undefined;
 

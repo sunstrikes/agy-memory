@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-memory",
   "displayName": "agy-memory",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-daemon dual-layer local persistent memory for Antigravity, fusing Engram SQLite FTS5 real-time recall with Codex-style consolidated handbooks.",
   "license": "Apache-2.0",
   "keywords": [
