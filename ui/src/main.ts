@@ -42,6 +42,8 @@ class AgyMemoryApp {
   private listLoading = false;
   private listError: string | null = null;
   private listRequestSeq = 0;
+  private overviewRequestSeq = 0;
+  private userFiltered = false;
   private searchTimer: number | null = null;
   private selectedIds = new Set<number>();
   private filter: OverviewFilterState = {
@@ -150,6 +152,7 @@ class AgyMemoryApp {
 
     this.overviewTab = new OverviewTabView({
       onFilterChange: (patch, resetOffset = true) => {
+        this.userFiltered = true;
         const trashChanged =
           patch.deleted_only !== undefined && patch.deleted_only !== this.filter.deleted_only;
         this.filter = {
@@ -164,6 +167,7 @@ class AgyMemoryApp {
         void this.loadMemories();
       },
       onQueryInput: (query) => {
+        this.userFiltered = true;
         this.filter.query = query;
         this.filter.offset = 0;
         if (this.searchTimer !== null) {
@@ -175,6 +179,7 @@ class AgyMemoryApp {
         }, 280);
       },
       onPageChange: (nextOffset) => {
+        this.userFiltered = true;
         this.filter.offset = nextOffset;
         void this.loadMemories();
       },
@@ -251,25 +256,33 @@ class AgyMemoryApp {
 
   start(root: HTMLElement): void {
     this.rootEl = root;
-    this.renderShell();
-    this.renderActiveTab();
-
+    // Kick off ui/initialize postMessage BEFORE building initial skeleton DOM
+    // so the host handshake overlaps with the first paint.
     void this.bridge.connect({
       onToolInput: () => {
-        this.setStatus('loading', '正在载入面板…');
+        if (!this.overview && !this.listResponse) {
+          this.setStatus('loading', '正在载入面板…');
+        }
       },
-      onInitialOverview: (overview, initialMemories) => {
+      onInitialOverview: (overview, initialMemories, fromLateToolResult) => {
+        if (fromLateToolResult && (this.overview || this.userFiltered)) {
+          return;
+        }
+        ++this.overviewRequestSeq;
         this.overview = overview;
         this.setStatus('ready', `${formatNumber(overview.active_memories)} 条有效记忆`);
-        if (initialMemories) {
+        if (initialMemories && (!fromLateToolResult || !this.listResponse)) {
+          ++this.listRequestSeq;
           this.listResponse = initialMemories;
           this.listLoading = false;
           this.listError = null;
           this.renderActiveTab();
-        } else {
+        } else if (!this.listResponse && !this.listLoading) {
           this.renderActiveTab();
           // Compatibility fallback for older backends without initial_memories
           void this.loadMemories();
+        } else {
+          this.renderActiveTab();
         }
       },
       onFallbackLoad: () => {
@@ -282,6 +295,8 @@ class AgyMemoryApp {
         this.toast.show(`MCP 连接失败：${err.message}`, 'error', 6000);
       },
     });
+    this.renderShell();
+    this.renderActiveTab();
   }
 
   private renderShell(): void {
@@ -439,8 +454,14 @@ class AgyMemoryApp {
   }
 
   private async loadInitialFallback(): Promise<void> {
-    this.setStatus('loading', '正在拉取数据…');
-    await Promise.all([this.loadOverview(), this.loadMemories()]);
+    if (this.overview && this.listResponse) return;
+    if (!this.overview) {
+      this.setStatus('loading', '正在拉取数据…');
+    }
+    const tasks: Promise<void>[] = [];
+    if (!this.overview) tasks.push(this.loadOverview());
+    if (!this.listResponse && !this.listLoading) tasks.push(this.loadMemories());
+    if (tasks.length > 0) await Promise.all(tasks);
   }
 
   private async refreshCurrentTab(): Promise<void> {
@@ -461,12 +482,15 @@ class AgyMemoryApp {
   }
 
   private async loadOverview(): Promise<void> {
+    const reqSeq = ++this.overviewRequestSeq;
     try {
       const ov = await this.bridge.getOverview();
+      if (reqSeq !== this.overviewRequestSeq) return;
       this.overview = ov;
       this.setStatus('ready', `${formatNumber(ov.active_memories)} 条有效记忆`);
       if (this.activeTab === 'overview') this.renderActiveTab();
     } catch (err) {
+      if (reqSeq !== this.overviewRequestSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus('error', '概览加载失败');
       this.toast.show(`获取概览失败：${msg}`, 'error');

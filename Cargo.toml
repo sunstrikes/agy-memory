@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/codex-memory-core",
     "crates/agy-memory-cli",
+    "crates/memory-bench",
 ]
 
 [workspace.package]

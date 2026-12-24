@@ -1,159 +1,128 @@
 # agy-memory
 
-Zero-daemon, 100% local dual-layer persistent memory plugin for Antigravity, combining **Engram** real-time SQLite FTS5 recall with **Codex-style** versioned Markdown handbooks.
+English | [简体中文](README.zh-CN.md)
 
-## Architecture Overview
+Local dual-layer persistent memory plugin for Antigravity. It automatically remembers decisions, bugfixes, and preferences across sessions, distills them into clean Markdown handbooks, and provides a native sidebar dashboard for browsing and configuration.
 
-`agy-memory` pairs two complementary local memory layers with zero background daemons and zero external LLM APIs:
+## Quick Install
 
-1. **Real-Time Full-Text Recall Layer (Engram)**:
-   - Runs `/usr/local/bin/engram mcp --tools=agent,mem_timeline,mem_stats` over stdio MCP backed by SQLite FTS5 (`trigram` tokenizer with native Chinese and English substring recall) at `~/.engram/engram.db` (configurable via `ENGRAM_DATA_DIR`).
-   - During everyday sessions, the model captures high-signal bugfixes, architecture decisions, and preferences via `mem_save` (`What`/`Why`/`Where`/`Learned`, `topic_key`) and retrieves cold history via 3-layer progressive disclosure (`mem_search` -> `mem_timeline` -> `mem_get_observation`).
-   - Engram names projects natively (git remote repo name, else directory basename) and rejects unknown names such as the handbook Repo ID (`<repo_slug>__<hash8>`). The rules therefore bind each conversation with `mem_session_start(id=<conversation ID>, directory=<cwd>)` and save with `session_id`, leaving `project` unset.
-   - Note: Engram v3.9.0 places `mem_timeline` and `mem_stats` in the `admin` profile, so `mcp_config.json` enables `--tools=agent,mem_timeline,mem_stats` to expose 3-layer progressive disclosure without enabling destructive admin tools like `mem_delete`.
+Prebuilt releases support **Linux `x86_64`** and **macOS `arm64`**.
 
-2. **Consolidated Handbook Layer (Codex-Style Rust Core + `/consolidate-memory`)**:
-   - Stores Git-versioned global and per-repository handbooks under `~/.agy-memory/`:
-     - `global/{memory_summary.md, MEMORY.md, rollout_summaries/}` (`memory_summary.md` capped at `<= 1000` tokens / `~3500` chars)
-     - `projects/<repo_id>/{memory_summary.md, MEMORY.md, rollout_summaries/}` (`memory_summary.md` capped at `<= 1500` tokens / `~5200` chars)
-     - `state.db` (SQLite tracking session watermarks, `memory_usage` read heat, `consolidation_runs`, and `meta` auto-trigger cooldowns)
-   - **Lifecycle Hooks (`hooks.json`)**:
-     - `SessionStart` (5s timeout): injects global + current project `memory_summary.md` inside `<agy-memory-context>`, increments summary injection counters in `state.db`, and evaluates Plan B automatic threshold-triggered consolidation (emitting `<auto-consolidate-due>` with the effective `Model` when thresholds, anti-recursion, in-flight, and cooldown checks pass).
-     - `PreToolUse` (3s timeout): returns `{"decision": "allow"}` for read-only Engram MCP tools (`mem_search`, `mem_context`, `mem_timeline`, `mem_get_observation`, `mem_stats`, ...) and `{}` for everything else, so writes and deletes keep normal permission checks.
-     - `PostToolUse` (3s timeout): silently tracks reads of `~/.agy-memory/` handbooks and Engram observations in `state.db` without polluting replies with `<citation_entries>` XML.
-   - **Manual (`/consolidate-memory`) & Automatic Background Consolidation**:
-     - **Manual**: run `/consolidate-memory` on demand using the configured manual model (default `Gemini Helium (Medium)`) for Phase 1 extraction (with a No-op gate) and serialized Phase 2 consolidation, returning a full report.
-     - **Automatic (Plan B)**: when `SessionStart` emits `<auto-consolidate-due>`, the main agent launches one non-blocking background `Memory Consolidator` subagent using the configured auto model (default `Gemini Helium (Low)`) in parallel with answering the user; it runs `prepare -> Phase 1 -> apply-phase1 -> Phase 2 -> finalize` directly inside itself (prioritizing reusable cross-project lessons in `global/`), redacts secrets twice, upserts curated summaries to Engram by `topic_key`, and commits `~/.agy-memory/`.
+### Option 1: Agent Install Prompt (Recommended)
 
-3. **Native Left-Sidebar Memory Dashboard (`agy-memory mcp-ui`)**:
-   - Registers a second stdio MCP server (`memory-ui`) in `mcp_config.json` exposing a single Antigravity MCP App `global` entrypoint titled **「记忆」** (full-page view in the left sidebar; no side-pane `aux_pane` clutter, no resident HTTP daemon, natively compatible with SSH remote sessions).
-   - Serves a zero-CDN single-file HTML bundle embedded directly in `/usr/local/bin/agy-memory` (`ui/dist/index.html`, overrideable via `AGY_MEMORY_UI_HTML` during UI development).
-   - All dashboard data reads and mutations run through `visibility: ["app"]` tools (invisible to the model, zero conversation token overhead):
-     - **记忆总览**: KPI overview, recall counts & creation timestamps, search/filter/sort, pinning with delete guard, soft-delete recycle bin, restore, and FTS5-safe hard delete.
-     - **双层手册**: Browse `global` and per-project `memory_summary.md` (with budget bars & injection counts), `MEMORY.md`, `rollout_summaries/` (with safe deletion + optional paired Engram soft-delete), and `~/.agy-memory` Git history with forward-commit revert.
-     - **配置**: Configure auto/manual consolidation models and trigger thresholds persisted atomically to `~/.agy-memory/config.json`.
-
-## Automatic Background Consolidation (Plan B)
-
-`agy-memory` automatically schedules lightweight in-session background consolidation without any external daemon or cron job:
-
-- **Trigger thresholds** (evaluated on `SessionStart`):
-  - `unconsolidated_sessions >= 5` in the last 7 days, **or**
-  - `unconsolidated_sessions >= 1` **and** either never consolidated or `>= 24` hours since the last finished consolidation for the repository.
-  - Zero unconsolidated sessions never triggers.
-- **Safety guards**:
-  - **Anti-recursion**: `SessionStart` checks `rootConversationId` vs `conversationId` in its hook payload. Subagent sessions (`rootConversationId` present and different from `conversationId`) never receive `<auto-consolidate-due>` and never touch cooldown state.
-  - **Per-repo cooldown**: when a trigger fires, `SessionStart` records `auto_trigger:<repo_id>` in `state.db`'s `meta` table and suppresses repeat triggers for that repository for `60` minutes.
-  - **In-flight guard**: any unfinished `consolidation_runs` row (`finished_at IS NULL`) started within the last `30` minutes suppresses new triggers.
-  - **Non-blocking**: `rules/AGENTS.md` instructs the main agent to launch one background `Memory Consolidator` (`Gemini Helium (Low)`) subagent in parallel and answer the user without waiting.
-
-### Persistent Configuration (`~/.agy-memory/config.json`) & Environment Overrides
-
-Settings are stored in `~/.agy-memory/config.json` (gitignored inside `~/.agy-memory/`, written atomically via `config.json.tmp` -> `rename`, and editable from the **「记忆」->「配置」** tab):
-
-```json
-{
-  "version": 1,
-  "auto_consolidate": {
-    "enabled": true,
-    "model": "Gemini Helium (Low)",
-    "min_sessions": 5,
-    "max_hours": 24
-  },
-  "manual_consolidate": {
-    "model": "Gemini Helium (Medium)"
-  }
-}
-```
-
-Resolution precedence is strictly **Environment Variables > `~/.agy-memory/config.json` > Compiled Defaults** (if `config.json` is missing or corrupt, defaults are used safely):
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `AGY_MEMORY_AUTO_CONSOLIDATE` | enabled (`1`) | Set to `0`, `false`, or `off` to disable automatic background triggers (manual `/consolidate-memory` still works) |
-| `AGY_MEMORY_AUTO_MODEL` | `Gemini Helium (Low)` | Override model used for automatic background consolidation (`<auto-consolidate-due>`) |
-| `AGY_MEMORY_MANUAL_MODEL` | `Gemini Helium (Medium)` | Override model used for manual `/consolidate-memory` runs (`consolidate prepare`) |
-| `AGY_MEMORY_AUTO_CONSOLIDATE_MIN_SESSIONS` | `5` | Minimum unconsolidated sessions in the 7-day window to trigger immediately |
-| `AGY_MEMORY_AUTO_CONSOLIDATE_MAX_HOURS` | `24` | Max hours since last finished run before `>= 1` unconsolidated session triggers |
-| `AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES` | `60` | Minimum minutes between automatic triggers for the same repository |
-| `AGY_MEMORY_UI_HTML` | embedded `ui/dist/index.html` | Optional local HTML file path for hot-reloading the MCP App UI without rebuilding Rust |
-
-To opt out completely and use manual `/consolidate-memory` only:
-
-```bash
-export AGY_MEMORY_AUTO_CONSOLIDATE=0
-```
-
-## Repository Layout
+Paste this prompt into Antigravity (or any coding agent with shell access):
 
 ```text
-agy-memory/
-├── plugin.json                        # Antigravity plugin manifest
-├── mcp_config.json                    # Engram + memory-ui stdio MCP servers
-├── hooks.json                         # SessionStart / PreToolUse / PostToolUse hooks
-├── rules/AGENTS.md                    # Always-on dual-layer read/write memory protocol
-├── skills/consolidate-memory/SKILL.md # /consolidate-memory in-session orchestration skill
-├── ui/                                # Single-file MCP App frontend (Vite + ext-apps -> ui/dist/index.html)
-├── upstream/                          # Pinned openai/codex GitHub links & sync guide
-│   ├── codex-sync.json
-│   └── UPSTREAM_SYNC.md
-└── crates/
-    ├── codex-memory-core/             # Decoupled Rust mirror of openai/codex memory core
-    └── agy-memory-cli/                # Antigravity hooks, transcript parser, SQLite state, consolidation CLI
+Install the agy-memory Antigravity plugin (https://github.com/sunstrikes/agy-memory):
+1. Detect my OS and CPU architecture (prebuilt releases support linux/x86_64 and macos/arm64).
+2. Download the latest `engram` release from `Gentleman-Programming/engram`, verify its SHA-256 against `checksums.txt`, and install `engram` to `/usr/local/bin/engram`.
+3. Download the latest `agy-memory` release tarball from `sunstrikes/agy-memory`, verify its SHA-256 against `SHA256SUMS.txt`, and install `bin/agy-memory` to `/usr/local/bin/agy-memory`. (If no prebuilt archive matches this platform, clone the repo and build from source with `npm --prefix ui ci && npm --prefix ui run build && cargo build --release -p agy-memory-cli`.)
+4. Run `agy plugin validate --strict <plugin_dir>` and `agy plugin install <plugin_dir>`.
+5. Verify with `engram version`, `agy-memory --version`, `agy plugin list`, and `agy-memory status --cwd .`, then report the results briefly.
 ```
 
-## Install & Rebuild
-
-### 1. Install `engram` (Linux x64)
-
-Download the latest `Gentleman-Programming/engram` release (`v3.9.0+`), verify `checksums.txt`, and install to `/usr/local/bin/engram`:
+### Option 2: Prebuilt Release Script
 
 ```bash
-engram version
+set -euo pipefail
+OS="$(uname -s)"; ARCH="$(uname -m)"
+case "${OS}/${ARCH}" in
+  Linux/x86_64) AGY_TARGET="linux-x86_64"; ENGRAM_SUFFIX="linux_amd64.tar.gz" ;;
+  Darwin/arm64) AGY_TARGET="darwin-arm64"; ENGRAM_SUFFIX="darwin_arm64.tar.gz" ;;
+  *) echo "Unsupported prebuilt target: ${OS}/${ARCH}"; exit 1 ;;
+esac
+
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+SUDO=""; [ -w /usr/local/bin ] || SUDO="sudo"
+
+sha256_check() {
+  local actual
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$1" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "$1" | awk '{print $1}')"
+  fi
+  [ "$actual" = "$2" ] || { echo "SHA-256 mismatch for $1"; exit 1; }
+}
+
+fetch_asset() {
+  local repo="$1" match="$2" out="$3" name url
+  read -r name url <<<"$(curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" | python3 -c '
+import json, sys
+m = sys.argv[1].lower()
+for a in json.load(sys.stdin).get("assets", []):
+    if a["name"].lower().endswith(m) or a["name"].lower() == m:
+        print(a["name"], a["browser_download_url"]); break
+' "$match")"
+  [ -n "$name" ] || { echo "Missing asset $match in $repo"; exit 1; }
+  curl -fsSL -o "${out}/${name}" "$url"
+  echo "$name"
+}
+
+ENGRAM_TAR="$(fetch_asset Gentleman-Programming/engram "$ENGRAM_SUFFIX" "$TMP")"
+ENGRAM_SUMS="$(fetch_asset Gentleman-Programming/engram "checksums.txt" "$TMP")"
+sha256_check "${TMP}/${ENGRAM_TAR}" "$(awk -v f="$ENGRAM_TAR" '$2==f || $2=="*"f {print $1; exit}' "${TMP}/${ENGRAM_SUMS}")"
+mkdir -p "${TMP}/engram" && tar -xzf "${TMP}/${ENGRAM_TAR}" -C "${TMP}/engram"
+$SUDO install -m 0755 "$(find "${TMP}/engram" -type f -name engram | head -n1)" /usr/local/bin/engram
+
+AGY_TAR="$(fetch_asset sunstrikes/agy-memory "agy-memory-${AGY_TARGET}.tar.gz" "$TMP")"
+AGY_SUMS="$(fetch_asset sunstrikes/agy-memory "SHA256SUMS.txt" "$TMP")"
+sha256_check "${TMP}/${AGY_TAR}" "$(awk -v f="$AGY_TAR" '$2==f || $2=="*"f {print $1; exit}' "${TMP}/${AGY_SUMS}")"
+mkdir -p "${TMP}/agy" && tar -xzf "${TMP}/${AGY_TAR}" -C "${TMP}/agy"
+$SUDO install -m 0755 "${TMP}/agy/bin/agy-memory" /usr/local/bin/agy-memory
+
+agy plugin validate --strict "${TMP}/agy/plugin"
+agy plugin install "${TMP}/agy/plugin"
+engram version && agy-memory --version && agy plugin list
 ```
 
-### 2. Build & Install `agy-memory` Rust Binary
+### Option 3: Build from Source
+
+Requires Node.js (`22+`), Rust stable, and `engram` (`v3.9.0+`).
 
 ```bash
-cargo test --workspace
+git clone https://github.com/sunstrikes/agy-memory.git && cd agy-memory
+npm --prefix ui ci && npm --prefix ui run build
 cargo build --release -p agy-memory-cli
 install -m 0755 target/release/agy-memory /usr/local/bin/agy-memory
+agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
-### 3. Validate & Install the Antigravity Plugin
+After installation, `agy plugin list` should show `agy-memory` with `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`.
+
+## Features & Usage
+
+| Feature | What it does | How to use |
+|---|---|---|
+| **Auto Save & Recall** | Saves key bugfixes, architecture decisions, and preferences locally in Engram (supports Chinese & English search) and brings relevant context into new sessions. | Works automatically during normal Antigravity chats. |
+| **Dual-Layer Handbooks** | Maintains a compact global summary + per-project handbook under `~/.agy-memory/`. | Loaded automatically at session start; browse or revert in the sidebar panel. |
+| **Manual Consolidation** | Distills recent sessions (default: last 7 days, up to 20 sessions) into updated handbooks and syncs summaries back to Engram. | Run `/consolidate-memory` in chat. |
+| **Auto Background Consolidation** | Automatically triggers a lightweight background consolidation when a repo accumulates `>= 5` new sessions or hasn't been consolidated for `>= 24h` (with `>= 1` new session). | Enabled by default; adjust or turn off in **记忆 → 配置**. |
+| **Gateway Direct Mode** | Runs consolidation directly against your own HTTP LLM gateway (e.g., local `codex-mixin` at `http://127.0.0.1:8241`) to cut Antigravity token usage, with optional fallback to native Gemini models. | Switch backend, fetch `/v1/models`, and pick a model in **记忆 → 配置**. |
+| **Sidebar Dashboard (`记忆`)** | Full-page UI in Antigravity's left sidebar with zero extra daemon: search, pin, soft/hard delete memories; inspect handbooks & Git history; edit settings and hot-restart the UI server. | Click **记忆** in Antigravity's left sidebar (**记忆总览** / **双层手册** / **配置**). |
+| **Auto Updates** | Checks for updates for both `agy-memory` and `engram` with checksum verification and automatic rollback on failure (`stable` / `beta` channels). | Manage in **记忆 → 配置**, or run `agy-memory update`. |
+
+## Configuration
+
+Most settings can be changed directly in **记忆 → 配置** (saved to `~/.agy-memory/config.json`, no Antigravity restart needed).
+
+For quick overrides via environment variables:
 
 ```bash
-agy plugin validate --strict /path/to/agy-memory
-agy plugin install /path/to/agy-memory
-agy plugin list
+export AGY_MEMORY_AUTO_CONSOLIDATE=0   # Disable automatic background consolidation
+export AGY_MEMORY_AUTO_UPDATE=0        # Disable background update checks
+export ENGRAM_DATA_DIR=/custom/path    # Use a custom Engram database directory
 ```
 
-Expected `agy plugin list` components: `1 skill, 1 rule, 2 MCP servers, 1 hook` (`engram`, `memory-ui`).
+## Common Commands
 
-## Usage
+```bash
+agy-memory status --cwd .              # Check workspace Repo ID, backlog, and summary budgets
+agy-memory gateway models              # List models from the configured gateway
+agy-memory update --check --target all # Check updates for agy-memory and engram
+agy-memory update --target agy_memory  # Update agy-memory (use --target engram or all)
+```
 
-- **Check workspace memory status** (includes `auto_consolidate_due`, `auto_consolidate_reason`, and `last_auto_trigger_at` in both human and `--json` output):
-  ```bash
-  /usr/local/bin/agy-memory status --cwd .
-  /usr/local/bin/agy-memory status --cwd . --json
-  ```
-- **Real-time recall & save**: Automatic via `rules/AGENTS.md` and the `engram` MCP server during normal Antigravity sessions.
-- **Consolidate recent sessions**: Run `/consolidate-memory` in Antigravity (default window: last `7` days, up to `20` sessions). Pass `--no-engram-sync` during `finalize` if you only want local Markdown updates.
-- **Strict validation & single-commit baseline**: `finalize` strictly validates `v1` + 4 required headings + whitelist paths + zero symlinks + token/char budgets (never silently truncates; restores previous valid baseline on failure) and resets `~/.agy-memory/.git` to a single commit so deleted memories never linger in git history.
-- **Audit or check status**:
-  ```bash
-  /usr/local/bin/agy-memory status --cwd . --json
-  /usr/local/bin/agy-memory update --check --target all
-  /usr/local/bin/agy-memory update --target agy_memory
-  /usr/local/bin/agy-memory update --target engram
-  ```
-- **Background & one-click updates**: supports `stable` / `beta` channels via `~/.agy-memory/config.json` (`update.{auto_enabled,channel,check_interval_hours}` or `AGY_MEMORY_AUTO_UPDATE` / `AGY_MEMORY_UPDATE_CHANNEL`), SHA-256 verification, anti-retag checks, smoke tests, and automatic rollback on failure. GitHub Actions (`.github/workflows/release.yml`) publishes `linux-x86_64` and `darwin-arm64` archives plus `SHA256SUMS.txt` on `v*` tags.
-- **Isolate Engram database (optional)**: Set `ENGRAM_DATA_DIR` in `mcp_config.json` or your shell environment; by default `~/.engram/engram.db` is shared cleanly across local agents.
+## Credits & License
 
-## Upstream Codex Memory Sync
-
-`crates/codex-memory-core/` intentionally mirrors [`openai/codex` (`codex-rs/memories/`)](https://github.com/openai/codex/tree/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories) with clean Antigravity decoupling without vendoring upstream source files. See [`upstream/UPSTREAM_SYNC.md`](upstream/UPSTREAM_SYNC.md) and [`upstream/codex-sync.json`](upstream/codex-sync.json) for the pinned commit SHA, GitHub links, file mapping, and upgrade checklist.
-
-## License
-
-Licensed under the [Apache License 2.0](LICENSE), with attribution to `openai/codex` for derived memory prompts and core consolidation architecture.
+Licensed under [Apache License 2.0](LICENSE). Consolidation architecture is adapted from [`openai/codex`](https://github.com/openai/codex/tree/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories) (see [`upstream/UPSTREAM_SYNC.md`](upstream/UPSTREAM_SYNC.md)).

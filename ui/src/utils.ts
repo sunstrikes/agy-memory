@@ -9,7 +9,13 @@ export function escapeHtml(input: string): string {
 
 export function formatNumber(n: number | null | undefined): string {
   if (n === null || n === undefined || Number.isNaN(n)) return '0';
-  return n.toLocaleString('zh-CN');
+  if (!Number.isFinite(n)) return String(n);
+  const raw = String(n);
+  if (raw.includes('e') || raw.includes('E')) return raw;
+  const dotIdx = raw.indexOf('.');
+  const intPart = dotIdx >= 0 ? raw.slice(0, dotIdx) : raw;
+  const fracPart = dotIdx >= 0 ? raw.slice(dotIdx) : '';
+  return intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + fracPart;
 }
 
 export function formatBytes(bytes: number): string {

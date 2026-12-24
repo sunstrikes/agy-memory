@@ -320,21 +320,24 @@ impl StateDb {
         Ok(())
     }
 
-    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+    fn table_columns(&self, table: &str) -> Result<HashSet<String>> {
+        let mut cols = HashSet::new();
         let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
         for name in names {
-            if name?.eq_ignore_ascii_case(column) {
-                return Ok(true);
-            }
+            cols.insert(name?.to_ascii_lowercase());
         }
-        Ok(false)
+        Ok(cols)
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        Ok(self.table_columns(table)?.contains(&column.to_ascii_lowercase()))
     }
 
     // ---------------------------------------------------------------- sessions
 
-    fn opt_col_expr(&self, table: &str, col: &str, fallback_expr: &str) -> String {
-        if self.has_column(table, col).unwrap_or(false) {
+    fn opt_col_from(cols: &HashSet<String>, col: &str, fallback_expr: &str) -> String {
+        if cols.contains(col) {
             col.to_string()
         } else {
             format!("{fallback_expr} AS {col}")
@@ -342,13 +345,14 @@ impl StateDb {
     }
 
     fn sessions_select(&self) -> String {
-        let fail_count = if self.has_column("sessions", "fail_count").unwrap_or(false) {
+        let cols = self.table_columns("sessions").unwrap_or_default();
+        let fail_count = if cols.contains("fail_count") {
             "COALESCE(fail_count, 0)".to_string()
         } else {
             "0".to_string()
         };
-        let retry_after = self.opt_col_expr("sessions", "retry_after", "NULL");
-        let last_error = self.opt_col_expr("sessions", "last_error", "NULL");
+        let retry_after = Self::opt_col_from(&cols, "retry_after", "NULL");
+        let last_error = Self::opt_col_from(&cols, "last_error", "NULL");
         format!(
             "SELECT conversation_id, source_path, repo_id, last_mtime, last_line_count,
                     consolidated_at, status, run_id, {fail_count}, {retry_after}, {last_error}
@@ -356,8 +360,8 @@ impl StateDb {
         )
     }
 
-    fn runs_select(&self) -> String {
-        let c = |col: &str| self.opt_col_expr("consolidation_runs", col, "NULL");
+    fn runs_select_with_cols(&self, cols: &HashSet<String>) -> String {
+        let c = |col: &str| Self::opt_col_from(cols, col, "NULL");
         format!(
             "SELECT run_id, started_at, finished_at, repo_id, sessions_processed, engram_synced,
                     commit_sha, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
@@ -374,6 +378,11 @@ impl StateDb {
             c("lease_expires_at"),
             c("owner_token"),
         )
+    }
+
+    fn runs_select(&self) -> String {
+        let cols = self.table_columns("consolidation_runs").unwrap_or_default();
+        self.runs_select_with_cols(&cols)
     }
 
     pub fn all_sessions(&self) -> Result<HashMap<String, SessionRow>> {
@@ -697,7 +706,8 @@ impl StateDb {
 
     /// Most recent finished run (excluding failed runs), optionally restricted to a repo.
     pub fn last_finished_run(&self, repo_id: Option<&str>) -> Result<Option<RunRow>> {
-        let status_filter = if self.has_column("consolidation_runs", "status").unwrap_or(false) {
+        let cols = self.table_columns("consolidation_runs").unwrap_or_default();
+        let status_filter = if cols.contains("status") {
             "AND COALESCE(status, 'finished') != 'failed'"
         } else {
             ""
@@ -707,14 +717,15 @@ impl StateDb {
                {status_filter}
                AND (?1 IS NULL OR repo_id = ?1)
              ORDER BY finished_at DESC, rowid DESC LIMIT 1",
-            self.runs_select()
+            self.runs_select_with_cols(&cols)
         );
         Ok(self.conn.query_row(&sql, [repo_id], run_from_row).optional()?)
     }
 
     /// Returns an active unfinished run lease across the workspace, if any.
     pub fn active_workspace_lease(&self, now: DateTime<Utc>, fallback_window: chrono::Duration) -> Result<Option<RunRow>> {
-        let status_filter = if self.has_column("consolidation_runs", "status").unwrap_or(false) {
+        let cols = self.table_columns("consolidation_runs").unwrap_or_default();
+        let status_filter = if cols.contains("status") {
             "AND COALESCE(status, 'prepared') NOT IN ('finished', 'failed')"
         } else {
             ""
@@ -723,7 +734,7 @@ impl StateDb {
             "{} WHERE (finished_at IS NULL OR trim(finished_at) = '')
                {status_filter}
              ORDER BY started_at DESC, rowid DESC",
-            self.runs_select()
+            self.runs_select_with_cols(&cols)
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], run_from_row)?;
@@ -743,7 +754,8 @@ impl StateDb {
         now: DateTime<Utc>,
         fallback_window: chrono::Duration,
     ) -> Result<bool> {
-        let status_filter = if self.has_column("consolidation_runs", "status").unwrap_or(false) {
+        let cols = self.table_columns("consolidation_runs").unwrap_or_default();
+        let status_filter = if cols.contains("status") {
             "AND COALESCE(status, 'prepared') NOT IN ('finished', 'failed')"
         } else {
             ""
@@ -752,7 +764,7 @@ impl StateDb {
             "{} WHERE (finished_at IS NULL OR trim(finished_at) = '')
                {status_filter}
                AND (?1 IS NULL OR repo_id = ?1)",
-            self.runs_select()
+            self.runs_select_with_cols(&cols)
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([repo_id], run_from_row)?;

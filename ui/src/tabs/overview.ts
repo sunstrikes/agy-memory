@@ -83,6 +83,13 @@ export class OverviewTabView {
   private trashBtn: HTMLButtonElement | null = null;
   private callbacks: OverviewTabCallbacks;
   private currentItems: MemoryListItem[] = [];
+  private currentItemById = new Map<number, MemoryListItem>();
+  private currentPageIds: number[] = [];
+  private currentSelectedIds: Set<number> = new Set();
+  private currentHasPrev = false;
+  private currentHasNext = false;
+  private currentOffset = 0;
+  private currentLimit = 25;
   private lastKpiOverview: OverviewData | null | undefined = undefined;
   private lastKpiProject = '';
 
@@ -175,12 +182,134 @@ export class OverviewTabView {
       this.callbacks.onFilterChange({ deleted_only: !active }, true);
     });
 
+    // Event delegation avoids allocating ~150 per-row listeners on every render.
+    this.kpiEl?.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      const projBtn = target?.closest<HTMLButtonElement>('[data-kpi-project]');
+      if (projBtn) {
+        const proj = projBtn.dataset.kpiProject || '';
+        const next = this.lastKpiProject === proj ? '' : proj;
+        this.callbacks.onFilterChange({ project: next }, true);
+        return;
+      }
+      const memBtn = target?.closest<HTMLButtonElement>('[data-kpi-memory]');
+      if (memBtn) {
+        const id = Number(memBtn.dataset.kpiMemory);
+        if (Number.isFinite(id)) this.callbacks.onOpenMemoryDetail(id);
+      }
+    });
+
+    this.bulkEl?.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-bulk-clear]')) {
+        this.callbacks.onClearSelection();
+        return;
+      }
+      const ids = Array.from(this.currentSelectedIds);
+      if (ids.length === 0) return;
+      if (target?.closest('[data-bulk-pin]')) {
+        this.callbacks.onBatchPin(ids, true);
+      } else if (target?.closest('[data-bulk-unpin]')) {
+        this.callbacks.onBatchPin(ids, false);
+      } else if (target?.closest('[data-bulk-restore]')) {
+        this.callbacks.onRestore(ids);
+      } else if (target?.closest('[data-bulk-soft-delete]')) {
+        this.callbacks.onSoftDelete(this.resolveSelectedItems(ids, null));
+      } else if (target?.closest('[data-bulk-hard-delete]')) {
+        this.callbacks.onHardDelete(this.resolveSelectedItems(ids, 'deleted'));
+      }
+    });
+
+    this.tableEl?.addEventListener('change', (e) => {
+      const target = e.target as HTMLInputElement | null;
+      if (!target) return;
+      if (target.matches('[data-check-all]')) {
+        this.callbacks.onToggleSelectAll(this.currentPageIds, target.checked);
+      } else if (target.matches('[data-row-check]')) {
+        this.callbacks.onToggleSelect(Number(target.dataset.rowCheck), target.checked);
+      }
+    });
+
+    this.tableEl?.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest('[data-row-check], [data-check-all]')) {
+        return;
+      }
+      const pinBtn = target.closest<HTMLButtonElement>('[data-row-pin]');
+      if (pinBtn) {
+        const item = this.currentItemById.get(Number(pinBtn.dataset.rowPin));
+        if (item) this.callbacks.onTogglePin(item);
+        return;
+      }
+      const softBtn = target.closest<HTMLButtonElement>('[data-row-soft-delete]');
+      if (softBtn) {
+        const item = this.currentItemById.get(Number(softBtn.dataset.rowSoftDelete));
+        if (item) this.callbacks.onSoftDelete([item]);
+        return;
+      }
+      const restoreBtn = target.closest<HTMLButtonElement>('[data-row-restore]');
+      if (restoreBtn) {
+        this.callbacks.onRestore([Number(restoreBtn.dataset.rowRestore)]);
+        return;
+      }
+      const hardBtn = target.closest<HTMLButtonElement>('[data-row-hard-delete]');
+      if (hardBtn) {
+        const item = this.currentItemById.get(Number(hardBtn.dataset.rowHardDelete));
+        if (item) this.callbacks.onHardDelete([item]);
+        return;
+      }
+      if (target.closest('[data-page-prev]')) {
+        if (this.currentHasPrev) {
+          this.callbacks.onPageChange(Math.max(0, this.currentOffset - this.currentLimit));
+        }
+        return;
+      }
+      if (target.closest('[data-page-next]')) {
+        if (this.currentHasNext) {
+          this.callbacks.onPageChange(this.currentOffset + this.currentLimit);
+        }
+        return;
+      }
+      const row = target.closest<HTMLTableRowElement>('tr[data-row-id]');
+      if (row) {
+        this.callbacks.onOpenMemoryDetail(Number(row.dataset.rowId));
+      }
+    });
+
     this.update(vm);
+  }
+
+  private resolveSelectedItems(ids: number[], deletedAt: string | null): MemoryListItem[] {
+    const selectedItems = this.currentItems.filter((it) => this.currentSelectedIds.has(it.id));
+    if (selectedItems.length === ids.length) return selectedItems;
+    return ids.map(
+      (id) =>
+        this.currentItemById.get(id) ?? {
+          id,
+          title: `#${id}`,
+          preview: '',
+          mem_type: '',
+          project: '',
+          scope: '',
+          topic_key: null,
+          pinned: false,
+          created_at: '',
+          updated_at: '',
+          deleted_at: deletedAt,
+          revision_count: 1,
+          usage_count: 0,
+          last_usage: null,
+          is_important: false,
+        },
+    );
   }
 
   update(vm: OverviewViewModel): void {
     if (!this.container) return;
     this.currentItems = vm.list?.items ?? [];
+    this.currentItemById = new Map(this.currentItems.map((it) => [it.id, it]));
+    this.currentSelectedIds = vm.selectedIds;
     this.renderKpis(vm);
     this.syncToolbar(vm);
     this.renderBulkBar(vm);
@@ -335,21 +464,6 @@ export class OverviewTabView {
         </div>
       </div>
     `;
-
-    this.kpiEl.querySelectorAll<HTMLButtonElement>('[data-kpi-project]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const proj = btn.dataset.kpiProject || '';
-        const next = vm.filter.project === proj ? '' : proj;
-        this.callbacks.onFilterChange({ project: next }, true);
-      });
-    });
-
-    this.kpiEl.querySelectorAll<HTMLButtonElement>('[data-kpi-memory]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = Number(btn.dataset.kpiMemory);
-        if (Number.isFinite(id)) this.callbacks.onOpenMemoryDetail(id);
-      });
-    });
   }
 
   private syncToolbar(vm: OverviewViewModel): void {
@@ -415,8 +529,6 @@ export class OverviewTabView {
       this.bulkEl.innerHTML = '';
       return;
     }
-    const ids = Array.from(vm.selectedIds);
-    const selectedItems = this.currentItems.filter((it) => vm.selectedIds.has(it.id));
 
     this.bulkEl.innerHTML = `
       <div class="bulk-bar">
@@ -440,71 +552,6 @@ export class OverviewTabView {
         </div>
       </div>
     `;
-
-    this.bulkEl.querySelector('[data-bulk-clear]')?.addEventListener('click', () => {
-      this.callbacks.onClearSelection();
-    });
-    this.bulkEl.querySelector('[data-bulk-pin]')?.addEventListener('click', () => {
-      this.callbacks.onBatchPin(ids, true);
-    });
-    this.bulkEl.querySelector('[data-bulk-unpin]')?.addEventListener('click', () => {
-      this.callbacks.onBatchPin(ids, false);
-    });
-    this.bulkEl.querySelector('[data-bulk-soft-delete]')?.addEventListener('click', () => {
-      const itemsToUse: MemoryListItem[] =
-        selectedItems.length === ids.length
-          ? selectedItems
-          : ids.map(
-              (id) =>
-                selectedItems.find((s) => s.id === id) ?? {
-                  id,
-                  title: `#${id}`,
-                  preview: '',
-                  mem_type: '',
-                  project: '',
-                  scope: '',
-                  topic_key: null,
-                  pinned: false,
-                  created_at: '',
-                  updated_at: '',
-                  deleted_at: null,
-                  revision_count: 1,
-                  usage_count: 0,
-                  last_usage: null,
-                  is_important: false,
-                },
-            );
-      this.callbacks.onSoftDelete(itemsToUse);
-    });
-    this.bulkEl.querySelector('[data-bulk-restore]')?.addEventListener('click', () => {
-      this.callbacks.onRestore(ids);
-    });
-    this.bulkEl.querySelector('[data-bulk-hard-delete]')?.addEventListener('click', () => {
-      const itemsToUse: MemoryListItem[] =
-        selectedItems.length === ids.length
-          ? selectedItems
-          : ids.map(
-              (id) =>
-                selectedItems.find((s) => s.id === id) ?? {
-                  id,
-                  title: `#${id}`,
-                  preview: '',
-                  mem_type: '',
-                  project: '',
-                  scope: '',
-                  topic_key: null,
-                  pinned: false,
-                  created_at: '',
-                  updated_at: '',
-                  deleted_at: 'deleted',
-                  revision_count: 1,
-                  usage_count: 0,
-                  last_usage: null,
-                  is_important: false,
-                },
-            );
-      this.callbacks.onHardDelete(itemsToUse);
-    });
   }
 
   private renderTable(vm: OverviewViewModel): void {
@@ -548,6 +595,7 @@ export class OverviewTabView {
     }
 
     const pageIds = items.map((it) => it.id);
+    this.currentPageIds = pageIds;
     const allChecked = pageIds.length > 0 && pageIds.every((id) => vm.selectedIds.has(id));
     const someChecked = !allChecked && pageIds.some((id) => vm.selectedIds.has(id));
 
@@ -640,6 +688,10 @@ export class OverviewTabView {
     const totalPages = Math.max(1, Math.ceil(total / Math.max(1, limit)));
     const hasPrev = offset > 0;
     const hasNext = offset + limit < total;
+    this.currentHasPrev = hasPrev;
+    this.currentHasNext = hasNext;
+    this.currentOffset = offset;
+    this.currentLimit = limit;
 
     this.tableEl.innerHTML = `
       <div class="table-scroll" style="${vm.listLoading ? 'opacity:0.65;' : ''}">
@@ -673,62 +725,6 @@ export class OverviewTabView {
     const checkAll = this.tableEl.querySelector<HTMLInputElement>('[data-check-all]');
     if (checkAll) {
       checkAll.indeterminate = someChecked;
-      checkAll.addEventListener('change', () => {
-        this.callbacks.onToggleSelectAll(pageIds, checkAll.checked);
-      });
     }
-
-    const itemById = new Map(items.map((it) => [it.id, it]));
-
-    this.tableEl.querySelectorAll<HTMLInputElement>('[data-row-check]').forEach((cb) => {
-      cb.addEventListener('click', (e) => e.stopPropagation());
-      cb.addEventListener('change', () => {
-        this.callbacks.onToggleSelect(Number(cb.dataset.rowCheck), cb.checked);
-      });
-    });
-
-    this.tableEl.querySelectorAll<HTMLButtonElement>('[data-row-pin]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const item = itemById.get(Number(btn.dataset.rowPin));
-        if (item) this.callbacks.onTogglePin(item);
-      });
-    });
-
-    this.tableEl.querySelectorAll<HTMLButtonElement>('[data-row-soft-delete]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const item = itemById.get(Number(btn.dataset.rowSoftDelete));
-        if (item) this.callbacks.onSoftDelete([item]);
-      });
-    });
-
-    this.tableEl.querySelectorAll<HTMLButtonElement>('[data-row-restore]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.callbacks.onRestore([Number(btn.dataset.rowRestore)]);
-      });
-    });
-
-    this.tableEl.querySelectorAll<HTMLButtonElement>('[data-row-hard-delete]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const item = itemById.get(Number(btn.dataset.rowHardDelete));
-        if (item) this.callbacks.onHardDelete([item]);
-      });
-    });
-
-    this.tableEl.querySelectorAll<HTMLTableRowElement>('tr[data-row-id]').forEach((tr) => {
-      tr.addEventListener('click', () => {
-        this.callbacks.onOpenMemoryDetail(Number(tr.dataset.rowId));
-      });
-    });
-
-    this.tableEl.querySelector('[data-page-prev]')?.addEventListener('click', () => {
-      if (hasPrev) this.callbacks.onPageChange(Math.max(0, offset - limit));
-    });
-    this.tableEl.querySelector('[data-page-next]')?.addEventListener('click', () => {
-      if (hasNext) this.callbacks.onPageChange(offset + limit);
-    });
   }
 }

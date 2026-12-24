@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::Result;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::{ConfigData, Ctx, ENV_UI_HTML};
@@ -774,20 +775,102 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(Framing, St
     }
 }
 
-fn write_frame<W: Write>(writer: &mut W, framing: Framing, payload: &Value) -> io::Result<()> {
-    let serialized = serde_json::to_string(payload)
+#[derive(Serialize)]
+struct UiResourceMeta {
+    #[serde(rename = "prefersBorder")]
+    prefers_border: bool,
+}
+
+#[derive(Serialize)]
+struct ResourceMetaEnvelope {
+    ui: UiResourceMeta,
+}
+
+#[derive(Serialize)]
+struct BorrowedResourceContent<'a> {
+    uri: &'static str,
+    #[serde(rename = "mimeType")]
+    mime_type: &'static str,
+    text: &'a str,
+    #[serde(rename = "_meta")]
+    meta: ResourceMetaEnvelope,
+}
+
+#[derive(Serialize)]
+struct BorrowedResourcesReadResult<'a> {
+    contents: [BorrowedResourceContent<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct BorrowedJsonRpcOk<'a, T: Serialize> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: T,
+}
+
+fn write_frame_serializable<W: Write, T: Serialize>(
+    writer: &mut W,
+    framing: Framing,
+    payload: &T,
+) -> io::Result<()> {
+    let serialized = serde_json::to_vec(payload)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     match framing {
         Framing::NewlineJson => {
-            writer.write_all(serialized.as_bytes())?;
+            writer.write_all(&serialized)?;
             writer.write_all(b"\n")?;
         }
         Framing::ContentLength => {
             write!(writer, "Content-Length: {}\r\n\r\n", serialized.len())?;
-            writer.write_all(serialized.as_bytes())?;
+            writer.write_all(&serialized)?;
         }
     }
     writer.flush()
+}
+
+fn write_frame<W: Write>(writer: &mut W, framing: Framing, payload: &Value) -> io::Result<()> {
+    write_frame_serializable(writer, framing, payload)
+}
+
+/// Write `resources/read` directly from the borrowed HTML buffer without cloning it into `Value`.
+fn try_write_ui_resource_direct<W: Write>(
+    writer: &mut W,
+    framing: Framing,
+    msg: &Value,
+) -> io::Result<bool> {
+    if msg.get("method").and_then(Value::as_str) != Some("resources/read") {
+        return Ok(false);
+    }
+    let Some(id) = msg.get("id") else {
+        return Ok(false);
+    };
+    let uri = msg
+        .get("params")
+        .and_then(|p| p.get("uri"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if uri != UI_RESOURCE_URI {
+        return Ok(false);
+    }
+    let html = load_ui_html();
+    let payload = BorrowedJsonRpcOk {
+        jsonrpc: "2.0",
+        id,
+        result: BorrowedResourcesReadResult {
+            contents: [BorrowedResourceContent {
+                uri: UI_RESOURCE_URI,
+                mime_type: UI_RESOURCE_MIME,
+                text: html.as_ref(),
+                meta: ResourceMetaEnvelope {
+                    ui: UiResourceMeta {
+                        prefers_border: false,
+                    },
+                },
+            }],
+        },
+    };
+    write_frame_serializable(writer, framing, &payload)?;
+    Ok(true)
 }
 
 /// Run the MCP stdio loop against arbitrary reader/writer streams (used by tests & main).
@@ -812,6 +895,9 @@ fn serve_io_with_restart<R: Read, W: Write>(
                 continue;
             }
         };
+        if try_write_ui_resource_direct(&mut output, framing, &parsed)? {
+            continue;
+        }
         let (resp, action) = handle_jsonrpc_message_with_action(ctx, &parsed);
         if let Some(resp) = resp {
             write_frame(&mut output, framing, &resp)?;

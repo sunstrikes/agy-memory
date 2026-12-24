@@ -21,8 +21,8 @@ import type {
 
 const PROTOCOL_VERSION = '2026-01-26';
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
-const FALLBACK_NO_INPUT_MS = 400;
-const FALLBACK_AFTER_INPUT_MS = 5_000;
+const FALLBACK_NO_INPUT_MS = 120;
+const FALLBACK_AFTER_INPUT_MS = 350;
 
 type CallToolResultLike = {
   content?: Array<{ type?: string; text?: string }>;
@@ -107,7 +107,7 @@ function isListMemoriesResponse(val: unknown): val is ListMemoriesResponse {
 
 export interface BridgeHandlers {
   onToolInput?: () => void;
-  onInitialOverview: (overview: OverviewData, initialMemories?: ListMemoriesResponse) => void;
+  onInitialOverview: (overview: OverviewData, initialMemories?: ListMemoriesResponse, fromLateToolResult?: boolean) => void;
   onFallbackLoad: () => void;
   onConnectError?: (err: Error) => void;
 }
@@ -190,13 +190,13 @@ export class MemoryApiBridge {
       const initialMemories = isListMemoriesResponse(payload.initial_memories)
         ? payload.initial_memories
         : undefined;
-      handlers.onInitialOverview(payload.overview, initialMemories);
+      handlers.onInitialOverview(payload.overview, initialMemories, this.fallbackTriggered);
       return true;
     }
     if (isOverviewData(payload)) {
       this.initialResultReceived = true;
       this.clearFallbackTimer();
-      handlers.onInitialOverview(payload);
+      handlers.onInitialOverview(payload, undefined, this.fallbackTriggered);
       return true;
     }
     return false;
