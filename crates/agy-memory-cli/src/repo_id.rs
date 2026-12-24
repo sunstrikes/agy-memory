@@ -22,6 +22,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 const MAX_SLUG_LEN: usize = 40;
+const MAX_TOPIC_STEM_LEN: usize = 53;
+const MAX_TOPIC_PREFIX_LEN: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -125,6 +127,53 @@ pub fn sanitize_slug(raw: &str) -> String {
     if slug.is_empty() { "repo".to_string() } else { slug }
 }
 
+/// Sanitize a rollout/topic stem while preserving a trailing `-<hash4>`
+/// (4 ASCII alphanumeric base62 chars) verbatim and case-sensitively.
+///
+/// With a trailing `-<hash4>`, the prefix is lowercased to `[a-z0-9_-]`
+/// (collapsing repeated separators and stripping leading/trailing separators),
+/// capped at 48 chars, and `-<hash4>` is re-attached unchanged. Without a
+/// trailing `-<hash4>`, the whole stem is sanitized and capped at 53 chars.
+pub fn sanitize_topic_stem(stem: &str) -> String {
+    let trimmed = stem.trim();
+    if let Some((prefix, hash4)) = trimmed.rsplit_once('-')
+        && hash4.len() == 4
+        && hash4.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        let clean_prefix = sanitize_topic_chars(prefix, MAX_TOPIC_PREFIX_LEN);
+        return if clean_prefix.is_empty() {
+            hash4.to_string()
+        } else {
+            format!("{clean_prefix}-{hash4}")
+        };
+    }
+    let clean = sanitize_topic_chars(trimmed, MAX_TOPIC_STEM_LEN);
+    if clean.is_empty() { "topic".to_string() } else { clean }
+}
+
+fn sanitize_topic_chars(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    let mut last_sep = true;
+    for ch in raw.chars().flat_map(|c| c.to_lowercase()) {
+        if out.len() >= max_len {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_sep = false;
+        } else if ch == '_' {
+            if !last_sep {
+                out.push('_');
+                last_sep = true;
+            }
+        } else if !last_sep {
+            out.push('-');
+            last_sep = true;
+        }
+    }
+    out.trim_matches(|c| c == '-' || c == '_').to_string()
+}
+
 /// Is `s` a well-formed Repo ID (`<slug>__<8 hex>`)?
 pub fn is_valid_repo_id(s: &str) -> bool {
     match s.rsplit_once("__") {
@@ -153,9 +202,19 @@ pub fn normalize_remote_url(url: &str) -> Option<String> {
         if before.contains('/') || before.is_empty() {
             (String::new(), lower.clone())
         } else {
-            // scp-like syntax: [user@]host:path
+            // scp-like syntax: [user@]host[:port]/path or [user@]host:path
             let host = before.rsplit('@').next().unwrap_or(before).to_string();
-            (host, after.to_string())
+            let path = match after.split_once('/') {
+                Some((maybe_port, rest))
+                    if !maybe_port.is_empty()
+                        && maybe_port.bytes().all(|b| b.is_ascii_digit())
+                        && maybe_port.parse::<u16>().is_ok_and(|p| p > 0) =>
+                {
+                    rest.to_string()
+                }
+                _ => after.to_string(),
+            };
+            (host, path)
         }
     } else {
         (String::new(), lower.clone())
@@ -352,7 +411,52 @@ pub(crate) mod tests {
         assert_eq!(normalize_remote_url(""), None);
         assert_eq!(normalize_remote_url("/srv/git/Repo.git"), Some("srv/git/repo".into()));
         assert_eq!(normalize_remote_url("file:///srv/git/repo.git"), Some("srv/git/repo".into()));
-        assert_eq!(normalize_remote_url("git.example.com:8235/org/demo-repo"), Some("git.example.com/8235/org/demo-repo".into()));
+        assert_eq!(normalize_remote_url("git.example.com:8235/org/demo-repo"), Some("git.example.com/org/demo-repo".into()));
+        assert_eq!(normalize_remote_url("git@git.example.com:8235/org/demo-repo.git"), Some("git.example.com/org/demo-repo".into()));
+        assert_eq!(normalize_remote_url("ssh://git@git.example.com:8235/org/demo-repo.git"), Some("git.example.com/org/demo-repo".into()));
+        assert_eq!(normalize_remote_url("git@git.example.com:123456/org/demo-repo"), Some("git.example.com/123456/org/demo-repo".into()));
+        assert_eq!(normalize_remote_url("git@git.example.com:0/org/demo-repo"), Some("git.example.com/0/org/demo-repo".into()));
+    }
+
+    #[test]
+    fn scp_port_and_ssh_port_yield_identical_repo_id() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fake_git(&a, Some("[remote \"origin\"]\n\turl = git.example.com:8235/org/demo-repo.git\n"));
+        fake_git(&b, Some("[remote \"origin\"]\n\turl = ssh://git@git.example.com:8235/org/demo-repo\n"));
+        let ra = resolve_repo(&a);
+        let rb = resolve_repo(&b);
+        assert_eq!(ra.source, RepoIdSource::Remote("git.example.com/org/demo-repo".into()));
+        assert_eq!(ra.repo_id, rb.repo_id);
+    }
+
+    #[test]
+    fn topic_stem_sanitization_preserves_hash4_verbatim() {
+        assert_eq!(
+            sanitize_topic_stem("2026-12-23_Demo__Rollout-Ab3Z"),
+            "2026-12-23_demo_rollout-Ab3Z"
+        );
+        // Long prefix capped at 48 chars before re-attaching `-<hash4>` verbatim.
+        let long_prefix = "2026-12-23_alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota";
+        let got = sanitize_topic_stem(&format!("{long_prefix}-Xy9Q"));
+        assert!(got.ends_with("-Xy9Q"), "got={got}");
+        assert!(got.len() <= MAX_TOPIC_STEM_LEN, "len={} got={got}", got.len());
+        let (p, h) = got.rsplit_once('-').unwrap();
+        assert!(p.len() <= MAX_TOPIC_PREFIX_LEN, "prefix len={} p={p}", p.len());
+        assert_eq!(h, "Xy9Q");
+        assert!(!p.ends_with('-') && !p.ends_with('_'));
+
+        // No trailing `-<hash4>`: lowercased, capped at 53 chars.
+        assert_eq!(sanitize_topic_stem("memory-summary"), "memory-summary");
+        assert_eq!(sanitize_topic_stem("Fix Login_Bug"), "fix-login_bug");
+        assert_eq!(sanitize_topic_stem(&"a".repeat(80)).len(), MAX_TOPIC_STEM_LEN);
+        assert_eq!(sanitize_topic_stem("__..--"), "topic");
+        assert_eq!(sanitize_topic_stem("-Ab12"), "Ab12");
+        // Collapses repeated mixed separators and strips leading/trailing separators.
+        assert_eq!(sanitize_topic_stem("___Foo--__Bar  Baz..-a1B2"), "foo-bar-baz-a1B2");
+        // 5-char suffix is not treated as hash4.
+        assert_eq!(sanitize_topic_stem("Demo-Ab123"), "demo-ab123");
     }
 
     #[test]

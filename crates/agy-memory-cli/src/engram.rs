@@ -9,11 +9,13 @@
 //!   where saving twice with the same `--topic` updates the observation in place.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +24,9 @@ use serde::{Deserialize, Serialize};
 pub const CONSOLIDATED_TOPIC_PREFIX: &str = "consolidated/";
 /// Linux `MAX_ARG_STRLEN` is 128 KiB; stay well below it.
 const MAX_CONTENT_BYTES: usize = 100 * 1024;
+/// Default timeout for mutating `engram` CLI invocations (`engram delete`).
+const ENGRAM_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_QUERY_IDS: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EngramObservation {
@@ -41,6 +46,14 @@ pub struct EngramObservation {
 pub struct EngramWatermark {
     pub max_id: Option<i64>,
     pub max_updated_at: Option<String>,
+}
+
+/// Paginated oldest-first batch returned by [`EngramReader::fetch_since_batch`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EngramFetchBatch {
+    pub observations: Vec<EngramObservation>,
+    pub batch_watermark: EngramWatermark,
+    pub has_more: bool,
 }
 
 pub struct EngramReader {
@@ -82,12 +95,18 @@ impl EngramReader {
         if self.cols.contains("topic_key") {
             filters.push(format!("(topic_key IS NULL OR topic_key NOT LIKE '{CONSOLIDATED_TOPIC_PREFIX}%')"));
         }
+        if self.cols.contains("superseded_by_sync_id") {
+            filters.push("(superseded_by_sync_id IS NULL OR superseded_by_sync_id = '')".to_string());
+        }
+        if self.cols.contains("expires_at") {
+            filters.push("(expires_at IS NULL OR expires_at = '' OR expires_at > datetime('now'))".to_string());
+        }
         filters
     }
 
     /// Scope filter: the repo's project names (see `RepoInfo::engram_aliases`)
-    /// plus cross-project observations (no project, `global`, or `personal` scope).
-    fn scope_filter(&self, projects: &[String], params: &mut Vec<String>) -> Option<String> {
+    /// plus cross-project observations when `include_global` is true.
+    fn scope_filter(&self, projects: &[String], include_global: bool, params: &mut Vec<String>) -> Option<String> {
         let mut ors = Vec::new();
         if self.cols.contains("project") {
             let placeholders: Vec<String> = projects
@@ -100,12 +119,20 @@ impl EngramReader {
             if !placeholders.is_empty() {
                 ors.push(format!("LOWER(project) IN ({})", placeholders.join(", ")));
             }
-            ors.push("project IS NULL OR project = '' OR LOWER(project) = 'global'".to_string());
+            if include_global {
+                ors.push("project IS NULL OR project = '' OR LOWER(project) = 'global'".to_string());
+            }
         }
-        if self.cols.contains("scope") {
+        if include_global && self.cols.contains("scope") {
             ors.push("LOWER(scope) IN ('personal', 'global', 'user')".to_string());
         }
-        (!ors.is_empty()).then(|| format!("({})", ors.join(" OR ")))
+        if !ors.is_empty() {
+            Some(format!("({})", ors.join(" OR ")))
+        } else if !include_global {
+            Some("1 = 0".to_string())
+        } else {
+            None
+        }
     }
 
     pub fn watermark(&self) -> Result<EngramWatermark> {
@@ -118,19 +145,30 @@ impl EngramReader {
         Ok(EngramWatermark { max_id, max_updated_at })
     }
 
-    /// Observations for `repo_id` (+ global scope) created or updated after
-    /// the watermark: the newest `limit` ones, returned oldest first.
-    pub fn fetch_since(&self, projects: &[String], since: &EngramWatermark, limit: usize) -> Result<Vec<EngramObservation>> {
+    /// Oldest-first paginated fetch (`ORDER BY id ASC LIMIT (limit + 1)`) so
+    /// more than `limit` pending observations never skip older rows.
+    ///
+    /// `batch_watermark` is derived strictly from `prev` merged with the
+    /// fetched rows (never from the whole table), preserving `prev` if empty.
+    pub fn fetch_since_batch(
+        &self,
+        prev: &EngramWatermark,
+        aliases: &[String],
+        include_global: bool,
+        limit: usize,
+    ) -> Result<EngramFetchBatch> {
+        let eff_limit = limit.max(1);
+        let query_limit = eff_limit.saturating_add(1);
         let mut params: Vec<String> = Vec::new();
         let mut filters = self.base_filters();
-        if let Some(scope) = self.scope_filter(projects, &mut params) {
+        if let Some(scope) = self.scope_filter(aliases, include_global, &mut params) {
             filters.push(scope);
         }
         let mut since_ors = Vec::new();
-        if let Some(id) = since.max_id {
+        if let Some(id) = prev.max_id {
             since_ors.push(format!("id > {id}"));
         }
-        if let (Some(ts), true) = (&since.max_updated_at, self.cols.contains("updated_at")) {
+        if let (Some(ts), true) = (&prev.max_updated_at, self.cols.contains("updated_at")) {
             params.push(ts.clone());
             since_ors.push(format!("updated_at > ?{}", params.len()));
         }
@@ -139,7 +177,7 @@ impl EngramReader {
         }
         let where_clause = if filters.is_empty() { String::new() } else { format!("WHERE {}", filters.join(" AND ")) };
         let sql = format!(
-            "SELECT id, {}, {}, content, {}, {}, {}, {}, {} FROM observations {where_clause} ORDER BY id DESC LIMIT {}",
+            "SELECT id, {}, {}, content, {}, {}, {}, {}, {} FROM observations {where_clause} ORDER BY id ASC LIMIT {query_limit}",
             self.col("type"),
             self.col("title"),
             self.col("project"),
@@ -147,7 +185,6 @@ impl EngramReader {
             self.col("topic_key"),
             self.col("created_at"),
             self.col("updated_at"),
-            limit.max(1)
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |r| {
@@ -163,9 +200,211 @@ impl EngramReader {
                 updated_at: text_col(r, 8)?,
             })
         })?;
-        let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        out.reverse();
-        Ok(out)
+        let mut observations = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = observations.len() > eff_limit;
+        observations.truncate(eff_limit);
+        let batch_watermark = if observations.is_empty() {
+            prev.clone()
+        } else {
+            let max_id = prev
+                .max_id
+                .into_iter()
+                .chain(observations.iter().map(|o| o.id))
+                .max();
+            let max_updated_at = prev
+                .max_updated_at
+                .iter()
+                .chain(observations.iter().filter_map(|o| o.updated_at.as_ref()))
+                .max()
+                .cloned();
+            EngramWatermark { max_id, max_updated_at }
+        };
+        Ok(EngramFetchBatch { observations, batch_watermark, has_more })
+    }
+
+    /// Observations for `projects` (+ global scope) created or updated after
+    /// the watermark, returned oldest first. Delegates to [`Self::fetch_since_batch`].
+    pub fn fetch_since(&self, projects: &[String], since: &EngramWatermark, limit: usize) -> Result<Vec<EngramObservation>> {
+        Ok(self.fetch_since_batch(since, projects, true, limit)?.observations)
+    }
+
+    /// Search `observations_fts` via safe quoted FTS5 `MATCH`, returning
+    /// `(total_matches, page_ids)`.
+    ///
+    /// Returns `Ok(None)` when fallback scanning is required:
+    /// - `observations_fts` is missing or empty-schema,
+    /// - `query` is blank,
+    /// - `deleted_only` is true (Engram's FTS triggers exclude soft-deleted rows),
+    /// - the FTS table uses the `trigram` tokenizer and any query token has fewer
+    ///   than 3 Unicode characters.
+    ///
+    /// Note: `important_only` checks only columns inside `engram.db`
+    /// (`pinned`, `type`, `topic_key`). Callers that also treat `usage_count > 0`
+    /// from `state.db` as important should pass `important_only = false` and filter
+    /// with their usage index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_fts(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        mem_type: Option<&str>,
+        important_only: bool,
+        deleted_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Option<(usize, Vec<i64>)>> {
+        if deleted_only {
+            return Ok(None);
+        }
+        let Some(fts_sql) = self.fts_table_sql()? else {
+            return Ok(None);
+        };
+        if !self.has_fts_columns()? {
+            return Ok(None);
+        }
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let is_trigram = fts_sql.to_ascii_lowercase().contains("trigram");
+        if is_trigram && tokens.iter().any(|t| t.chars().count() < 3) {
+            return Ok(None);
+        }
+        let Some(match_expr) = build_fts5_query(&tokens) else {
+            return Ok(None);
+        };
+
+        let mut filters = vec!["observations_fts MATCH ?1".to_string()];
+        let mut params: Vec<SqlValue> = vec![SqlValue::Text(match_expr)];
+        if self.cols.contains("deleted_at") {
+            filters.push("o.deleted_at IS NULL".to_string());
+        }
+        if let Some(proj) = project.map(str::trim).filter(|s| !s.is_empty())
+            && self.cols.contains("project")
+        {
+            params.push(SqlValue::Text(proj.to_lowercase()));
+            filters.push(format!("LOWER(o.project) = ?{}", params.len()));
+        }
+        if let Some(kind) = mem_type.map(str::trim).filter(|s| !s.is_empty())
+            && self.cols.contains("type")
+        {
+            params.push(SqlValue::Text(kind.to_lowercase()));
+            filters.push(format!("LOWER(o.type) = ?{}", params.len()));
+        }
+        if important_only {
+            let mut imp_ors = Vec::new();
+            if self.cols.contains("pinned") {
+                imp_ors.push("o.pinned = 1".to_string());
+            }
+            if self.cols.contains("type") {
+                imp_ors.push("LOWER(o.type) IN ('decision', 'architecture', 'preference')".to_string());
+            }
+            if self.cols.contains("topic_key") {
+                imp_ors.push("LOWER(o.topic_key) LIKE 'global/%'".to_string());
+            }
+            if imp_ors.is_empty() {
+                filters.push("1 = 0".to_string());
+            } else {
+                filters.push(format!("({})", imp_ors.join(" OR ")));
+            }
+        }
+        let where_clause = filters.join(" AND ");
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM observations_fts JOIN observations o ON o.id = observations_fts.rowid WHERE {where_clause}"
+        );
+        let total: i64 = self
+            .conn
+            .query_row(&count_sql, params_from_iter(params.iter()), |r| r.get(0))?;
+
+        let mut page_params = params;
+        page_params.push(SqlValue::Integer(limit.min(i64::MAX as usize) as i64));
+        let limit_idx = page_params.len();
+        page_params.push(SqlValue::Integer(offset.min(i64::MAX as usize) as i64));
+        let offset_idx = page_params.len();
+        let page_sql = format!(
+            "SELECT o.id FROM observations_fts JOIN observations o ON o.id = observations_fts.rowid \
+             WHERE {where_clause} ORDER BY bm25(observations_fts), o.id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+        let mut stmt = self.conn.prepare(&page_sql)?;
+        let rows = stmt.query_map(params_from_iter(page_params.iter()), |r| r.get::<_, i64>(0))?;
+        let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some((total.max(0) as usize, ids)))
+    }
+
+    fn fts_table_sql(&self) -> Result<Option<String>> {
+        let res = self.conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'observations_fts'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        );
+        match res {
+            Ok(Some(sql)) => Ok(Some(sql)),
+            Ok(None) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn has_fts_columns(&self) -> Result<bool> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(observations_fts)")?;
+        let mut rows = stmt.query([])?;
+        Ok(rows.next()?.is_some())
+    }
+
+    /// Find live observation IDs whose `topic_key` starts with `prefix`
+    /// (escaping SQLite LIKE wildcards `\`, `%`, `_`).
+    pub fn find_ids_by_topic_prefix(&self, prefix: &str) -> Result<Vec<i64>> {
+        if !self.cols.contains("topic_key") {
+            return Ok(Vec::new());
+        }
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("{}%", escape_like(trimmed));
+        let deleted = if self.cols.contains("deleted_at") {
+            " AND deleted_at IS NULL"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT id FROM observations WHERE topic_key LIKE ?1 ESCAPE '\\'{deleted} ORDER BY id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([pattern], |r| r.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Find live observation IDs matching `query` via FTS5 (when available)
+    /// or safe case-insensitive LIKE fallback across `title`/`content`/`topic_key`.
+    pub fn find_ids_matching_query(&self, query: &str) -> Result<Vec<i64>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some((_, mut ids)) = self.search_fts(trimmed, None, None, false, false, MAX_QUERY_IDS, 0)? {
+            ids.sort_unstable();
+            return Ok(ids);
+        }
+        let pattern = format!("%{}%", escape_like(&trimmed.to_lowercase()));
+        let mut ors = vec!["LOWER(content) LIKE ?1 ESCAPE '\\'".to_string()];
+        if self.cols.contains("title") {
+            ors.push("LOWER(title) LIKE ?1 ESCAPE '\\'".to_string());
+        }
+        if self.cols.contains("topic_key") {
+            ors.push("LOWER(topic_key) LIKE ?1 ESCAPE '\\'".to_string());
+        }
+        let deleted = if self.cols.contains("deleted_at") {
+            " AND deleted_at IS NULL"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT id FROM observations WHERE ({}){deleted} ORDER BY id ASC LIMIT {MAX_QUERY_IDS}",
+            ors.join(" OR ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([pattern], |r| r.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Number of live observations for the repo (status reporting).
@@ -282,9 +521,29 @@ pub struct EngramUpsert {
     pub topic_key: String,
 }
 
-/// Deterministic topic key: `consolidated/<repo_id|global>/<slug>`.
+fn build_fts5_query(tokens: &[&str]) -> Option<String> {
+    let quoted: Vec<String> = tokens
+        .iter()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    (!quoted.is_empty()).then(|| quoted.join(" "))
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Deterministic topic key: `consolidated/<repo_id|global>/<stem>`.
 pub fn topic_key(scope_id: &str, slug: &str) -> String {
-    format!("{CONSOLIDATED_TOPIC_PREFIX}{scope_id}/{}", crate::repo_id::sanitize_slug(slug))
+    format!("{CONSOLIDATED_TOPIC_PREFIX}{scope_id}/{}", crate::repo_id::sanitize_topic_stem(slug))
 }
 
 /// Upsert one observation through the `engram` CLI. `data_dir` is passed as
@@ -324,6 +583,88 @@ pub fn engram_save(bin: &Path, data_dir: &Path, up: &EngramUpsert) -> Result<()>
             "engram save failed ({}): {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Delete one observation through the `engram` CLI (`engram delete <obs_id> [--hard]`).
+pub fn engram_delete(bin: &Path, data_dir: &Path, obs_id: i64, hard: bool) -> Result<()> {
+    engram_delete_with_timeout(bin, data_dir, obs_id, hard, ENGRAM_CMD_TIMEOUT)
+}
+
+fn engram_delete_with_timeout(
+    bin: &Path,
+    data_dir: &Path,
+    obs_id: i64,
+    hard: bool,
+    timeout: Duration,
+) -> Result<()> {
+    if obs_id <= 0 {
+        bail!("invalid observation id: {obs_id}");
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("delete").arg(obs_id.to_string());
+    if hard {
+        cmd.arg("--hard");
+    }
+    let mut child = cmd
+        .env("ENGRAM_DATA_DIR", data_dir)
+        .env("ENGRAM_NO_UPDATE_CHECK", "1")
+        .current_dir(data_dir.parent().filter(|p| p.is_dir()).unwrap_or(Path::new("/")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn {}", bin.display()))?;
+
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().with_context(|| format!("wait on {}", bin.display()))? {
+            break st;
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            bail!(
+                "engram delete {obs_id} timed out after {:.1}s",
+                timeout.as_secs_f64()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let _stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        bail!(
+            "engram delete {obs_id} failed ({status}): {}",
+            String::from_utf8_lossy(&stderr).trim()
         );
     }
     Ok(())
@@ -392,11 +733,151 @@ mod tests {
         assert_eq!(again[0].content, "A2");
         assert_eq!(reader.count_for_projects(&projects).unwrap(), 4);
         assert_eq!(reader.count_all().unwrap(), 6);
-        // Only the newest `limit` rows, still returned oldest first.
-        let newest = reader.fetch_since(&projects, &EngramWatermark::default(), 2).unwrap();
-        assert_eq!(newest.iter().map(|o| o.id).collect::<Vec<_>>(), vec![5, 7]);
+        // Oldest-first paginated batching never skips older rows when > limit match.
+        // Because id=1 was updated above to 2026-12-03 00:00:00.5, batch1's watermark reflects that fetched row.
+        let batch1 = reader
+            .fetch_since_batch(&EngramWatermark::default(), &projects, true, 2)
+            .unwrap();
+        assert_eq!(batch1.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert!(batch1.has_more);
+        assert_eq!(batch1.batch_watermark.max_id, Some(3));
+        assert_eq!(batch1.batch_watermark.max_updated_at.as_deref(), Some("2026-12-03 00:00:00.5"));
+
+        let batch2 = reader
+            .fetch_since_batch(&batch1.batch_watermark, &projects, true, 2)
+            .unwrap();
+        assert_eq!(batch2.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![5, 7]);
+        assert!(!batch2.has_more);
+        assert_eq!(batch2.batch_watermark.max_id, Some(7));
+
+        let batch3 = reader
+            .fetch_since_batch(&batch2.batch_watermark, &projects, true, 2)
+            .unwrap();
+        assert!(batch3.observations.is_empty());
+        assert!(!batch3.has_more);
+        assert_eq!(batch3.batch_watermark, batch2.batch_watermark);
+
+        // include_global = false excludes personal/global rows (id=3).
+        let repo_only = reader
+            .fetch_since_batch(&EngramWatermark::default(), &projects, false, 10)
+            .unwrap();
+        assert_eq!(repo_only.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![1, 5, 7]);
+        // Empty aliases with include_global = false returns no rows.
+        let none = reader
+            .fetch_since_batch(&EngramWatermark::default(), &[], false, 10)
+            .unwrap();
+        assert!(none.observations.is_empty());
+
+        let oldest = reader.fetch_since(&projects, &EngramWatermark::default(), 2).unwrap();
+        assert_eq!(oldest.iter().map(|o| o.id).collect::<Vec<_>>(), vec![1, 3]);
         let rendered = render_observations(&again, 100);
         assert!(rendered.contains("engram #1 [bugfix] fix a"));
+    }
+
+    #[test]
+    fn base_filters_exclude_superseded_and_expired_when_columns_exist() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("engram.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                    project TEXT, scope TEXT, topic_key TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT,
+                    superseded_by_sync_id TEXT, expires_at TEXT);
+                 INSERT INTO observations (title, content, project, scope, superseded_by_sync_id, expires_at) VALUES
+                  ('live-null', 'A', 'p', 'project', NULL, NULL),
+                  ('live-empty', 'B', 'p', 'project', '', ''),
+                  ('live-future', 'C', 'p', 'project', NULL, '2999-01-01 00:00:00'),
+                  ('superseded', 'D', 'p', 'project', 'sync-123', NULL),
+                  ('expired', 'E', 'p', 'project', NULL, '2000-01-01 00:00:00');",
+            )
+            .unwrap();
+        let reader = EngramReader::open(&path).unwrap().unwrap();
+        let rows = reader.fetch_since(&["p".to_string()], &EngramWatermark::default(), 10).unwrap();
+        let titles: Vec<_> = rows.iter().map(|o| o.title.clone().unwrap()).collect();
+        assert_eq!(titles, vec!["live-null", "live-empty", "live-future"]);
+    }
+
+    #[test]
+    fn fts_search_quoting_fallback_and_id_helpers() {
+        let tmp = TempDir::new().unwrap();
+        let no_fts = make_db(tmp.path());
+        let reader = EngramReader::open(&no_fts).unwrap().unwrap();
+        assert_eq!(reader.search_fts("fix", None, None, false, false, 10, 0).unwrap(), None);
+        // LIKE fallback still finds matches when FTS table is absent.
+        assert_eq!(reader.find_ids_matching_query("fix a").unwrap(), vec![1]);
+        // Topic prefix escapes `_` wildcard so it matches literally.
+        assert_eq!(reader.find_ids_by_topic_prefix("consolidated/proj__1234abcd/").unwrap(), vec![4]);
+        assert!(reader.find_ids_by_topic_prefix("consolidated/proj_%1234abcd/").unwrap().is_empty());
+
+        let fts_path = tmp.path().join("fts.db");
+        Connection::open(&fts_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                    tool_name TEXT, project TEXT, scope TEXT, topic_key TEXT, pinned INTEGER DEFAULT 0, deleted_at TEXT);
+                 CREATE VIRTUAL TABLE observations_fts USING fts5(
+                    title, content, tool_name, type, project, topic_key,
+                    tokenize='trigram remove_diacritics 1',
+                    content='observations',
+                    content_rowid='id'
+                 );
+                 CREATE TRIGGER obs_fts_insert AFTER INSERT ON observations WHEN new.deleted_at IS NULL BEGIN
+                    INSERT INTO observations_fts(rowid, title, content, tool_name, type, project, topic_key)
+                    VALUES (new.id, new.title, new.content, new.tool_name, new.type, new.project, new.topic_key);
+                 END;
+                 INSERT INTO observations (type, title, content, project, scope, topic_key, pinned) VALUES
+                  ('decision', 'Fix foo-bar/baz \"quoted\"', 'handle a-b/c OR NOT', 'repo-a', 'project', 'adr/foo_1', 1),
+                  ('bugfix', 'Other bug', 'foo-bar/baz detail', 'repo-b', 'project', 'fix/bar_1', 0),
+                  ('bugfix', 'Deleted foo-bar/baz', 'foo-bar/baz gone', 'repo-a', 'project', 'del/x', 0);
+                 UPDATE observations SET deleted_at = '2026-12-01' WHERE id = 3;",
+            )
+            .unwrap();
+        let fts_reader = EngramReader::open(&fts_path).unwrap().unwrap();
+        // Punctuation/quotes/FTS keywords never cause syntax errors.
+        let (total, ids) = fts_reader
+            .search_fts("foo-bar/baz \"quoted\"", Some("repo-a"), Some("decision"), true, false, 10, 0)
+            .unwrap()
+            .expect("fts hit");
+        assert_eq!(total, 1);
+        assert_eq!(ids, vec![1]);
+        // Trigram short token (< 3 chars) returns None for LIKE fallback.
+        assert_eq!(fts_reader.search_fts("OR", None, None, false, false, 10, 0).unwrap(), None);
+        // deleted_only returns None because triggers omit deleted rows from FTS.
+        assert_eq!(fts_reader.search_fts("foo-bar", None, None, false, true, 10, 0).unwrap(), None);
+        assert_eq!(fts_reader.find_ids_matching_query("foo-bar/baz").unwrap(), vec![1, 2]);
+        assert_eq!(fts_reader.find_ids_by_topic_prefix("adr/foo_").unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn engram_delete_args_and_timeout_with_mock_script() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("engram");
+        fs::create_dir_all(&data_dir).unwrap();
+        let log = tmp.path().join("args.log");
+        let mock = tmp.path().join("mock-engram");
+        fs::write(
+            &mock,
+            format!("#!/bin/sh\necho \"$ENGRAM_DATA_DIR|$*\" >> \"{}\"\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+
+        engram_delete(&mock, &data_dir, 42, false).unwrap();
+        engram_delete(&mock, &data_dir, 99, true).unwrap();
+        let recorded = fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines[0], format!("{}|delete 42", data_dir.display()));
+        assert_eq!(lines[1], format!("{}|delete 99 --hard", data_dir.display()));
+        assert!(engram_delete(&mock, &data_dir, 0, false).is_err());
+
+        let sleeper = tmp.path().join("sleep-engram");
+        fs::write(&sleeper, "#!/bin/sh\nsleep 5\n").unwrap();
+        fs::set_permissions(&sleeper, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = engram_delete_with_timeout(&sleeper, &data_dir, 7, false, Duration::from_millis(80))
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 
     #[test]
@@ -415,8 +896,12 @@ mod tests {
 
     #[test]
     fn topic_keys_are_deterministic() {
-        assert_eq!(topic_key("proj__1234abcd", "Fix Login_Bug"), "consolidated/proj__1234abcd/fix-login-bug");
+        assert_eq!(topic_key("proj__1234abcd", "Fix Login_Bug"), "consolidated/proj__1234abcd/fix-login_bug");
         assert_eq!(topic_key("global", "memory-summary"), "consolidated/global/memory-summary");
+        assert_eq!(
+            topic_key("global", "2026-12-23_Demo_Rollout-Ab3Z"),
+            "consolidated/global/2026-12-23_demo_rollout-Ab3Z"
+        );
     }
 
     /// Runs only when the real binary is installed; uses an isolated data dir.

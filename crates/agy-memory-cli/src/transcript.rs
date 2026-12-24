@@ -128,12 +128,32 @@ pub struct ConversationMeta {
     /// Antigravity reports the conversation as running or with background
     /// work in flight (`status` RUNNING or `not_fully_idle`).
     pub active: bool,
+    /// Conversation was killed or lost a battle comparison.
+    pub excluded: bool,
+    /// Optional nesting depth from `conversation_summaries.db`.
+    pub nesting_depth: Option<i64>,
+    /// Timestamp used to prefer fresher metadata across multiple DBs.
+    pub last_modified_time: Option<String>,
+    /// Source `<appDataDir>` whose DB supplied this entry.
+    pub app_data_dir: Option<PathBuf>,
 }
 
 /// Read-only view over Antigravity's `conversation_summaries.db` files.
 #[derive(Debug, Default)]
 pub struct ConversationIndex {
     map: HashMap<String, ConversationMeta>,
+    by_dir: HashMap<PathBuf, HashMap<String, ConversationMeta>>,
+}
+
+fn is_fresher_timestamp(existing: Option<&str>, candidate: Option<&str>) -> bool {
+    match (existing, candidate) {
+        (None, Some(_)) => true,
+        (Some(old), Some(new)) => match (parse_utc_timestamp(old), parse_utc_timestamp(new)) {
+            (Some(old_dt), Some(new_dt)) => new_dt > old_dt,
+            _ => new > old,
+        },
+        _ => false,
+    }
 }
 
 impl ConversationIndex {
@@ -148,24 +168,53 @@ impl ConversationIndex {
             }
             let db = dir.join("conversation_summaries.db");
             if db.is_file()
-                && let Err(err) = index.load_db(&db) {
-                    eprintln!("agy-memory: skipping {}: {err:#}", db.display());
-                }
+                && let Err(err) = index.load_db(&db, dir)
+            {
+                eprintln!("agy-memory: skipping {}: {err:#}", db.display());
+            }
         }
         index
     }
 
-    fn load_db(&mut self, db: &Path) -> Result<()> {
+    fn load_db(&mut self, db: &Path, source_app_dir: &Path) -> Result<()> {
         let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.busy_timeout(Duration::from_millis(250))?;
-        let extended = "SELECT conversation_id, workspace_uris, parent_conversation_id, title,
-                               (status LIKE '%RUNNING%' OR not_fully_idle) FROM conversation_summaries";
-        let full = "SELECT conversation_id, workspace_uris, parent_conversation_id, title, 0 FROM conversation_summaries";
-        let minimal = "SELECT conversation_id, workspace_uris, NULL, NULL, 0 FROM conversation_summaries";
-        let mut stmt = match conn.prepare(extended).or_else(|_| conn.prepare(full)) {
-            Ok(s) => s,
-            Err(_) => conn.prepare(minimal)?,
+        let mut cols = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(conversation_summaries)")?;
+            for name in stmt.query_map([], |r| r.get::<_, String>(1))? {
+                cols.insert(name?.to_lowercase());
+            }
+        }
+        if !cols.contains("conversation_id") {
+            return Ok(());
+        }
+        let col = |name: &'static str| if cols.contains(name) { name } else { "NULL" };
+        let active_expr = match (cols.contains("status"), cols.contains("not_fully_idle")) {
+            (true, true) => "(status LIKE '%RUNNING%' OR not_fully_idle)",
+            (true, false) => "(status LIKE '%RUNNING%')",
+            (false, true) => "(not_fully_idle != 0)",
+            (false, false) => "0",
         };
+        let killed_expr = if cols.contains("killed") { "killed" } else { "0" };
+        let updated_expr = if cols.contains("last_modified_time") {
+            "last_modified_time"
+        } else if cols.contains("updated_at") {
+            "updated_at"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT conversation_id, {}, {}, {}, {active_expr}, {killed_expr}, {}, {}, {}, {updated_expr} \
+             FROM conversation_summaries",
+            col("workspace_uris"),
+            col("parent_conversation_id"),
+            col("title"),
+            col("battle_id"),
+            col("winning_conversation_id"),
+            col("nesting_depth"),
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
@@ -173,17 +222,51 @@ impl ConversationIndex {
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<i64>>(4).unwrap_or(None).unwrap_or(0) != 0,
+                r.get::<_, Option<i64>>(5).unwrap_or(None).unwrap_or(0) == 1,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8).unwrap_or(None),
+                r.get::<_, Option<String>>(9)?,
             ))
         })?;
+        let dir_map = self.by_dir.entry(source_app_dir.to_path_buf()).or_default();
         for row in rows.flatten() {
-            let (Some(id), uris, parent, title, active) = row else { continue };
+            let (Some(id), uris, parent, title, active, killed, battle_id, winning_id, nesting_depth, updated) = row
+            else {
+                continue;
+            };
+            let id_trimmed = id.trim();
+            if id_trimmed.is_empty() {
+                continue;
+            }
+            let battle_non_empty = battle_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let winner_trimmed = winning_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let lost_battle = battle_non_empty && winner_trimmed.is_some_and(|w| w != id_trimmed);
             let meta = ConversationMeta {
                 workspace_paths: parse_workspace_uris(uris.as_deref().unwrap_or("")),
                 parent_id: parent.filter(|p| !p.trim().is_empty()),
                 title: title.filter(|t| !t.trim().is_empty()),
                 active,
+                excluded: killed || lost_battle,
+                nesting_depth,
+                last_modified_time: updated.filter(|s| !s.trim().is_empty()),
+                app_data_dir: Some(source_app_dir.to_path_buf()),
             };
-            self.map.entry(id).or_insert(meta);
+            dir_map.insert(id.clone(), meta.clone());
+            match self.map.get(&id) {
+                None => {
+                    self.map.insert(id, meta);
+                }
+                Some(existing)
+                    if is_fresher_timestamp(
+                        existing.last_modified_time.as_deref(),
+                        meta.last_modified_time.as_deref(),
+                    ) =>
+                {
+                    self.map.insert(id, meta);
+                }
+                Some(_) => {}
+            }
         }
         Ok(())
     }
@@ -196,6 +279,15 @@ impl ConversationIndex {
         self.map.get(id)
     }
 
+    /// Prefer metadata from the specific `app_data_dir`, falling back to the
+    /// freshest cross-directory entry.
+    pub fn meta_for_dir(&self, id: &str, app_data_dir: &Path) -> Option<&ConversationMeta> {
+        self.by_dir
+            .get(app_data_dir)
+            .and_then(|m| m.get(id))
+            .or_else(|| self.map.get(id))
+    }
+
     pub fn is_subagent(&self, id: &str) -> bool {
         self.map.get(id).is_some_and(|m| m.parent_id.is_some())
     }
@@ -204,11 +296,28 @@ impl ConversationIndex {
         self.map.get(id).is_some_and(|m| m.active)
     }
 
+    pub fn is_excluded(&self, id: &str) -> bool {
+        self.map.get(id).is_some_and(|m| m.excluded)
+    }
+
     /// First workspace of the conversation, else of its nearest ancestor.
     pub fn workspace_for(&self, id: &str) -> Option<PathBuf> {
         let mut cur = id.to_string();
         for _ in 0..8 {
             let meta = self.map.get(&cur)?;
+            if let Some(ws) = meta.workspace_paths.first() {
+                return Some(ws.clone());
+            }
+            cur = meta.parent_id.clone()?;
+        }
+        None
+    }
+
+    /// First workspace preferring metadata from `app_data_dir`.
+    pub fn workspace_for_dir(&self, id: &str, app_data_dir: &Path) -> Option<PathBuf> {
+        let mut cur = id.to_string();
+        for _ in 0..8 {
+            let meta = self.meta_for_dir(&cur, app_data_dir)?;
             if let Some(ws) = meta.workspace_paths.first() {
                 return Some(ws.clone());
             }
@@ -306,10 +415,14 @@ pub fn is_eligible(
     if age > (opts.days.max(0) as f64) * 86_400.0 {
         return false;
     }
-    if !opts.include_subagents && index.is_subagent(&file.conversation_id) {
+    let meta = index.meta_for_dir(&file.conversation_id, &file.app_data_dir);
+    if meta.is_some_and(|m| m.excluded) {
         return false;
     }
-    if index.is_active(&file.conversation_id) {
+    if !opts.include_subagents && meta.is_some_and(|m| m.parent_id.is_some()) {
+        return false;
+    }
+    if meta.is_some_and(|m| m.active) {
         return false;
     }
     match state {
@@ -430,6 +543,16 @@ pub struct TranscriptEntry {
 struct PendingToolCall {
     name: String,
     question_summary: Option<String>,
+    /// True when emitted inside a multi-tool `PLANNER_RESPONSE` mixing noise and non-noise tools.
+    in_mixed_parallel_batch: bool,
+}
+
+#[derive(Debug, Clone)]
+struct BackfillTarget {
+    entry_idx: Option<usize>,
+    is_user_input: bool,
+    was_human: bool,
+    created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -439,6 +562,8 @@ pub struct ParsedTranscript {
     pub first_ts: Option<String>,
     pub last_ts: Option<String>,
     pub user_turns: usize,
+    /// Historical git branch extracted from transcript evidence (never live `.git/HEAD`).
+    pub git_branch: Option<String>,
     pub entries: Vec<TranscriptEntry>,
     /// Absolute paths seen in tool-call arguments (for repo inference).
     #[serde(skip)]
@@ -450,6 +575,7 @@ pub fn parse_transcript(path: &Path) -> Result<ParsedTranscript> {
     let reader = BufReader::new(file);
     let mut out = ParsedTranscript::default();
     let mut pending_calls: VecDeque<PendingToolCall> = VecDeque::new();
+    let mut backfill: HashMap<i64, BackfillTarget> = HashMap::new();
     for line in reader.split(b'\n') {
         let Ok(bytes) = line else { break };
         if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -462,11 +588,193 @@ pub fn parse_transcript(path: &Path) -> Result<ParsedTranscript> {
         }
         let text = String::from_utf8_lossy(&bytes);
         match serde_json::from_str::<Value>(&text) {
-            Ok(step) => parse_step(&step, &mut out, &mut pending_calls),
+            Ok(step) => parse_step(&step, &mut out, &mut pending_calls, &mut backfill),
             Err(_) => out.bad_lines += 1,
         }
     }
+    if !backfill.is_empty() {
+        backfill_from_full(&path.with_file_name("transcript_full.jsonl"), &mut out, &backfill);
+    }
     Ok(out)
+}
+
+fn has_truncated_content(step: &Value) -> bool {
+    step.get("truncated_fields")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("content")))
+}
+
+fn backfill_from_full(full_path: &Path, out: &mut ParsedTranscript, targets: &HashMap<i64, BackfillTarget>) {
+    let Ok(file) = File::open(full_path) else { return };
+    let reader = BufReader::new(file);
+    let mut found: HashMap<i64, String> = HashMap::with_capacity(targets.len());
+    for line in reader.split(b'\n') {
+        if found.len() == targets.len() {
+            break;
+        }
+        let Ok(bytes) = line else { break };
+        if bytes.iter().all(u8::is_ascii_whitespace) || bytes.len() > MAX_LINE_BYTES {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let Ok(step) = serde_json::from_str::<Value>(&text) else { continue };
+        let Some(step_index) = step.get("step_index").and_then(Value::as_i64) else { continue };
+        if !targets.contains_key(&step_index) {
+            continue;
+        }
+        if let Some(content) = step.get("content").and_then(Value::as_str) {
+            found.insert(step_index, content.to_string());
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let mut inserted_new = false;
+    for (&step_index, target) in targets {
+        let Some(full_content) = found.get(&step_index) else { continue };
+        if let Some(branch) = extract_git_branch(full_content) {
+            out.git_branch = Some(branch);
+        }
+        let (tier, raw) = if target.is_user_input {
+            let cleaned = clean_user_input(full_content);
+            if looks_like_subagent_notification(&cleaned) {
+                if target.was_human {
+                    out.user_turns = out.user_turns.saturating_sub(1);
+                }
+                (EvidenceTier::OtherAgent, clip(&cleaned, CHECKPOINT_MAX_CHARS))
+            } else {
+                if !target.was_human {
+                    out.user_turns += 1;
+                }
+                (EvidenceTier::Human, clip(&cleaned, USER_MAX_CHARS))
+            }
+        } else {
+            (EvidenceTier::Final, clip(full_content.trim(), ASSISTANT_MAX_CHARS))
+        };
+        let redacted = redact_text(&clip(raw.trim(), MAX_ROW_CHARS)).trim().to_string();
+        if redacted.is_empty() {
+            continue;
+        }
+        if let Some(idx) = target.entry_idx
+            && let Some(entry) = out.entries.get_mut(idx)
+        {
+            entry.tier = tier;
+            entry.text = redacted;
+        } else {
+            out.entries.push(TranscriptEntry {
+                step_index,
+                tier,
+                created_at: target.created_at.clone(),
+                text: redacted,
+            });
+            inserted_new = true;
+        }
+    }
+    if inserted_new {
+        out.entries.sort_by_key(|e| e.step_index);
+    }
+}
+
+fn is_valid_branch_name(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 128 {
+        return false;
+    }
+    if raw.starts_with('-') || raw.starts_with('/') || raw.starts_with('.') || raw.ends_with('/') || raw.ends_with('.') {
+        return false;
+    }
+    if raw.contains("..") {
+        return false;
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return false;
+    }
+    !matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "none" | "null" | "unknown" | "n/a" | "detached" | "head"
+    )
+}
+
+fn take_branch_token(rest: &str) -> Option<String> {
+    let trimmed = rest.trim_start();
+    let (token, after) = if let Some(inner) = trimmed.strip_prefix('`') {
+        let end = inner.find('`')?;
+        (&inner[..end], &inner[end + 1..])
+    } else if let Some(inner) = trimmed.strip_prefix('\'') {
+        let end = inner.find('\'')?;
+        (&inner[..end], &inner[end + 1..])
+    } else if let Some(inner) = trimmed.strip_prefix('"') {
+        let end = inner.find('"')?;
+        (&inner[..end], &inner[end + 1..])
+    } else {
+        let end = trimmed
+            .find(|c: char| c.is_whitespace() || matches!(c, '`' | '\'' | '"' | ';' | '&' | '|' | ',' | '(' | ')' | '{' | '}'))
+            .unwrap_or(trimmed.len());
+        (&trimmed[..end], &trimmed[end..])
+    };
+    // Reject Rust/JSON field expressions like `git_branch: unit_branch.clone(),`.
+    if let Some(next_ch) = after.chars().next()
+        && matches!(next_ch, ',' | '(' | ')' | '{' | '}' | ':' | ';')
+    {
+        return None;
+    }
+    is_valid_branch_name(token).then(|| token.to_string())
+}
+
+fn extract_checkout_branch(text: &str) -> Option<String> {
+    let mut found = None;
+    for needle in ["git checkout -b ", "git switch -c "] {
+        let mut rest = text;
+        while let Some(idx) = rest.find(needle) {
+            let after = &rest[idx + needle.len()..];
+            if let Some(branch) = take_branch_token(after) {
+                found = Some(branch);
+            }
+            rest = after;
+        }
+    }
+    found
+}
+
+fn extract_git_branch(text: &str) -> Option<String> {
+    let mut found = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let stripped = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .unwrap_or(trimmed)
+            .trim_start();
+        if let Some(idx) = line.find("Git: branch `") {
+            let after = &line[idx + "Git: branch `".len()..];
+            if let Some(end) = after.find('`') {
+                let candidate = &after[..end];
+                if is_valid_branch_name(candidate) {
+                    found = Some(candidate.to_string());
+                }
+            }
+        }
+        if let Some(rest) = stripped.strip_prefix("git_branch:")
+            && let Some(branch) = take_branch_token(rest)
+        {
+            found = Some(branch);
+        }
+        if let Some(rest) = stripped.strip_prefix("On branch ")
+            && let Some(branch) = take_branch_token(rest)
+        {
+            found = Some(branch);
+        }
+        if let Some(rest) = stripped
+            .strip_prefix("Switched to a new branch ")
+            .or_else(|| stripped.strip_prefix("Switched to branch "))
+            && let Some(branch) = take_branch_token(rest)
+        {
+            found = Some(branch);
+        }
+    }
+    found
 }
 
 /// Count non-blank lines (cheap watermark helper).
@@ -501,7 +809,12 @@ fn looks_like_subagent_notification(body: &str) -> bool {
         || (trimmed.starts_with("Message Type:") && trimmed.contains("Sender:"))
 }
 
-fn parse_step(step: &Value, out: &mut ParsedTranscript, pending_calls: &mut VecDeque<PendingToolCall>) {
+fn parse_step(
+    step: &Value,
+    out: &mut ParsedTranscript,
+    pending_calls: &mut VecDeque<PendingToolCall>,
+    backfill: &mut HashMap<i64, BackfillTarget>,
+) {
     let step_type = step.get("type").and_then(Value::as_str).unwrap_or("");
     let step_index = step.get("step_index").and_then(Value::as_i64).unwrap_or(-1);
     let created_at = step.get("created_at").and_then(Value::as_str).map(str::to_string);
@@ -512,22 +825,37 @@ fn parse_step(step: &Value, out: &mut ParsedTranscript, pending_calls: &mut VecD
         out.last_ts = Some(ts.clone());
     }
     let content = step.get("content").and_then(Value::as_str).unwrap_or("");
-    let push = |out: &mut ParsedTranscript, tier: EvidenceTier, raw: String| {
+    if matches!(step_type, "USER_INPUT" | "SYSTEM_MESSAGE" | "GENERIC" | "CHECKPOINT")
+        && let Some(branch) = extract_git_branch(content)
+    {
+        out.git_branch = Some(branch);
+    }
+    let push = |out: &mut ParsedTranscript, tier: EvidenceTier, raw: String| -> Option<usize> {
         let clipped = clip(raw.trim(), MAX_ROW_CHARS);
         let text = redact_text(&clipped).trim().to_string();
         if !text.is_empty() {
+            let idx = out.entries.len();
             out.entries.push(TranscriptEntry { step_index, tier, created_at: created_at.clone(), text });
+            Some(idx)
+        } else {
+            None
         }
     };
     match step_type {
         "USER_INPUT" => {
             pending_calls.clear();
             let cleaned = clean_user_input(content);
-            if looks_like_subagent_notification(&cleaned) {
-                push(out, EvidenceTier::OtherAgent, clip(&cleaned, CHECKPOINT_MAX_CHARS));
+            let (entry_idx, was_human) = if looks_like_subagent_notification(&cleaned) {
+                (push(out, EvidenceTier::OtherAgent, clip(&cleaned, CHECKPOINT_MAX_CHARS)), false)
             } else {
                 out.user_turns += 1;
-                push(out, EvidenceTier::Human, clip(&cleaned, USER_MAX_CHARS));
+                (push(out, EvidenceTier::Human, clip(&cleaned, USER_MAX_CHARS)), true)
+            };
+            if step_index >= 0 && has_truncated_content(step) {
+                backfill.insert(
+                    step_index,
+                    BackfillTarget { entry_idx, is_user_input: true, was_human, created_at },
+                );
             }
         }
         "PLANNER_RESPONSE" => {
@@ -537,14 +865,35 @@ fn parse_step(step: &Value, out: &mut ParsedTranscript, pending_calls: &mut VecD
             let mut text = clip(content.trim(), ASSISTANT_MAX_CHARS);
             if let Some(calls) = calls {
                 collect_path_hints(calls, &mut out.path_hints);
+                let has_noise = calls.iter().any(|c| {
+                    NOISE_TOOLS.contains(&c.get("name").and_then(Value::as_str).unwrap_or("tool"))
+                });
+                let has_non_noise = calls.iter().any(|c| {
+                    !NOISE_TOOLS.contains(&c.get("name").and_then(Value::as_str).unwrap_or("tool"))
+                });
+                let in_mixed_parallel_batch = calls.len() > 1 && has_noise && has_non_noise;
                 for call in calls {
                     let name = call.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+                    if name == "run_command"
+                        && let Some(cmd) = call
+                            .get("args")
+                            .and_then(Value::as_object)
+                            .and_then(|a| a.get("CommandLine"))
+                            .map(decode_arg)
+                        && let Some(branch) = extract_checkout_branch(&cmd)
+                    {
+                        out.git_branch = Some(branch);
+                    }
                     let question_summary = if name == "ask_question" {
                         summarize_ask_question(call.get("args").and_then(Value::as_object))
                     } else {
                         None
                     };
-                    pending_calls.push_back(PendingToolCall { name, question_summary });
+                    pending_calls.push_back(PendingToolCall {
+                        name,
+                        question_summary,
+                        in_mixed_parallel_batch,
+                    });
                 }
                 let summary = summarize_tool_calls(calls);
                 if !summary.is_empty() {
@@ -556,7 +905,13 @@ fn parse_step(step: &Value, out: &mut ParsedTranscript, pending_calls: &mut VecD
                 }
             }
             let tier = if has_calls { EvidenceTier::Commentary } else { EvidenceTier::Final };
-            push(out, tier, text);
+            let entry_idx = push(out, tier, text);
+            if !has_calls && step_index >= 0 && has_truncated_content(step) {
+                backfill.insert(
+                    step_index,
+                    BackfillTarget { entry_idx, is_user_input: false, was_human: false, created_at },
+                );
+            }
         }
         "GENERIC" => {
             let pending = pending_calls.pop_front();
@@ -591,7 +946,10 @@ fn parse_step(step: &Value, out: &mut ParsedTranscript, pending_calls: &mut VecD
                 || looks_like_subagent_notification(trimmed_body)
             {
                 push(out, EvidenceTier::OtherAgent, clip(trimmed_body, TOOL_OUTPUT_MAX_CHARS));
-            } else if let Some(p) = pending.as_ref().filter(|p| NOISE_TOOLS.contains(&p.name.as_str())) {
+            } else if let Some(p) = pending
+                .as_ref()
+                .filter(|p| !p.in_mixed_parallel_batch && NOISE_TOOLS.contains(&p.name.as_str()))
+            {
                 let _ = p;
             } else if !trimmed_body.is_empty() {
                 let prefix = pending
@@ -804,7 +1162,6 @@ pub fn render_transcript_bounded(parsed: &ParsedTranscript, max_bytes: usize, ma
 
     let separator_bytes = 2usize; // "\n\n"
     let separator_lines = 1usize; // one blank line between chunks
-    let omitted_bytes = OMITTED_MARKER.len() + separator_bytes;
     let total_bytes: usize = rows
         .iter()
         .map(|(_, s)| s.len() + separator_bytes)
@@ -819,37 +1176,74 @@ pub fn render_transcript_bounded(parsed: &ParsedTranscript, max_bytes: usize, ma
         return rows.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n\n");
     }
 
-    // Reserve headroom for omitted markers inserted between dropped spans.
-    let mut remaining_bytes = max_bytes.saturating_sub(omitted_bytes);
-    let mut remaining_lines = max_lines.saturating_sub(2);
+    // Exact omitted-marker and separator accounting inside the selection loop so
+    // post-hoc clipping never slices off the newest tail turns.
+    let omitted_len = OMITTED_MARKER.len();
+    let omitted_lines = 1usize;
     let mut selected: Vec<Option<String>> = vec![None; rows.len()];
+    let mut sel_count = 0usize;
+    let mut sel_bytes = 0usize;
+    let mut sel_lines = 0usize;
+    let mut gap_count = 1usize;
+
+    let cost = |count: usize, bytes: usize, lines: usize, gaps: usize| -> (usize, usize) {
+        let chunks = count + gaps;
+        let sep_count = chunks.saturating_sub(1);
+        (
+            bytes + gaps * omitted_len + sep_count * separator_bytes,
+            lines + gaps * omitted_lines + sep_count * separator_lines,
+        )
+    };
 
     for tier in EvidenceTier::ALL_BY_PRIORITY {
         for (idx, (row_tier, text)) in rows.iter().enumerate().rev() {
-            if *row_tier != tier || remaining_bytes < 24 || remaining_lines < 2 {
+            if *row_tier != tier {
                 continue;
             }
+            let left_is_gap = idx > 0 && selected[idx - 1].is_none();
+            let right_is_gap = idx + 1 < rows.len() && selected[idx + 1].is_none();
+            let new_gaps = if left_is_gap && right_is_gap {
+                gap_count + 1
+            } else if !left_is_gap && !right_is_gap {
+                gap_count.saturating_sub(1)
+            } else {
+                gap_count
+            };
             let row_lines = count_str_lines(text);
-            let chosen = if text.len() + separator_bytes <= remaining_bytes && row_lines + separator_lines <= remaining_lines {
+            let (full_bytes, full_lines) = cost(sel_count + 1, sel_bytes + text.len(), sel_lines + row_lines, new_gaps);
+            let chosen = if full_bytes <= max_bytes && full_lines <= max_lines {
                 text.clone()
-            } else if tier == EvidenceTier::Tool && remaining_bytes > 64 && remaining_lines > 4 {
-                // Only trim low-tier tool outputs to fill residual budget.
-                let line_trimmed = clip_lines(text, remaining_lines.saturating_sub(separator_lines + 1));
-                clip_bytes(&line_trimmed, remaining_bytes.saturating_sub(separator_bytes))
+            } else if tier == EvidenceTier::Tool {
+                let (overhead_bytes, overhead_lines) = cost(sel_count + 1, sel_bytes, sel_lines, new_gaps);
+                let avail_bytes = max_bytes.saturating_sub(overhead_bytes);
+                let avail_lines = max_lines.saturating_sub(overhead_lines);
+                if avail_bytes > 64 && avail_lines >= 2 {
+                    let line_trimmed = clip_lines(text, avail_lines);
+                    let trimmed = clip_bytes(&line_trimmed, avail_bytes);
+                    let (t_bytes, t_lines) =
+                        cost(sel_count + 1, sel_bytes + trimmed.len(), sel_lines + count_str_lines(&trimmed), new_gaps);
+                    if t_bytes <= max_bytes && t_lines <= max_lines {
+                        trimmed
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
             } else {
                 continue;
             };
-            let used_bytes = chosen.len() + separator_bytes;
-            let used_lines = count_str_lines(&chosen) + separator_lines;
-            if used_bytes > remaining_bytes || used_lines > remaining_lines {
-                continue;
-            }
-            remaining_bytes = remaining_bytes.saturating_sub(used_bytes);
-            remaining_lines = remaining_lines.saturating_sub(used_lines);
+            sel_count += 1;
+            sel_bytes += chosen.len();
+            sel_lines += count_str_lines(&chosen);
+            gap_count = new_gaps;
             selected[idx] = Some(chosen);
         }
     }
 
+    if sel_count == 0 {
+        return String::new();
+    }
     let mut chunks = Vec::new();
     let mut in_gap = false;
     for slot in selected {
@@ -926,6 +1320,7 @@ mod tests {
                 EvidenceTier::Human,
                 EvidenceTier::Commentary,
                 EvidenceTier::ToolError,
+                EvidenceTier::Tool, // conservatively retained from mixed parallel batch
                 EvidenceTier::Tool,
                 EvidenceTier::Human,
                 EvidenceTier::ToolError,
@@ -941,7 +1336,7 @@ mod tests {
         assert!(!rendered.contains("hidden chain of thought"));
         assert!(rendered.contains("run_command(cargo test)"));
         assert!(rendered.contains("read_file(/work/repo/src/lib.rs)"));
-        assert!(!rendered.contains("ok update_focus"));
+        assert!(rendered.contains("ok update_focus"));
         assert!(rendered.contains("exit_code=101: error[E0308]: mismatched types"));
         assert!(rendered.contains("[read_file] pub fn demo() -> i32 { 42 }"));
         assert!(rendered.contains("Assistant question: 用哪种策略？"));
@@ -950,6 +1345,130 @@ mod tests {
         assert!(!rendered.contains("noise"));
         assert!(parsed.path_hints.contains(&PathBuf::from("/work/repo")));
         assert_eq!(count_lines(&path), 10);
+    }
+
+    #[test]
+    fn pure_noise_batch_dropped_while_mixed_parallel_retained() {
+        let tmp = TempDir::new().unwrap();
+        let lines = vec![
+            serde_json::json!({"step_index":0,"type":"PLANNER_RESPONSE","content":"",
+                "tool_calls":[{"name":"update_focus","args":{}},{"name":"manage_task","args":{}}]}),
+            serde_json::json!({"step_index":1,"type":"GENERIC","status":"DONE","content":"pure noise 1"}),
+            serde_json::json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"pure noise 2"}),
+            serde_json::json!({"step_index":3,"type":"PLANNER_RESPONSE","content":"",
+                "tool_calls":[{"name":"update_focus","args":{}},{"name":"read_file","args":{"Path":"\"/a/b.rs\""}}]}),
+            serde_json::json!({"step_index":4,"type":"GENERIC","status":"DONE","content":"important output arriving first"}),
+            serde_json::json!({"step_index":5,"type":"GENERIC","status":"DONE","content":"focus ok"}),
+        ];
+        let path = write_transcript(tmp.path(), "par", &lines);
+        let parsed = parse_transcript(&path).unwrap();
+        let rendered = render_transcript(&parsed, 50_000);
+        assert!(!rendered.contains("pure noise 1"));
+        assert!(!rendered.contains("pure noise 2"));
+        assert!(rendered.contains("important output arriving first"));
+    }
+
+    #[test]
+    fn backfills_truncated_user_and_final_from_transcript_full() {
+        let tmp = TempDir::new().unwrap();
+        let lines = vec![
+            serde_json::json!({"step_index":0,"type":"USER_INPUT","created_at":"t0",
+                "content":"<USER_REQUEST>\nshort", "truncated_fields":["content"]}),
+            serde_json::json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"t1",
+                "content":"partial final", "truncated_fields":["content"]}),
+            serde_json::json!({"step_index":2,"type":"PLANNER_RESPONSE","created_at":"t2",
+                "content":"thinking only", "truncated_fields":["thinking"]}),
+        ];
+        let path = write_transcript(tmp.path(), "bf", &lines);
+        let full_path = path.with_file_name("transcript_full.jsonl");
+        let mut f = File::create(&full_path).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nFULL_USER_REQUEST_BODY sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>"})
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"step_index":1,"type":"PLANNER_RESPONSE","content":"FULL_FINAL_ANSWER_BODY"})
+        )
+        .unwrap();
+        // Oversized line for step 99 should be skipped safely without affecting others.
+        let mut big = serde_json::json!({"step_index":99,"type":"USER_INPUT","content":"x"}).to_string();
+        big.push_str(&" ".repeat(MAX_LINE_BYTES));
+        writeln!(f, "{big}").unwrap();
+        drop(f);
+
+        let parsed = parse_transcript(&path).unwrap();
+        assert_eq!(parsed.user_turns, 1);
+        assert!(parsed.entries[0].text.contains("FULL_USER_REQUEST_BODY"));
+        assert!(!parsed.entries[0].text.contains("ADDITIONAL_METADATA"));
+        assert!(!parsed.entries[0].text.contains("sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert_eq!(parsed.entries[1].text, "FULL_FINAL_ANSWER_BODY");
+        assert_eq!(parsed.entries[2].text, "thinking only");
+    }
+
+    #[test]
+    fn extracts_historical_git_branch_without_false_positives() {
+        assert_eq!(
+            extract_git_branch("[agy-fast startup snapshot] root=/repo Git: branch `feat/snap-1` dirty=0").as_deref(),
+            Some("feat/snap-1")
+        );
+        assert_eq!(extract_git_branch("git_branch: release/v2.0\n").as_deref(), Some("release/v2.0"));
+        assert_eq!(extract_git_branch("On branch fix/multi-gap\n").as_deref(), Some("fix/multi-gap"));
+        assert_eq!(extract_git_branch("Switched to a new branch 'feat/new-one'\n").as_deref(), Some("feat/new-one"));
+        assert_eq!(extract_checkout_branch("git status && git checkout -b feat/cmd-branch && ls").as_deref(), Some("feat/cmd-branch"));
+        assert_eq!(extract_git_branch("pub git_branch: Option<String>,"), None);
+        assert_eq!(extract_git_branch("git_branch: unit_branch.clone(),"), None);
+        assert_eq!(extract_git_branch("no branch here"), None);
+
+        let tmp = TempDir::new().unwrap();
+        let lines = vec![
+            serde_json::json!({"step_index":0,"type":"SYSTEM_MESSAGE","content":"[agy-fast startup snapshot] Git: branch `main`"}),
+            serde_json::json!({"step_index":1,"type":"PLANNER_RESPONSE","content":"",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"\"git checkout -b feat/history\""}}]}),
+        ];
+        let path = write_transcript(tmp.path(), "br", &lines);
+        assert_eq!(parse_transcript(&path).unwrap().git_branch.as_deref(), Some("feat/history"));
+
+        let none_path = write_transcript(tmp.path(), "nobr", &[serde_json::json!({"step_index":0,"type":"USER_INPUT","content":"hello"})]);
+        assert_eq!(parse_transcript(&none_path).unwrap().git_branch, None);
+    }
+
+    #[test]
+    fn render_multi_gap_omitted_markers_never_clip_newest_tail() {
+        let mut entries = Vec::new();
+        for i in 0..16 {
+            entries.push(TranscriptEntry {
+                step_index: i * 2,
+                tier: EvidenceTier::Human,
+                created_at: Some(format!("t{i}")),
+                text: format!("H{i}"),
+            });
+            entries.push(TranscriptEntry {
+                step_index: i * 2 + 1,
+                tier: EvidenceTier::Tool,
+                created_at: Some(format!("t{i}b")),
+                text: "T".repeat(400),
+            });
+        }
+        entries.push(TranscriptEntry {
+            step_index: 99,
+            tier: EvidenceTier::Final,
+            created_at: Some("tend".into()),
+            text: "TAIL_FINAL_MUST_SURVIVE".into(),
+        });
+        let parsed = ParsedTranscript { entries, ..Default::default() };
+        // Budget fits all high-tier entries plus exact 16-gap omitted markers (957 bytes),
+        // whereas naive single-marker accounting would exceed max_bytes and clip the tail.
+        let out = render_transcript_bounded(&parsed, 960, 200);
+        assert!(out.len() <= 960, "bytes={} > 960", out.len());
+        assert!(out.lines().count() <= 200);
+        assert!(out.contains("TAIL_FINAL_MUST_SURVIVE"), "tail clipped: {out}");
+        assert!(out.contains("H15"), "newest human clipped: {out}");
+        assert!(!out.contains("…[truncated]"), "exact accounting should not post-hoc truncate: {out}");
+        assert!(out.matches(OMITTED_MARKER).count() >= 5, "expected multiple gaps: {out}");
     }
 
     #[test]
@@ -983,8 +1502,8 @@ mod tests {
             ],
             ..Default::default()
         };
-        let out = render_transcript(&parsed, 195);
-        assert!(out.chars().count() <= 195, "len={}", out.chars().count());
+        let out = render_transcript(&parsed, 170);
+        assert!(out.chars().count() <= 170, "len={}", out.chars().count());
         assert!(out.contains("HUMAN_EARLY_REQUEST"), "{out}");
         assert!(out.contains("HUMAN_LATE_CORRECTION"), "{out}");
         assert!(out.contains("ASSISTANT_FINAL_ANSWER"), "{out}");
@@ -1123,6 +1642,68 @@ mod tests {
         assert!(!index.is_active("p"));
         assert!(index.is_active("c"));
         assert!(index.is_active("n"));
+    }
+
+    #[test]
+    fn index_handles_killed_battle_loser_nesting_depth_and_fresher_dir_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let app_old = tmp.path().join("app_old");
+        let app_new = tmp.path().join("app_new");
+        fs::create_dir_all(&app_old).unwrap();
+        fs::create_dir_all(&app_new).unwrap();
+        let c1 = Connection::open(app_old.join("conversation_summaries.db")).unwrap();
+        c1.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text,
+                workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '',
+                status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false,
+                killed numeric NOT NULL DEFAULT 0, battle_id text NOT NULL DEFAULT '',
+                winning_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
+                last_modified_time text);
+             INSERT INTO conversation_summaries VALUES ('shared', 'Old Title', '[\"file:///old\"]', '', 'IDLE', 0, 0, '', '', 0, '2026-12-01T00:00:00Z');
+             INSERT INTO conversation_summaries VALUES ('killed1', 'Killed', '[]', '', 'IDLE', 0, 1, '', '', 0, '2026-12-01T00:00:00Z');
+             INSERT INTO conversation_summaries VALUES ('battle_win', 'Win', '[]', '', 'IDLE', 0, 0, 'b1', 'battle_win', 0, '2026-12-01T00:00:00Z');
+             INSERT INTO conversation_summaries VALUES ('battle_lose', 'Lose', '[]', '', 'IDLE', 0, 0, 'b1', 'battle_win', 2, '2026-12-01T00:00:00Z');",
+        )
+        .unwrap();
+        drop(c1);
+        let c2 = Connection::open(app_new.join("conversation_summaries.db")).unwrap();
+        c2.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text,
+                workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '',
+                status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false,
+                killed numeric NOT NULL DEFAULT 0, battle_id text NOT NULL DEFAULT '',
+                winning_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
+                last_modified_time text);
+             INSERT INTO conversation_summaries VALUES ('shared', 'New Title', '[\"file:///new\"]', '', 'IDLE', 0, 0, '', '', 1, '2026-12-02T00:00:00Z');",
+        )
+        .unwrap();
+        drop(c2);
+
+        let index = ConversationIndex::load(&[app_old.clone(), app_new.clone()]);
+        assert!(index.is_excluded("killed1"));
+        assert!(!index.is_excluded("battle_win"));
+        assert!(index.is_excluded("battle_lose"));
+        assert_eq!(index.get("battle_lose").unwrap().nesting_depth, Some(2));
+        // Fresher metadata wins globally.
+        assert_eq!(index.get("shared").unwrap().title.as_deref(), Some("New Title"));
+        assert_eq!(index.workspace_for("shared"), Some(PathBuf::from("/new")));
+        // Per-dir lookup prefers the matching SessionFile's app_data_dir.
+        assert_eq!(index.workspace_for_dir("shared", &app_old), Some(PathBuf::from("/old")));
+        assert_eq!(index.workspace_for_dir("shared", &app_new), Some(PathBuf::from("/new")));
+
+        let now = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut opts = EligibilityOpts::new(7, now);
+        opts.include_subagents = true;
+        let mk = |id: &str| SessionFile {
+            conversation_id: id.into(),
+            transcript_path: tmp.path().join(id),
+            app_data_dir: app_old.clone(),
+            mtime: 1_800_000_000.0 - 600.0,
+            size: 10,
+        };
+        assert!(!is_eligible(&mk("killed1"), None, &index, &opts));
+        assert!(!is_eligible(&mk("battle_lose"), None, &index, &opts));
+        assert!(is_eligible(&mk("battle_win"), None, &index, &opts));
     }
 
     #[test]

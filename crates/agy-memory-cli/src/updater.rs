@@ -478,8 +478,7 @@ fn parse_release(v: &Value) -> Option<ReleaseInfo> {
     })
 }
 
-fn fetch_latest_release(repo_slug: &str, channel: &str) -> Result<ReleaseInfo> {
-    let base = api_base();
+fn fetch_latest_release_from(base: &str, repo_slug: &str, channel: &str) -> Result<ReleaseInfo> {
     if channel == "beta" {
         let url = format!("{base}/repos/{repo_slug}/releases?per_page=10");
         let raw = curl_get_string(&url)?;
@@ -503,6 +502,10 @@ fn fetch_latest_release(repo_slug: &str, channel: &str) -> Result<ReleaseInfo> {
         let obj: Value = serde_json::from_str(&raw).context("parse GitHub release JSON")?;
         parse_release(&obj).ok_or_else(|| anyhow!("no valid release found at {url}"))
     }
+}
+
+fn fetch_latest_release(repo_slug: &str, channel: &str) -> Result<ReleaseInfo> {
+    fetch_latest_release_from(&api_base(), repo_slug, channel)
 }
 
 fn local_engram_version(ctx: &Ctx) -> Option<String> {
@@ -920,6 +923,10 @@ pub fn apply_agy_memory_update(ctx: &Ctx, channel_override: Option<&str>, force:
 }
 
 pub fn apply_engram_update(ctx: &Ctx, force: bool) -> Result<UpdateApplyResult> {
+    apply_engram_update_with_api_base(ctx, force, &api_base())
+}
+
+fn apply_engram_update_with_api_base(ctx: &Ctx, force: bool, base: &str) -> Result<UpdateApplyResult> {
     let Some(_lock) = UpdateLock::try_acquire(ctx)? else {
         return Ok(UpdateApplyResult {
             ok: false,
@@ -933,12 +940,16 @@ pub fn apply_engram_update(ctx: &Ctx, force: bool) -> Result<UpdateApplyResult> 
         });
     };
 
+    let mut state = load_update_state(ctx);
     let current = local_engram_version(ctx);
-    let rel = fetch_latest_release(DEFAULT_ENGRAM_REPO, "stable")?;
+    let rel = fetch_latest_release_from(base, DEFAULT_ENGRAM_REPO, "stable")?;
+    state.engram_latest_version = Some(rel.version.clone());
+    state.engram_latest_tag = Some(rel.tag.clone());
     if !force
         && let Some(cur) = current.as_deref()
         && !is_newer_version(cur, &rel.version)
     {
+        let _ = save_update_state(ctx, &state);
         let message = format!("engram 已是最新版本 v{cur}");
         return Ok(UpdateApplyResult {
             ok: true,
@@ -950,6 +961,11 @@ pub fn apply_engram_update(ctx: &Ctx, force: bool) -> Result<UpdateApplyResult> 
             rolled_back: false,
             message,
         });
+    }
+
+    if let Some(commitish) = rel.target_commitish.as_deref() {
+        let key = format!("engram:{}", rel.tag.trim());
+        verify_observed_tag(&mut state, &key, commitish)?;
     }
 
     let (os, arch) = engram_asset_os_arch()?;
@@ -1017,20 +1033,24 @@ pub fn apply_engram_update(ctx: &Ctx, force: bool) -> Result<UpdateApplyResult> 
         .env("ENGRAM_NO_UPDATE_CHECK", "1")
         .output();
     match post {
-        Ok(out) if out.status.success() => Ok(UpdateApplyResult {
-            ok: true,
-            target: "engram".into(),
-            updated: true,
-            previous_version: current,
-            installed_version: Some(rel.version.clone()),
-            tag: Some(rel.tag.clone()),
-            rolled_back: false,
-            message: format!("engram 已更新至 {}", rel.tag),
-        }),
+        Ok(out) if out.status.success() => {
+            let _ = save_update_state(ctx, &state);
+            Ok(UpdateApplyResult {
+                ok: true,
+                target: "engram".into(),
+                updated: true,
+                previous_version: current,
+                installed_version: Some(rel.version.clone()),
+                tag: Some(rel.tag.clone()),
+                rolled_back: false,
+                message: format!("engram 已更新至 {}", rel.tag),
+            })
+        }
         _ => {
             if let Some(bak) = backup {
                 let _ = copy_file_atomic_exec(&bak, &target_bin, true);
             }
+            let _ = save_update_state(ctx, &state);
             Ok(UpdateApplyResult {
                 ok: false,
                 target: "engram".into(),
@@ -1099,6 +1119,56 @@ mod tests {
         assert!(verify_observed_tag(&mut st, "v0.2.0", "aaaaaaaaaaaaaaaa").is_ok());
         let err = verify_observed_tag(&mut st, "v0.2.0", "bbbbbbbbbbbbbbbb").unwrap_err();
         assert!(err.to_string().contains("moved from"));
+        // Namespaced engram tag does not collide with self tag of the same version.
+        assert!(verify_observed_tag(&mut st, "engram:v0.2.0", "cccccccccccccccc").is_ok());
+        let err2 = verify_observed_tag(&mut st, "engram:v0.2.0", "dddddddddddddddd").unwrap_err();
+        assert!(err2.to_string().contains("engram:v0.2.0"));
+    }
+
+    #[test]
+    fn apply_engram_update_rejects_retagged_release_and_namespaces_tag() {
+        use std::net::TcpListener;
+        let tmp = TempDir::new().unwrap();
+        let mut ctx = Ctx::for_home(tmp.path());
+        let fake_engram = tmp.path().join("engram");
+        fs::write(&fake_engram, "#!/bin/sh\necho 'engram v1.0.0'\n").unwrap();
+        fs::set_permissions(&fake_engram, fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.engram_bin_override = Some(fake_engram);
+
+        let mut st = UpdateStateFile::default();
+        // Self tag v9.9.9 must not collide with engram:v9.9.9.
+        st.observed_tags.insert("v9.9.9".into(), "selfcommit111111".into());
+        st.observed_tags.insert("engram:v9.9.9".into(), "engramcommit1111".into());
+        save_update_state(&ctx, &st).unwrap();
+
+        let body = serde_json::json!({
+            "tag_name": "v9.9.9",
+            "target_commitish": "engramcommit2222",
+            "assets": []
+        })
+        .to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let err = apply_engram_update_with_api_base(&ctx, false, &format!("http://{addr}")).unwrap_err();
+        srv.join().unwrap();
+        assert!(err.to_string().contains("engram:v9.9.9"), "{err:#}");
+        assert!(err.to_string().contains("moved from"), "{err:#}");
+        // Original observed tag remains intact.
+        let reloaded = load_update_state(&ctx);
+        assert_eq!(reloaded.observed_tags.get("engram:v9.9.9").map(String::as_str), Some("engramcommit1111"));
+        assert_eq!(reloaded.observed_tags.get("v9.9.9").map(String::as_str), Some("selfcommit111111"));
     }
 
     #[test]
