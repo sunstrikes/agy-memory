@@ -1356,6 +1356,27 @@ pub fn get_overview(ctx: &Ctx) -> Result<OverviewData> {
     Ok(build_overview_from_meta(ctx, &state, &observations))
 }
 
+const FTS_IMPORTANT_SCAN_LIMIT: usize = 10_000;
+const SQL_IN_CHUNK_SIZE: usize = 500;
+
+fn load_observations_meta_by_ids(conn: &Connection, cols: &HashSet<String>, ids: &[i64]) -> Result<Vec<RawObservationMeta>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+        let sql = format!("{} WHERE id IN ({placeholders})", observation_meta_select_sql(cols));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), observation_meta_from_row)?;
+        for row in rows {
+            let obs = row?;
+            by_id.insert(obs.id, obs);
+        }
+    }
+    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+}
+
 fn load_observations_by_ids(conn: &Connection, cols: &HashSet<String>, ids: &[i64]) -> Result<Vec<RawObservation>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -1524,11 +1545,65 @@ pub fn list_memories(ctx: &Ctx, params: &ListMemoriesParams) -> Result<ListMemor
             items: Vec::new(),
         });
     };
-    if let Some((total, ids)) = reader.search_fts(
+    if params.important_only {
+        // `search_fts` cannot evaluate `state.db` `usage_count > 0` importance, so
+        // fetch matching IDs without `important_only`, filter metadata against `UsageIndex`,
+        // and fetch bodies only for the visible page.
+        if let Some((_, matched_ids)) = reader.search_fts(
+            raw_query,
+            project_arg,
+            type_arg,
+            false,
+            params.deleted_only,
+            FTS_IMPORTANT_SCAN_LIMIT,
+            0,
+        )? {
+            let Some((conn, cols)) = open_engram_readonly(&db_path)? else {
+                return Ok(ListMemoriesResponse { total: 0, limit, offset, items: Vec::new() });
+            };
+            let metas = load_observations_meta_by_ids(&conn, &cols, &matched_ids)?;
+            let filtered: Vec<(RawObservationMeta, i64, Option<String>)> = metas
+                .into_iter()
+                .filter_map(|obs| {
+                    let (usage_count, last_usage) = usage.engram_usage(obs.id);
+                    compute_is_important(obs.pinned, &obs.mem_type, obs.topic_key.as_deref(), usage_count)
+                        .then_some((obs, usage_count, last_usage))
+                })
+                .collect();
+            let total = filtered.len();
+            let page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
+            let page_ids: Vec<i64> = page.iter().map(|(obs, _, _)| obs.id).collect();
+            let contents = load_content_by_ids(&conn, &page_ids)?;
+            let items = page
+                .into_iter()
+                .map(|(obs, usage_count, last_usage)| {
+                    let preview = contents.get(&obs.id).map(|c| make_preview(c)).unwrap_or_default();
+                    MemoryListItem {
+                        id: obs.id,
+                        title: obs.title,
+                        preview,
+                        mem_type: obs.mem_type,
+                        project: obs.project,
+                        scope: obs.scope,
+                        topic_key: obs.topic_key,
+                        pinned: obs.pinned,
+                        created_at: obs.created_at,
+                        updated_at: obs.updated_at,
+                        deleted_at: obs.deleted_at,
+                        revision_count: obs.revision_count,
+                        usage_count,
+                        last_usage,
+                        is_important: true,
+                    }
+                })
+                .collect();
+            return Ok(ListMemoriesResponse { total, limit, offset, items });
+        }
+    } else if let Some((total, ids)) = reader.search_fts(
         raw_query,
         project_arg,
         type_arg,
-        params.important_only,
+        false,
         params.deleted_only,
         limit,
         offset,
@@ -2188,6 +2263,30 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
             let (normalized, abs_path) = resolve_safe_markdown_path(&ctx.memory_root, rel_path)?;
             let (scope, filename, stem) = parse_rollout_rel_path(&normalized)?;
 
+            // Resolve paired Engram IDs and verify `engram` CLI availability BEFORE removing the rollout file.
+            let mut engram_ids = Vec::new();
+            let mut engram_bin = None;
+            if req.also_soft_delete_engram && ctx.engram_db_path().is_file() {
+                let tk = topic_key(&scope, &stem);
+                if let Some((conn, cols)) = open_engram_readonly(&ctx.engram_db_path())?
+                    && cols.contains("topic_key")
+                {
+                    let deleted_filter = if cols.contains("deleted_at") {
+                        " AND deleted_at IS NULL"
+                    } else {
+                        ""
+                    };
+                    let sql = format!("SELECT id FROM observations WHERE topic_key = ?1{deleted_filter} ORDER BY id ASC");
+                    let mut stmt = conn.prepare(&sql)?;
+                    for row in stmt.query_map([&tk], |r| r.get::<_, i64>(0))? {
+                        engram_ids.push(row?);
+                    }
+                }
+                if !engram_ids.is_empty() {
+                    engram_bin = Some(require_engram_bin(ctx)?);
+                }
+            }
+
             // Do NOT commit or reset git baseline here so the deletion stays visible in the
             // next Phase 2 `phase2_workspace_diff.md` and automatically cleans up stale references.
             fs::remove_file(&abs_path).with_context(|| format!("delete {normalized}"))?;
@@ -2200,19 +2299,11 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
             }
 
             let mut engram_soft_deleted = 0usize;
-            if req.also_soft_delete_engram && ctx.engram_db_path().is_file() {
-                let tk = topic_key(&scope, &stem);
-                let (mut conn, cols) = open_engram_readwrite(&ctx.engram_db_path())?;
-                if cols.contains("topic_key") && cols.contains("deleted_at") {
-                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    let now_sql = now_sqlite_utc(ctx.now);
-                    let sql = if cols.contains("updated_at") {
-                        "UPDATE observations SET deleted_at = ?1, updated_at = ?1 WHERE topic_key = ?2 AND deleted_at IS NULL"
-                    } else {
-                        "UPDATE observations SET deleted_at = ?1 WHERE topic_key = ?2 AND deleted_at IS NULL"
-                    };
-                    engram_soft_deleted = tx.execute(sql, params![&now_sql, &tk])?;
-                    tx.commit()?;
+            if let Some(bin) = engram_bin {
+                for id in engram_ids {
+                    engram_delete(&bin, &ctx.engram_data_dir, id, false)
+                        .with_context(|| format!("engram delete #{id} (hard=false)"))?;
+                    engram_soft_deleted += 1;
                 }
             }
 
@@ -2714,6 +2805,21 @@ else:
         .unwrap();
         assert_eq!(fts_res.total, 1);
         assert_eq!(fts_res.items[0].id, 1);
+        // FTS5 + `important_only: true` must retain id=2 (bugfix, unpinned, no global/ topic,
+        // important solely via `state.db` `usage_count > 0`).
+        let fts_imp_usage = list_memories(
+            &ctx,
+            &ListMemoriesParams {
+                query: Some("CUDA stream".into()),
+                important_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fts_imp_usage.total, 1);
+        assert_eq!(fts_imp_usage.items[0].id, 2);
+        assert!(fts_imp_usage.items[0].is_important);
+        assert_eq!(fts_imp_usage.items[0].usage_count, 2);
         let fallback_res = list_memories(
             &ctx,
             &ListMemoriesParams { query: Some("hi".into()), ..Default::default() },
@@ -3030,7 +3136,8 @@ else:
     fn handbook_path_traversal_rollout_delete_leaves_dirty_diff_and_returns_audit_runs() {
         use codex_memory_core::workspace::{commit_baseline, ensure_git_repo};
         let tmp = TempDir::new().unwrap();
-        let ctx = Ctx::for_home(tmp.path());
+        let mut ctx = Ctx::for_home(tmp.path());
+        ctx.engram_bin_override = Some(write_mock_engram_bin(tmp.path()));
         ctx.memory_paths().ensure_root_layout().unwrap();
         ensure_git_repo(&ctx.memory_root).unwrap();
 

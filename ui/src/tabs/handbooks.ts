@@ -541,6 +541,7 @@ export class HandbooksTabView {
       try {
         await this.callbacks.onSaveHandbook(data.selected_scope, 'memory_summary.md', this.summaryDraft);
         this.summaryEditing = false;
+        if (this.lastVm) this.update(this.lastVm);
       } catch (err) {
         this.summaryError = err instanceof Error ? err.message : String(err);
         if (this.lastVm) this.update(this.lastVm);
@@ -578,6 +579,7 @@ export class HandbooksTabView {
       try {
         await this.callbacks.onSaveHandbook(data.selected_scope, 'MEMORY.md', this.memoryMdDraft);
         this.memoryMdEditing = false;
+        if (this.lastVm) this.update(this.lastVm);
       } catch (err) {
         this.memoryMdError = err instanceof Error ? err.message : String(err);
         if (this.lastVm) this.update(this.lastVm);
