@@ -18,7 +18,7 @@ use codex_memory_core::storage::rollout_summary_file_stem;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Session status values.
 pub mod status {
@@ -27,6 +27,7 @@ pub mod status {
     pub const NOOP: &str = "noop";
     pub const FAILED: &str = "failed";
     pub const CONSOLIDATED: &str = "consolidated";
+    pub const FORGOTTEN: &str = "forgotten";
 }
 
 const TABLES: &[(&str, &str)] = &[
@@ -76,6 +77,7 @@ const TABLES: &[(&str, &str)] = &[
             rollout_path TEXT,
             cwd TEXT,
             git_branch TEXT,
+            first_seen_at TEXT,
             source_updated_at TEXT,
             generated_at TEXT,
             run_id TEXT,
@@ -131,6 +133,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("stage1_outputs", "rollout_path", "TEXT"),
     ("stage1_outputs", "cwd", "TEXT"),
     ("stage1_outputs", "git_branch", "TEXT"),
+    ("stage1_outputs", "first_seen_at", "TEXT"),
     ("stage1_outputs", "source_updated_at", "TEXT"),
     ("stage1_outputs", "generated_at", "TEXT"),
     ("stage1_outputs", "run_id", "TEXT"),
@@ -194,6 +197,7 @@ pub struct Stage1Row {
     pub rollout_path: Option<String>,
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
+    pub first_seen_at: Option<String>,
     pub source_updated_at: Option<String>,
     pub generated_at: Option<String>,
     pub run_id: Option<String>,
@@ -438,6 +442,10 @@ impl StateDb {
     }
 
     /// Record a failed Phase 1 extraction with fixed retry backoff.
+    ///
+    /// Preserves the previously consolidated `last_mtime` (and `consolidated_at`) whenever
+    /// the session already has `consolidated_at IS NOT NULL`, so failed re-extractions never
+    /// advance the watermark and retry cleanly after cooldown up to `max_fail_count`.
     #[allow(clippy::too_many_arguments)]
     pub fn mark_session_failed(
         &self,
@@ -458,7 +466,11 @@ impl StateDb {
              ON CONFLICT(conversation_id) DO UPDATE SET
                 source_path = excluded.source_path,
                 repo_id = COALESCE(excluded.repo_id, sessions.repo_id),
-                last_mtime = COALESCE(excluded.last_mtime, sessions.last_mtime),
+                last_mtime = CASE
+                    WHEN sessions.consolidated_at IS NOT NULL AND trim(sessions.consolidated_at) != ''
+                        THEN sessions.last_mtime
+                    ELSE COALESCE(excluded.last_mtime, sessions.last_mtime)
+                END,
                 status = excluded.status,
                 run_id = excluded.run_id,
                 updated_at = excluded.updated_at,
@@ -478,6 +490,59 @@ impl StateDb {
             ],
         )?;
         Ok(())
+    }
+
+    /// Permanently mark a session as forgotten (tombstone) so future consolidation runs
+    /// never re-ingest or resurrect the forgotten conversation.
+    pub fn mark_session_forgotten(&self, conversation_id: &str, now: DateTime<Utc>) -> Result<usize> {
+        let ts = now_rfc3339(now);
+        let changed = self.conn.execute(
+            "INSERT INTO sessions (conversation_id, status, updated_at, fail_count, retry_after, last_error)
+             VALUES (?1, ?2, ?3, 0, NULL, NULL)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+                status = excluded.status,
+                updated_at = excluded.updated_at,
+                fail_count = 0,
+                retry_after = NULL,
+                last_error = NULL",
+            params![conversation_id, status::FORGOTTEN, ts],
+        )?;
+        Ok(changed)
+    }
+
+    /// Restore any sessions left in `pending` state for an aborted `run_id`:
+    /// - previously consolidated rows return to `consolidated` (keeping `consolidated_at` & `last_mtime`)
+    /// - previously failed rows (`fail_count > 0`) return to `failed`
+    /// - brand-new never-consolidated rows are deleted so they re-enter cleanly
+    pub fn revert_pending_sessions_for_run(&self, run_id: &str, now: DateTime<Utc>) -> Result<usize> {
+        let ts = now_rfc3339(now);
+        let restored_consolidated = self.conn.execute(
+            "UPDATE sessions
+             SET status = ?2, updated_at = ?3
+             WHERE run_id = ?1
+               AND status = ?4
+               AND consolidated_at IS NOT NULL
+               AND trim(consolidated_at) != ''",
+            params![run_id, status::CONSOLIDATED, ts, status::PENDING],
+        )?;
+        let restored_failed = self.conn.execute(
+            "UPDATE sessions
+             SET status = ?2, updated_at = ?3
+             WHERE run_id = ?1
+               AND status = ?4
+               AND (consolidated_at IS NULL OR trim(consolidated_at) = '')
+               AND COALESCE(fail_count, 0) > 0",
+            params![run_id, status::FAILED, ts, status::PENDING],
+        )?;
+        let removed_fresh = self.conn.execute(
+            "DELETE FROM sessions
+             WHERE run_id = ?1
+               AND status = ?2
+               AND (consolidated_at IS NULL OR trim(consolidated_at) = '')
+               AND COALESCE(fail_count, 0) = 0",
+            params![run_id, status::PENDING],
+        )?;
+        Ok(restored_consolidated + restored_failed + removed_fresh)
     }
 
     /// Set only the status/run of a session, creating a pending row if needed
@@ -508,7 +573,12 @@ impl StateDb {
     // ------------------------------------------------------------ memory_usage
 
     /// Increment the usage counter of a memory item (file or Engram entry).
+    ///
+    /// Normalizes `topic:*` keys to ASCII-lowercase so new writes stay aligned with
+    /// Engram v3's lowercased `topic_key` storage while readers remain case-insensitive
+    /// for any legacy mixed-case `state.db` rows.
     pub fn record_usage(&self, item_key: &str, kind: &str, repo_id: Option<&str>, now: DateTime<Utc>) -> Result<()> {
+        let norm_key = normalize_usage_item_key(item_key);
         let ts = now_rfc3339(now);
         self.conn.execute(
             "INSERT INTO memory_usage (item_key, kind, repo_id, usage_count, last_usage, created_at)
@@ -518,12 +588,25 @@ impl StateDb {
                 last_usage = excluded.last_usage,
                 kind = COALESCE(memory_usage.kind, excluded.kind),
                 repo_id = COALESCE(memory_usage.repo_id, excluded.repo_id)",
-            params![item_key, kind, repo_id, ts],
+            params![norm_key.as_ref(), kind, repo_id, ts],
         )?;
         Ok(())
     }
 
     pub fn usage(&self, item_key: &str) -> Result<Option<UsageRow>> {
+        if item_key.starts_with("topic:") {
+            let norm = normalize_usage_item_key(item_key);
+            return Ok(self
+                .conn
+                .query_row(
+                    "SELECT item_key, kind, repo_id, COALESCE(usage_count, 0), last_usage, created_at
+                     FROM memory_usage WHERE LOWER(item_key) = ?1
+                     ORDER BY (item_key = ?1) DESC LIMIT 1",
+                    [norm.as_ref()],
+                    usage_from_row,
+                )
+                .optional()?);
+        }
         Ok(self
             .conn
             .query_row(
@@ -602,18 +685,72 @@ impl StateDb {
         Ok(is_run_lease_active(&row, now, fallback))
     }
 
-    /// Atomically extend a run lease only if `owner_token` still owns the active unfinished run.
-    pub fn heartbeat_run_lease(&self, run_id: &str, owner_token: &str, lease_expires_at: &str) -> Result<bool> {
+    /// Atomically extend a run lease only if `owner_token` still owns the active unfinished
+    /// AND unexpired (`lease_expires_at > now`) run. Never resurrects an expired lease.
+    pub fn heartbeat_run_lease(
+        &self,
+        run_id: &str,
+        owner_token: &str,
+        lease_expires_at: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        if !self.verify_run_owner(run_id, owner_token, now)? {
+            return Ok(false);
+        }
+        let now_s = now_rfc3339(now);
         let changed = self.conn.execute(
             "UPDATE consolidation_runs
              SET lease_expires_at = ?3
              WHERE run_id = ?1
                AND owner_token = ?2
                AND (finished_at IS NULL OR trim(finished_at) = '')
-               AND COALESCE(status, 'prepared') NOT IN ('finished', 'failed')",
-            params![run_id, owner_token, lease_expires_at],
+               AND COALESCE(status, 'prepared') NOT IN ('finished', 'failed')
+               AND lease_expires_at IS NOT NULL
+               AND trim(lease_expires_at) != ''
+               AND replace(replace(replace(trim(lease_expires_at), 'T', ' '), 'Z', ''), '+00:00', '')
+                   > replace(replace(replace(trim(?4), 'T', ' '), 'Z', ''), '+00:00', '')",
+            params![run_id, owner_token, lease_expires_at, now_s],
         )?;
-        Ok(changed > 0)
+        Ok(changed == 1)
+    }
+
+    /// Mark any unclosed consolidation run whose lease has expired (`lease_expires_at <= now`,
+    /// or legacy rows without `lease_expires_at` older than the fallback window) as failed.
+    pub fn expire_stale_runs(&self, now: DateTime<Utc>) -> Result<usize> {
+        let cols = self.table_columns("consolidation_runs").unwrap_or_default();
+        let status_filter = if cols.contains("status") {
+            "AND COALESCE(status, 'prepared') NOT IN ('finished', 'failed')"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "{} WHERE (finished_at IS NULL OR trim(finished_at) = '') {status_filter}",
+            self.runs_select_with_cols(&cols)
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows: Vec<RunRow> = stmt.query_map([], run_from_row)?.collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let fallback = chrono::Duration::minutes(crate::config::IN_FLIGHT_RUN_WINDOW_MINUTES);
+        let now_s = now_rfc3339(now);
+        let mut expired = 0usize;
+        for row in rows {
+            if !is_run_lease_active(&row, now, fallback) {
+                let changed = self.conn.execute(
+                    "UPDATE consolidation_runs
+                     SET status = 'failed',
+                         finished_at = ?2,
+                         error_message = COALESCE(NULLIF(trim(error_message), ''), 'lease expired'),
+                         lease_expires_at = NULL
+                     WHERE run_id = ?1
+                       AND (finished_at IS NULL OR trim(finished_at) = '')
+                       AND COALESCE(status, 'prepared') NOT IN ('finished', 'failed')",
+                    params![row.run_id, now_s],
+                )?;
+                expired += changed;
+            }
+        }
+        Ok(expired)
     }
 
     pub fn extend_run_lease(&self, run_id: &str, lease_expires_at: &str) -> Result<()> {
@@ -857,13 +994,141 @@ impl StateDb {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Delete `memory_usage` rows matching `item_key`.
+    /// Reset non-forgotten project-scoped sessions so a subsequent consolidation run can
+    /// re-extract cross-project `global_raw_memory` signals into `global/` after `reset --scope global`.
+    pub fn mark_project_sessions_for_global_reextract(&self) -> Result<usize> {
+        let updated = self.conn.execute(
+            "UPDATE sessions
+             SET consolidated_at = NULL,
+                 status = NULL,
+                 last_mtime = NULL,
+                 fail_count = 0,
+                 retry_after = NULL,
+                 last_error = NULL
+             WHERE repo_id IS NOT NULL
+               AND trim(repo_id) != ''
+               AND repo_id != 'global'
+               AND COALESCE(status, '') != ?1",
+            params![status::FORGOTTEN],
+        )?;
+        Ok(updated)
+    }
+
+    /// Clear persisted Engram watermarks in `consolidation_runs` and `meta` (`engram_watermark:*`)
+    /// for a specific scope, or all scopes when `scope` is `None` or `Some("all")`.
+    pub fn clear_engram_watermarks_for_scope(&self, scope: Option<&str>) -> Result<usize> {
+        let target = scope.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
+        let runs_cleared = match target {
+            None => self.conn.execute(
+                "UPDATE consolidation_runs
+                 SET engram_watermark_id = NULL, engram_watermark_at = NULL
+                 WHERE engram_watermark_id IS NOT NULL OR engram_watermark_at IS NOT NULL",
+                [],
+            )?,
+            Some(s) => self.conn.execute(
+                "UPDATE consolidation_runs
+                 SET engram_watermark_id = NULL, engram_watermark_at = NULL
+                 WHERE repo_id = ?1
+                   AND (engram_watermark_id IS NOT NULL OR engram_watermark_at IS NOT NULL)",
+                [s],
+            )?,
+        };
+        let meta_cleared = match target {
+            None => self
+                .conn
+                .execute("DELETE FROM meta WHERE key LIKE 'engram_watermark:%'", [])?,
+            Some(s) => self
+                .conn
+                .execute("DELETE FROM meta WHERE key = ?1", [Self::engram_watermark_meta_key(s)])?,
+        };
+        Ok(runs_cleared + meta_cleared)
+    }
+
+    /// Clear `auto_trigger:*` cooldown entries in `meta` for a specific scope,
+    /// or all scopes when `scope` is `None` or `Some("all")`.
+    pub fn clear_auto_trigger_meta(&self, scope: Option<&str>) -> Result<usize> {
+        let target = scope.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
+        let deleted = match target {
+            None => self
+                .conn
+                .execute("DELETE FROM meta WHERE key LIKE 'auto_trigger:%'", [])?,
+            Some("global") => self
+                .conn
+                .execute("DELETE FROM meta WHERE key = ?1", [Self::auto_trigger_meta_key(None)])?,
+            Some(s) => self
+                .conn
+                .execute("DELETE FROM meta WHERE key = ?1", [Self::auto_trigger_meta_key(Some(s))])?,
+        };
+        Ok(deleted)
+    }
+
+    /// Metadata key storing a per-scope Engram composite cursor watermark.
+    pub fn engram_watermark_meta_key(scope: &str) -> String {
+        format!("engram_watermark:{scope}")
+    }
+
+    /// Read the per-scope Engram cursor watermark from `meta`, falling back to
+    /// `last_finished_run(Some(scope))` for legacy databases.
+    pub fn get_engram_watermark(&self, scope: &str) -> Result<crate::engram::EngramWatermark> {
+        if let Some(raw) = self.get_meta(&Self::engram_watermark_meta_key(scope))?
+            && let Ok(wm) = serde_json::from_str::<crate::engram::EngramWatermark>(&raw)
+        {
+            return Ok(wm);
+        }
+        if let Some(run) = self.last_finished_run(Some(scope))?
+            && (run.engram_watermark_id.is_some() || run.engram_watermark_at.is_some())
+        {
+            return Ok(crate::engram::EngramWatermark {
+                max_id: run.engram_watermark_id,
+                max_updated_at: run.engram_watermark_at,
+            });
+        }
+        Ok(crate::engram::EngramWatermark::default())
+    }
+
+    /// Persist a per-scope Engram cursor watermark in `meta`.
+    pub fn set_engram_watermark(&self, scope: &str, wm: &crate::engram::EngramWatermark) -> Result<()> {
+        let encoded = serde_json::to_string(wm)?;
+        self.set_meta(&Self::engram_watermark_meta_key(scope), &encoded)
+    }
+
+    /// Delete `memory_usage` rows matching `scope` (or all rows when `"all"`).
     pub fn delete_usage_for_scope(&self, scope: &str) -> Result<usize> {
         let deleted = if scope == "all" {
             self.conn.execute("DELETE FROM memory_usage", [])?
         } else {
             self.conn.execute("DELETE FROM memory_usage WHERE repo_id = ?1", [scope])?
         };
+        Ok(deleted)
+    }
+
+    /// Delete `memory_usage` rows matching forgotten rollouts (`file:<rel>`),
+    /// consolidated topic keys (`topic:<tk>`), or Engram observation IDs (`engram:<id>`).
+    pub fn delete_usage_matching_forget(
+        &self,
+        rollout_rel_paths: &[String],
+        topic_keys: &[String],
+        engram_ids: &[i64],
+    ) -> Result<usize> {
+        let mut deleted = 0usize;
+        for rel in rollout_rel_paths {
+            let key = format!("file:{}", rel.trim_start_matches('/'));
+            deleted += self
+                .conn
+                .execute("DELETE FROM memory_usage WHERE item_key = ?1", [key])?;
+        }
+        for tk in topic_keys {
+            let key = format!("topic:{}", tk.trim().to_ascii_lowercase());
+            deleted += self
+                .conn
+                .execute("DELETE FROM memory_usage WHERE LOWER(item_key) = ?1", [key])?;
+        }
+        for id in engram_ids {
+            let key = format!("engram:{id}");
+            deleted += self
+                .conn
+                .execute("DELETE FROM memory_usage WHERE item_key = ?1", [key])?;
+        }
         Ok(deleted)
     }
 
@@ -893,11 +1158,25 @@ impl StateDb {
 
     // ---------------------------------------------------------- stage1_outputs
 
+    fn stage1_select(&self) -> String {
+        let cols = self.table_columns("stage1_outputs").unwrap_or_default();
+        let first_seen = if cols.contains("first_seen_at") {
+            "COALESCE(first_seen_at, source_updated_at) AS first_seen_at"
+        } else {
+            "source_updated_at AS first_seen_at"
+        };
+        format!(
+            "SELECT conversation_id, scope, raw_memory, rollout_summary, rollout_slug, rollout_path, cwd,
+                    git_branch, {first_seen}, source_updated_at, generated_at, run_id
+             FROM stage1_outputs"
+        )
+    }
+
     pub fn upsert_stage1(&self, row: &Stage1Row) -> Result<()> {
         self.conn.execute(
             "INSERT INTO stage1_outputs (conversation_id, scope, raw_memory, rollout_summary, rollout_slug,
-                                         rollout_path, cwd, git_branch, source_updated_at, generated_at, run_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                                         rollout_path, cwd, git_branch, first_seen_at, source_updated_at, generated_at, run_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(?9, ?10), ?10, ?11, ?12)
              ON CONFLICT(conversation_id, scope) DO UPDATE SET
                 raw_memory = excluded.raw_memory,
                 rollout_summary = excluded.rollout_summary,
@@ -905,6 +1184,12 @@ impl StateDb {
                 rollout_path = excluded.rollout_path,
                 cwd = excluded.cwd,
                 git_branch = excluded.git_branch,
+                first_seen_at = COALESCE(
+                    stage1_outputs.first_seen_at,
+                    excluded.first_seen_at,
+                    stage1_outputs.source_updated_at,
+                    excluded.source_updated_at
+                ),
                 source_updated_at = excluded.source_updated_at,
                 generated_at = excluded.generated_at,
                 run_id = excluded.run_id",
@@ -917,6 +1202,7 @@ impl StateDb {
                 row.rollout_path,
                 row.cwd,
                 row.git_branch,
+                row.first_seen_at,
                 row.source_updated_at,
                 row.generated_at,
                 row.run_id
@@ -933,7 +1219,7 @@ impl StateDb {
         Ok(())
     }
 
-    /// Delete all `stage1_outputs` rows produced by `run_id` (used for rollback on failure).
+    /// Delete all `stage1_outputs` rows produced by `run_id` (used for explicit cleanup/tests).
     pub fn delete_stage1_by_run(&self, run_id: &str) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM stage1_outputs WHERE run_id = ?1", [run_id])?)
     }
@@ -960,18 +1246,44 @@ impl StateDb {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// List all distinct scopes present in `stage1_outputs`, sorted ascending.
+    pub fn list_all_stage1_scopes(&self) -> Result<Vec<String>> {
+        self.distinct_stage1_scopes()
+    }
+
+    /// List all known non-global project `repo_id`s across `sessions`, `stage1_outputs`,
+    /// and `consolidation_runs`, sorted ascending.
+    pub fn list_known_repo_ids(&self) -> Result<Vec<String>> {
+        let mut out = std::collections::BTreeSet::new();
+        for sql in [
+            "SELECT DISTINCT repo_id FROM sessions WHERE repo_id IS NOT NULL AND trim(repo_id) != '' AND repo_id != 'global'",
+            "SELECT DISTINCT scope FROM stage1_outputs WHERE scope IS NOT NULL AND trim(scope) != '' AND scope != 'global'",
+            "SELECT DISTINCT repo_id FROM consolidation_runs WHERE repo_id IS NOT NULL AND trim(repo_id) != '' AND repo_id != 'global'",
+        ] {
+            if let Ok(mut stmt) = self.conn.prepare(sql)
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+            {
+                for r in rows.flatten() {
+                    let trimmed = r.trim();
+                    if !trimmed.is_empty() && trimmed != "global" {
+                        out.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
     /// Return all `stage1_outputs` rows across every scope.
     pub fn all_stage1(&self) -> Result<Vec<Stage1Row>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT conversation_id, scope, raw_memory, rollout_summary, rollout_slug, rollout_path, cwd,
-                    git_branch, source_updated_at, generated_at, run_id
-             FROM stage1_outputs ORDER BY scope, conversation_id",
-        )?;
+        let sql = format!("{} ORDER BY scope, conversation_id", self.stage1_select());
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], stage1_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Delete stage-1 row(s) in `scope` whose derived rollout summary stem matches `stem`.
+    /// Delete stage-1 row(s) in `scope` whose derived rollout summary stem matches `stem`
+    /// (ASCII-case-insensitively on sanitized stems to match lowercased Engram topic keys).
     pub fn delete_stage1_matching_stem(&self, scope: &str, stem: &str) -> Result<usize> {
         let target_norm = stem.trim().strip_suffix(".md").unwrap_or(stem.trim());
         let target_topic = crate::repo_id::sanitize_topic_stem(target_norm);
@@ -980,7 +1292,9 @@ impl StateDb {
         for row in rows {
             let derived = stage1_row_stem(&row, Utc::now());
             let derived_topic = crate::repo_id::sanitize_topic_stem(&derived);
-            if derived == target_norm || derived_topic == target_topic {
+            if derived.eq_ignore_ascii_case(target_norm)
+                || derived_topic.eq_ignore_ascii_case(&target_topic)
+            {
                 self.delete_stage1(&row.conversation_id, scope)?;
                 deleted += 1;
             }
@@ -1003,7 +1317,7 @@ impl StateDb {
         pinned_topics: &HashSet<String>,
         now: DateTime<Utc>,
     ) -> Result<usize> {
-        self.prune_stale_stage1_with_citations(
+        self.prune_expired_stage1(
             scope,
             max_unused_days,
             &HashSet::new(),
@@ -1014,15 +1328,42 @@ impl StateDb {
         )
     }
 
+    /// Physically prune expired `stage1_outputs` rows in `scope`, honoring `cited_thread_ids`
+    /// (typically computed with `cited_thread_ids_from_summary` which matches BOTH
+    /// `rollout_summaries/<file>.md` AND `thread_id=<id>`) with extended `cited_max_unused_days`.
+    /// Never touches the Engram SQLite database.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prune_expired_stage1(
+        &self,
+        scope: &str,
+        max_unused_days: u32,
+        cited_thread_ids: &HashSet<String>,
+        cited_max_unused_days: u32,
+        usage: &HashMap<String, UsageRow>,
+        pinned_topics: &HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        self.prune_stale_stage1_with_citations(
+            scope,
+            max_unused_days,
+            cited_thread_ids,
+            cited_max_unused_days,
+            usage,
+            pinned_topics,
+            now,
+        )
+    }
+
     /// Physically prune stale `stage1_outputs` rows in `scope`, granting handbook-cited
-    /// rollouts the extended `cited_max_unused_days` cutoff (project 90d, global 365d).
+    /// rollouts (matched by `thread_id`, `<stem>.md`, or `<stem>`) the extended
+    /// `cited_max_unused_days` cutoff (project 90d, global 365d).
     /// Never touches the Engram SQLite database.
     #[allow(clippy::too_many_arguments)]
     pub fn prune_stale_stage1_with_citations(
         &self,
         scope: &str,
         max_unused_days: u32,
-        cited_stems: &HashSet<String>,
+        cited_keys: &HashSet<String>,
         cited_max_unused_days: u32,
         usage: &HashMap<String, UsageRow>,
         pinned_topics: &HashSet<String>,
@@ -1035,6 +1376,11 @@ impl StateDb {
         } else {
             format!("projects/{scope}")
         };
+        let pinned_lower: HashSet<String> = pinned_topics
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        let topic_usage = aggregate_topic_usage(usage);
         let rows = self.stage1_for_scope(scope)?;
         let mut pruned = 0usize;
         for row in rows {
@@ -1044,16 +1390,17 @@ impl StateDb {
                 .and_then(parse_utc_timestamp)
                 .unwrap_or(now);
             let stem = stage1_row_stem(&row, now);
-            let tk = crate::engram::topic_key(scope, &stem);
-            if pinned_topics.contains(&tk) {
+            let tk_lower = crate::engram::topic_key(scope, &stem).to_ascii_lowercase();
+            if pinned_lower.contains(&tk_lower) {
                 continue;
             }
-            let is_cited = cited_stems.contains(&format!("{stem}.md")) || cited_stems.contains(&stem);
+            let is_cited = cited_keys.contains(&row.conversation_id)
+                || cited_keys.contains(&format!("{stem}.md"))
+                || cited_keys.contains(&stem);
             let cutoff = if is_cited { cited_cutoff } else { uncited_cutoff };
             let file_key = format!("file:{scope_rel}/rollout_summaries/{stem}.md");
-            let topic_usage_key = format!("topic:{tk}");
             let last_file = usage.get(&file_key).and_then(|u| u.last_usage.as_deref()).and_then(parse_utc_timestamp);
-            let last_topic = usage.get(&topic_usage_key).and_then(|u| u.last_usage.as_deref()).and_then(parse_utc_timestamp);
+            let last_topic = topic_usage.get(&tk_lower).and_then(|(_, last)| *last);
             let effective_activity = last_file.into_iter().chain(last_topic).max().unwrap_or(generated_at);
             if effective_activity < cutoff {
                 self.delete_stage1(&row.conversation_id, scope)?;
@@ -1064,14 +1411,47 @@ impl StateDb {
     }
 
     pub fn stage1_for_scope(&self, scope: &str) -> Result<Vec<Stage1Row>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT conversation_id, scope, raw_memory, rollout_summary, rollout_slug, rollout_path, cwd,
-                    git_branch, source_updated_at, generated_at, run_id
-             FROM stage1_outputs WHERE scope = ?1 ORDER BY conversation_id",
-        )?;
+        let sql = format!("{} WHERE scope = ?1 ORDER BY conversation_id", self.stage1_select());
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([scope], stage1_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+}
+
+fn normalize_usage_item_key(item_key: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(tk) = item_key.strip_prefix("topic:") {
+        std::borrow::Cow::Owned(format!("topic:{}", tk.trim().to_ascii_lowercase()))
+    } else {
+        std::borrow::Cow::Borrowed(item_key)
+    }
+}
+
+/// Aggregate `(usage_count, max_last_usage)` for `topic:<topic_key>` rows in `memory_usage`,
+/// normalizing ASCII-case-insensitively so legacy mixed-case rows and Engram v3 lowercase
+/// rows coalesce seamlessly.
+pub fn aggregate_topic_usage(
+    usage: &HashMap<String, UsageRow>,
+) -> HashMap<String, (u64, Option<DateTime<Utc>>)> {
+    let mut out: HashMap<String, (u64, Option<DateTime<Utc>>)> = HashMap::new();
+    for (key, row) in usage {
+        if let Some(tk) = key.strip_prefix("topic:") {
+            let norm = tk.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            let count = row.usage_count.max(0) as u64;
+            let last = row.last_usage.as_deref().and_then(parse_utc_timestamp);
+            let entry = out.entry(norm).or_insert((0, None));
+            entry.0 = entry.0.saturating_add(count);
+            entry.1 = match (entry.1, last) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+        }
+    }
+    out
 }
 
 fn stage1_row_stem(row: &Stage1Row, fallback: DateTime<Utc>) -> String {
@@ -1085,8 +1465,14 @@ fn stage1_row_stem(row: &Stage1Row, fallback: DateTime<Utc>) -> String {
         .as_deref()
         .and_then(parse_utc_timestamp)
         .unwrap_or(generated_at);
+    let first_seen_at = row
+        .first_seen_at
+        .as_deref()
+        .and_then(parse_utc_timestamp)
+        .or(Some(source_updated_at));
     let rec = Stage1Record {
         thread_id: row.conversation_id.clone(),
+        first_seen_at,
         source_updated_at,
         generated_at,
         raw_memory: String::new(),
@@ -1112,9 +1498,10 @@ fn stage1_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stage1Row> {
         rollout_path: r.get(5)?,
         cwd: r.get(6)?,
         git_branch: r.get(7)?,
-        source_updated_at: r.get(8)?,
-        generated_at: r.get(9)?,
-        run_id: r.get(10)?,
+        first_seen_at: r.get(8)?,
+        source_updated_at: r.get(9)?,
+        generated_at: r.get(10)?,
+        run_id: r.get(11)?,
     })
 }
 
@@ -1342,16 +1729,23 @@ mod tests {
             rollout_path: None,
             cwd: None,
             git_branch: None,
-            source_updated_at: None,
-            generated_at: None,
+            first_seen_at: Some("2026-12-20T23:55:00Z".into()),
+            source_updated_at: Some("2026-12-20T23:55:00Z".into()),
+            generated_at: Some("2026-12-20T23:56:00Z".into()),
             run_id: Some("r".into()),
         };
         db.upsert_stage1(&row).unwrap();
         row.raw_memory = "m2".into();
+        // Resumed multi-day session updates source_updated_at & passes a newer first_seen_at,
+        // but DB MUST preserve the original first_seen_at so filename date stays stable.
+        row.first_seen_at = Some("2026-12-22T01:00:00Z".into());
+        row.source_updated_at = Some("2026-12-22T01:00:00Z".into());
         db.upsert_stage1(&row).unwrap();
         let rows = db.stage1_for_scope("global").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].raw_memory, "m2");
+        assert_eq!(rows[0].first_seen_at.as_deref(), Some("2026-12-20T23:55:00Z"));
+        assert_eq!(rows[0].source_updated_at.as_deref(), Some("2026-12-22T01:00:00Z"));
         db.delete_stage1("c1", "global").unwrap();
         assert!(db.stage1_for_scope("global").unwrap().is_empty());
     }
@@ -1440,6 +1834,7 @@ mod tests {
                 rollout_path: None,
                 cwd: None,
                 git_branch: None,
+                first_seen_at: Some(gen_ts.clone()),
                 source_updated_at: Some(gen_ts.clone()),
                 generated_at: Some(gen_ts.clone()),
                 run_id: Some("r1".into()),
@@ -1451,6 +1846,7 @@ mod tests {
             let gen_dt = parse_utc_timestamp(r.generated_at.as_deref().unwrap()).unwrap();
             let rec = Stage1Record {
                 thread_id: r.conversation_id.clone(),
+                first_seen_at: r.first_seen_at.as_deref().and_then(parse_utc_timestamp),
                 source_updated_at: gen_dt,
                 generated_at: gen_dt,
                 raw_memory: String::new(),
@@ -1491,14 +1887,14 @@ mod tests {
 
         assert!(db.verify_run_owner("r-own", "tok-a", now).unwrap());
         assert!(!db.verify_run_owner("r-own", "tok-b", now).unwrap());
-        assert!(db.heartbeat_run_lease("r-own", "tok-a", &exp2).unwrap());
-        assert!(!db.heartbeat_run_lease("r-own", "tok-b", &exp2).unwrap());
+        assert!(db.heartbeat_run_lease("r-own", "tok-a", &exp2, now).unwrap());
+        assert!(!db.heartbeat_run_lease("r-own", "tok-b", &exp2, now).unwrap());
         assert!(db.has_active_workspace_lease(now, chrono::Duration::minutes(30)).unwrap());
         assert_eq!(db.get_run("r-own").unwrap().unwrap().lease_expires_at.as_deref(), Some(exp2.as_str()));
 
         db.fail_run("r-own", "aborted", None, now).unwrap();
         assert!(!db.verify_run_owner("r-own", "tok-a", now).unwrap());
-        assert!(!db.heartbeat_run_lease("r-own", "tok-a", &exp2).unwrap());
+        assert!(!db.heartbeat_run_lease("r-own", "tok-a", &exp2, now).unwrap());
         assert!(!db.has_active_workspace_lease(now, chrono::Duration::minutes(30)).unwrap());
 
         // Index exists.
@@ -1529,6 +1925,7 @@ mod tests {
                 rollout_path: None,
                 cwd: None,
                 git_branch: None,
+                first_seen_at: Some(ts.clone()),
                 source_updated_at: Some(ts.clone()),
                 generated_at: Some(ts.clone()),
                 run_id: Some(run_id.into()),
@@ -1559,5 +1956,273 @@ mod tests {
         assert_eq!(db.list_failed_sessions(10).unwrap().len(), 1);
         assert_eq!(db.reset_session_for_conversation("sf2").unwrap(), 1);
         assert!(db.list_failed_sessions(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn heartbeat_never_resurrects_expired_lease_and_expire_stale_runs_marks_failed() {
+        let (_tmp, db) = db();
+        let now = DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z").unwrap().with_timezone(&Utc);
+        let expired_at = now_rfc3339(now - chrono::Duration::seconds(1));
+        let fresh_exp = now_rfc3339(now + chrono::Duration::minutes(20));
+
+        db.start_run_with_lease("r-stale", "repo-a", Path::new("/s1"), "r-stale", &expired_at, now - chrono::Duration::minutes(40))
+            .unwrap();
+        db.start_run_with_lease("r-live", "repo-b", Path::new("/s2"), "r-live", &fresh_exp, now)
+            .unwrap();
+
+        // Expired lease MUST NOT resurrect via heartbeat!
+        let extended = now_rfc3339(now + chrono::Duration::minutes(30));
+        assert!(!db.heartbeat_run_lease("r-stale", "r-stale", &extended, now).unwrap());
+        assert!(db.heartbeat_run_lease("r-live", "r-live", &extended, now).unwrap());
+
+        // expire_stale_runs closes r-stale as failed ('lease expired') without touching r-live.
+        assert_eq!(db.expire_stale_runs(now).unwrap(), 1);
+        let stale = db.get_run("r-stale").unwrap().unwrap();
+        assert_eq!(stale.status.as_deref(), Some("failed"));
+        assert_eq!(stale.error_message.as_deref(), Some("lease expired"));
+        assert!(stale.finished_at.is_some());
+        assert!(stale.lease_expires_at.is_none());
+
+        let live = db.get_run("r-live").unwrap().unwrap();
+        assert_eq!(live.status.as_deref(), Some("prepared"));
+        assert!(live.finished_at.is_none());
+    }
+
+    #[test]
+    fn mark_session_failed_preserves_consolidated_mtime_and_forgotten_tombstone() {
+        let (_tmp, db) = db();
+        let now = DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z").unwrap().with_timezone(&Utc);
+        let consolidated_at = now_rfc3339(now - chrono::Duration::hours(2));
+        db.upsert_session(
+            &SessionRow {
+                conversation_id: "resumed-1".into(),
+                source_path: Some("/t.jsonl".into()),
+                repo_id: Some("repo-a".into()),
+                last_mtime: Some(1000.0),
+                last_line_count: Some(10),
+                consolidated_at: Some(consolidated_at.clone()),
+                status: Some(status::CONSOLIDATED.into()),
+                run_id: Some("r1".into()),
+                fail_count: 0,
+                retry_after: None,
+                last_error: None,
+            },
+            now,
+        )
+        .unwrap();
+
+        // Failed re-extraction on a newer mtime (2000.0) MUST preserve consolidated last_mtime (1000.0).
+        db.mark_session_failed(
+            "resumed-1",
+            "/t.jsonl",
+            Some("repo-a"),
+            "r2",
+            "timeout",
+            3600,
+            Some(2000.0),
+            now,
+        )
+        .unwrap();
+        let row = db.get_session("resumed-1").unwrap().unwrap();
+        assert_eq!(row.status.as_deref(), Some(status::FAILED));
+        assert_eq!(row.fail_count, 1);
+        assert_eq!(row.last_mtime, Some(1000.0));
+        assert_eq!(row.consolidated_at.as_deref(), Some(consolidated_at.as_str()));
+        assert!(row.retry_after.is_some());
+
+        // mark_session_forgotten sets permanent tombstone and clears error/retry state.
+        assert_eq!(db.mark_session_forgotten("resumed-1", now).unwrap(), 1);
+        let f = db.get_session("resumed-1").unwrap().unwrap();
+        assert_eq!(f.status.as_deref(), Some(status::FORGOTTEN));
+        assert_eq!(f.fail_count, 0);
+        assert_eq!(f.retry_after, None);
+        assert_eq!(f.last_error, None);
+
+        // mark_project_sessions_for_global_reextract resets consolidated project sessions
+        // while NEVER un-forgetting tombstones.
+        db.upsert_session(
+            &SessionRow {
+                conversation_id: "proj-ok".into(),
+                source_path: Some("/p.jsonl".into()),
+                repo_id: Some("repo-a".into()),
+                last_mtime: Some(500.0),
+                last_line_count: Some(5),
+                consolidated_at: Some(consolidated_at),
+                status: Some(status::CONSOLIDATED.into()),
+                run_id: Some("r1".into()),
+                fail_count: 0,
+                retry_after: None,
+                last_error: None,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(db.mark_project_sessions_for_global_reextract().unwrap(), 1);
+        assert_eq!(db.get_session("resumed-1").unwrap().unwrap().status.as_deref(), Some(status::FORGOTTEN));
+        let re = db.get_session("proj-ok").unwrap().unwrap();
+        assert_eq!(re.consolidated_at, None);
+        assert_eq!(re.status, None);
+        assert_eq!(re.last_mtime, None);
+    }
+
+    #[test]
+    fn prune_expired_stage1_honors_cited_thread_ids_and_scope_helpers() {
+        let (_tmp, db) = db();
+        let now = DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z").unwrap().with_timezone(&Utc);
+        let ts_60d = now_rfc3339(now - chrono::Duration::days(60));
+        for cid in ["tid-cited", "tid-uncited"] {
+            db.upsert_stage1(&Stage1Row {
+                conversation_id: cid.into(),
+                scope: "repo-z".into(),
+                raw_memory: "m".into(),
+                rollout_summary: "s".into(),
+                rollout_slug: Some(cid.into()),
+                rollout_path: None,
+                cwd: None,
+                git_branch: None,
+                first_seen_at: Some(ts_60d.clone()),
+                source_updated_at: Some(ts_60d.clone()),
+                generated_at: Some(ts_60d.clone()),
+                run_id: Some("r1".into()),
+            })
+            .unwrap();
+        }
+        let cited_tids = HashSet::from(["tid-cited".to_string()]);
+        let pruned = db
+            .prune_expired_stage1("repo-z", 30, &cited_tids, 90, &HashMap::new(), &HashSet::new(), now)
+            .unwrap();
+        assert_eq!(pruned, 1);
+        let rem = db.stage1_for_scope("repo-z").unwrap();
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].conversation_id, "tid-cited");
+
+        // Watermark, cooldown, and scope discovery helpers.
+        db.finish_run("r-w1", "repo-z", 1, 0, None, Some(42), Some("2026-12-20T00:00:00Z"), now).unwrap();
+        db.set_engram_watermark("global", &crate::engram::EngramWatermark {
+            max_id: Some(7),
+            max_updated_at: Some("2026-12-20 00:00:00".into()),
+        }).unwrap();
+        db.set_meta(&StateDb::auto_trigger_meta_key(Some("repo-z")), "2026-12-23T09:00:00Z").unwrap();
+        db.set_meta(&StateDb::auto_trigger_meta_key(None), "2026-12-23T09:00:00Z").unwrap();
+
+        assert_eq!(db.list_all_stage1_scopes().unwrap(), vec!["repo-z"]);
+        assert_eq!(db.list_known_repo_ids().unwrap(), vec!["repo-z"]);
+
+        assert!(db.clear_engram_watermarks_for_scope(Some("repo-z")).unwrap() >= 1);
+        assert_eq!(db.get_engram_watermark("repo-z").unwrap().max_id, None);
+        assert_eq!(db.get_engram_watermark("global").unwrap().max_id, Some(7));
+
+        assert_eq!(db.clear_auto_trigger_meta(Some("repo-z")).unwrap(), 1);
+        assert!(db.get_meta(&StateDb::auto_trigger_meta_key(Some("repo-z"))).unwrap().is_none());
+        assert!(db.get_meta(&StateDb::auto_trigger_meta_key(None)).unwrap().is_some());
+        assert_eq!(db.clear_auto_trigger_meta(None).unwrap(), 1);
+    }
+
+    #[test]
+    fn prune_and_usage_match_mixed_case_hash4_against_lowercased_engram_topics() {
+        let (_tmp, db) = db();
+        let now = DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z").unwrap().with_timezone(&Utc);
+        let old_ts = now_rfc3339(now - chrono::Duration::days(45));
+
+        // Pick conversation IDs whose Base62 `-<hash4>` contains at least one uppercase letter.
+        let mut mixed_ids = Vec::new();
+        for idx in 0..100 {
+            let cid = format!("conv-mixed-case-{idx}");
+            let row = Stage1Row {
+                conversation_id: cid.clone(),
+                scope: "demo-repo__682b7cf6".into(),
+                raw_memory: "m".into(),
+                rollout_summary: "s".into(),
+                rollout_slug: Some("foo".into()),
+                rollout_path: None,
+                cwd: None,
+                git_branch: None,
+                first_seen_at: Some(old_ts.clone()),
+                source_updated_at: Some(old_ts.clone()),
+                generated_at: Some(old_ts.clone()),
+                run_id: Some("r1".into()),
+            };
+            let stem = stage1_row_stem(&row, now);
+            if stem.chars().any(|c| c.is_ascii_uppercase()) {
+                mixed_ids.push((row, stem));
+                if mixed_ids.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(mixed_ids.len(), 4, "expected 4 mixed-case Base62 stems");
+        for (row, _) in &mixed_ids {
+            db.upsert_stage1(row).unwrap();
+        }
+        let (pin_row, pin_stem) = &mixed_ids[0];
+        let (hot_lower_row, hot_lower_stem) = &mixed_ids[1];
+        let (hot_legacy_row, hot_legacy_stem) = &mixed_ids[2];
+        let (cold_row, _) = &mixed_ids[3];
+
+        // 1) Pinned topic stored lowercased by real engram 3.9.0 protects mixed-case stem.
+        let pinned = HashSet::from([format!(
+            "consolidated/demo-repo__682b7cf6/{}",
+            crate::repo_id::sanitize_topic_stem(pin_stem).to_ascii_lowercase()
+        )]);
+
+        // 2) Lowercased `topic:` heat from hooks protects mixed-case stem.
+        let hot_lower_key = format!(
+            "topic:consolidated/demo-repo__682b7cf6/{}",
+            crate::repo_id::sanitize_topic_stem(hot_lower_stem).to_ascii_lowercase()
+        );
+        db.record_usage(&hot_lower_key, "topic", Some("demo-repo__682b7cf6"), now - chrono::Duration::days(1))
+            .unwrap();
+
+        // 3) Legacy mixed-case `topic:` row directly in SQLite ALSO protects mixed-case stem.
+        let hot_legacy_mixed_key = format!(
+            "topic:consolidated/demo-repo__682b7cf6/{}",
+            crate::repo_id::sanitize_topic_stem(hot_legacy_stem)
+        );
+        assert!(hot_legacy_mixed_key.chars().any(|c| c.is_ascii_uppercase()));
+        let recent_ts = now_rfc3339(now - chrono::Duration::days(1));
+        db.conn()
+            .execute(
+                "INSERT INTO memory_usage (item_key, kind, repo_id, usage_count, last_usage, created_at)
+                 VALUES (?1, 'topic', 'demo-repo__682b7cf6', 2, ?2, ?2)",
+                params![&hot_legacy_mixed_key, &recent_ts],
+            )
+            .unwrap();
+
+        let usage = db.all_usage().unwrap();
+        let pruned = db
+            .prune_stale_stage1("demo-repo__682b7cf6", 30, &usage, &pinned, now)
+            .unwrap();
+        assert_eq!(pruned, 1, "only cold row should be pruned");
+        let rem: HashSet<String> = db
+            .stage1_for_scope("demo-repo__682b7cf6")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.conversation_id)
+            .collect();
+        assert!(rem.contains(&pin_row.conversation_id));
+        assert!(rem.contains(&hot_lower_row.conversation_id));
+        assert!(rem.contains(&hot_legacy_row.conversation_id));
+        assert!(!rem.contains(&cold_row.conversation_id));
+
+        // 4) delete_usage_matching_forget removes BOTH legacy mixed-case and canonical lowercase `topic:` rows.
+        let deleted_usage = db
+            .delete_usage_matching_forget(
+                &[],
+                &[
+                    crate::engram::topic_key("demo-repo__682b7cf6", hot_lower_stem),
+                    crate::engram::topic_key("demo-repo__682b7cf6", hot_legacy_stem),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(deleted_usage, 2);
+        assert!(db.all_usage().unwrap().is_empty());
+
+        // 5) delete_stage1_by_stem matches when given a lowercased topic stem.
+        assert_eq!(
+            db.delete_stage1_by_stem("demo-repo__682b7cf6", &pin_stem.to_ascii_lowercase())
+                .unwrap(),
+            1
+        );
     }
 }

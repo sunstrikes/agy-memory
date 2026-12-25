@@ -10,11 +10,14 @@ use codex_memory_core::prompts::{
     DEFAULT_GLOBAL_MAX_CHARS, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS, DEFAULT_PROJECT_MAX_TOKENS,
 };
 use codex_memory_core::redact::estimate_tokens;
+use codex_memory_core::storage::CODEX_V2_SUMMARY_MAX_BYTES;
 use serde_json::{Value, json};
 
 use crate::config::{BACKEND_GATEWAY, Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
 use crate::engram::EngramReader;
-use crate::hooks::{BACKLOG_WINDOW_DAYS, evaluate_auto_consolidate};
+use crate::hooks::{
+    BACKLOG_WINDOW_DAYS, evaluate_auto_consolidate_for_repo, is_valid_v2_summary_structure,
+};
 use crate::repo_id::resolve_repo;
 use crate::sessions::{count_backlog, count_backlog_global};
 use crate::state_db::StateDb;
@@ -22,12 +25,24 @@ use crate::state_db::StateDb;
 fn file_stats(path: &Path, max_tokens: Option<usize>, max_chars: Option<usize>) -> Value {
     match fs::read_to_string(path) {
         Ok(text) => {
+            let bytes = text.len();
             let chars = text.chars().count();
             let tokens = estimate_tokens(&text);
-            let over = max_tokens.is_some_and(|t| tokens > t) || max_chars.is_some_and(|c| chars > c);
+            let valid_v1 = is_valid_v2_summary_structure(&text);
+            let over = max_tokens.is_some_and(|t| tokens > t)
+                || max_chars.is_some_and(|c| chars > c)
+                || bytes >= CODEX_V2_SUMMARY_MAX_BYTES;
             json!({
-                "path": path, "exists": true, "chars": chars, "tokens_estimate": tokens,
-                "max_tokens": max_tokens, "max_chars": max_chars, "over_budget": over,
+                "path": path,
+                "exists": true,
+                "bytes": bytes,
+                "max_bytes": CODEX_V2_SUMMARY_MAX_BYTES,
+                "chars": chars,
+                "tokens_estimate": tokens,
+                "max_tokens": max_tokens,
+                "max_chars": max_chars,
+                "valid_v1": valid_v1,
+                "over_budget": over,
             })
         }
         Err(_) => json!({ "path": path, "exists": false }),
@@ -99,7 +114,14 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
         count_backlog(ctx, Some(&repo.repo_id), None, BACKLOG_WINDOW_DAYS)
     };
     let eval_scope = (!is_gateway).then_some(repo.repo_id.as_str());
-    let auto_eval = evaluate_auto_consolidate(ctx, eval_scope, unconsolidated, false);
+    let repo_aliases = repo.engram_aliases();
+    let auto_eval = evaluate_auto_consolidate_for_repo(
+        ctx,
+        eval_scope,
+        Some((repo.repo_id.as_str(), &repo_aliases)),
+        unconsolidated,
+        false,
+    );
     let ad_hoc_notes_count = list_ad_hoc_notes(paths.root()).map(|v| v.len()).unwrap_or(0);
     let effective_p2_model = if !ctx.phase2.gateway_model.trim().is_empty() {
         ctx.phase2.gateway_model.trim()
@@ -153,6 +175,8 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
             "min_sessions": ctx.auto_consolidate.min_sessions,
             "max_hours": ctx.auto_consolidate.max_hours,
             "cooldown_minutes": ctx.auto_consolidate.cooldown_minutes,
+            "min_idle_minutes": ctx.auto_consolidate.min_idle_minutes,
+            "max_fail_count": ctx.auto_consolidate.max_fail_count,
             "due": auto_eval.due,
             "reason": auto_eval.reason,
             "in_flight": auto_eval.in_flight,
@@ -188,9 +212,15 @@ fn fmt_file(label: &str, v: &Value) -> String {
     if v["exists"].as_bool() != Some(true) {
         return format!("  {label}: (missing)");
     }
-    let mut s = format!("  {label}: {} chars, ~{} tokens", v["chars"], v["tokens_estimate"]);
+    let mut s = format!(
+        "  {label}: {} bytes, {} chars, ~{} tokens",
+        v["bytes"], v["chars"], v["tokens_estimate"]
+    );
     if let (Some(t), Some(c)) = (v["max_tokens"].as_u64(), v["max_chars"].as_u64()) {
         s.push_str(&format!(" (budget {t} tokens / {c} chars)"));
+    }
+    if v["valid_v1"].as_bool() == Some(false) {
+        s.push_str(" INVALID_V1");
     }
     if v["over_budget"].as_bool() == Some(true) {
         s.push_str(" OVER BUDGET");
@@ -294,4 +324,46 @@ pub fn render_human(v: &Value) -> String {
         ));
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn status_reports_min_idle_max_fail_valid_v1_and_byte_cap_over_budget() {
+        let tmp = TempDir::new().unwrap();
+        let mut ctx = Ctx::for_home(tmp.path());
+        ctx.auto_consolidate.min_idle_minutes = 15;
+        ctx.auto_consolidate.max_fail_count = 5;
+
+        let work = tmp.path().join("repo");
+        fs::create_dir_all(&work).unwrap();
+        let repo = resolve_repo(&work);
+        fs::create_dir_all(ctx.global_dir()).unwrap();
+        fs::create_dir_all(ctx.project_dir(&repo.repo_id)).unwrap();
+
+        // Valid v1 with all 4 headings, but >= 10_000 UTF-8 bytes (3-byte CJK chars keep char count <= 3500!).
+        let big_cjk = "中".repeat(3_400); // 3400 chars <= 3500, but 10200 bytes >= 10000!
+        let global_sum = format!(
+            "v1\n\n## User Profile\nDev\n\n## User preferences\n- {big_cjk}\n\n## General Tips\n- t\n\n## What's in Memory\n- m\n"
+        );
+        fs::write(ctx.global_dir().join("memory_summary.md"), &global_sum).unwrap();
+
+        // Missing required headings -> valid_v1 == false even though line 1 is `v1`.
+        fs::write(ctx.project_dir(&repo.repo_id).join("memory_summary.md"), "v1\n- incomplete\n").unwrap();
+
+        let st = status(&ctx, &work).unwrap();
+        assert_eq!(st["auto_consolidate"]["min_idle_minutes"], json!(15));
+        assert_eq!(st["auto_consolidate"]["max_fail_count"], json!(5));
+        assert_eq!(st["global"]["memory_summary"]["valid_v1"], json!(true));
+        assert_eq!(st["global"]["memory_summary"]["over_budget"], json!(true));
+        assert!(st["global"]["memory_summary"]["bytes"].as_u64().unwrap() >= CODEX_V2_SUMMARY_MAX_BYTES as u64);
+        assert_eq!(st["project"]["memory_summary"]["valid_v1"], json!(false));
+
+        let human = render_human(&st);
+        assert!(human.contains("OVER BUDGET"), "{human}");
+        assert!(human.contains("INVALID_V1"), "{human}");
+    }
 }

@@ -17,12 +17,22 @@ import type {
   MemoryListItem,
   OpsStatus,
   OverviewData,
+  ProjectScopeMapping,
   RolloutDetail,
   RolloutSummaryItem,
   UpdateChannel,
   UpdateCheckResult,
 } from './types';
 import { escapeHtml, formatNumber, ICONS } from './utils';
+
+function normalizeEngramProjectName(raw: string): string {
+  let out = '';
+  for (const ch of raw.trim().toLowerCase()) {
+    if ((ch === '-' || ch === '_') && out.endsWith(ch)) continue;
+    out += ch;
+  }
+  return out;
+}
 
 class AgyMemoryApp {
   private readonly bridge = new MemoryApiBridge();
@@ -97,18 +107,6 @@ class AgyMemoryApp {
     this.drawer = new DrawerView({
       onTogglePin: (detail) => {
         void this.handlePinToggle(detail.id, !detail.pinned);
-      },
-      onUpdateMemory: async (detail, patch) => {
-        const res = await this.bridge.mutateMemory({
-          action: 'update',
-          ids: [detail.id],
-          title: patch.title,
-          mem_type: patch.mem_type,
-          content: patch.content,
-        });
-        if (!res.ok) throw new Error(res.message || '更新失败');
-        this.toast.show(res.message || `已更新记忆 #${detail.id}`, 'success');
-        await Promise.all([this.loadOverview(), this.loadMemories(), this.refreshDrawerIfMemory(detail.id)]);
       },
       onSoftDeleteMemory: (detail) => {
         this.requestSoftDelete([
@@ -241,8 +239,8 @@ class AgyMemoryApp {
       onBatchPin: (ids, pin) => {
         void this.executeBatchPin(ids, pin);
       },
-      onOpenCreateMemory: () => {
-        this.openCreateMemoryModal();
+      onClearProjectMemory: (engramProject) => {
+        this.confirmClearProjectMemory(engramProject);
       },
       onTriggerConsolidate: () => {
         void this.triggerConsolidate();
@@ -262,12 +260,6 @@ class AgyMemoryApp {
       },
       onDeleteRollout: (item) => {
         this.confirmDeleteRollout(item);
-      },
-      onSaveHandbook: async (scope, file, content) => {
-        const res = await this.bridge.mutateHandbook({ action: 'save_handbook', scope, file, content });
-        if (!res.ok) throw new Error(res.message || '保存失败');
-        this.toast.show(res.message, 'success', 4000);
-        await Promise.all([this.loadHandbooks(scope), this.loadOverview()]);
       },
       onAddNote: async (slug, content) => {
         const res = await this.bridge.mutateHandbook({ action: 'add_note', slug, content });
@@ -658,91 +650,6 @@ class AgyMemoryApp {
     }
   }
 
-  private openCreateMemoryModal(): void {
-    const defProj = this.filter.project || 'global';
-    this.modal.open({
-      title: '新建记忆',
-      bodyHtml: `
-        <div class="field-stack">
-          <label class="field-label" for="cm-title">标题 *</label>
-          <input id="cm-title" type="text" class="text-input" data-cm-title placeholder="简明总结" />
-        </div>
-        <div class="form-grid-2">
-          <div class="field-stack">
-            <label class="field-label" for="cm-type">类型</label>
-            <select id="cm-type" class="select-input" data-cm-type>
-              <option value="manual">manual</option>
-              <option value="decision">decision</option>
-              <option value="architecture">architecture</option>
-              <option value="preference">preference</option>
-              <option value="bugfix">bugfix</option>
-              <option value="pattern">pattern</option>
-              <option value="discovery">discovery</option>
-            </select>
-          </div>
-          <div class="field-stack">
-            <label class="field-label" for="cm-scope">作用域</label>
-            <select id="cm-scope" class="select-input" data-cm-scope>
-              <option value="project">project</option>
-              <option value="personal">personal</option>
-              <option value="global">global</option>
-            </select>
-          </div>
-        </div>
-        <div class="form-grid-2">
-          <div class="field-stack">
-            <label class="field-label" for="cm-proj">项目</label>
-            <input id="cm-proj" type="text" class="text-input mono" data-cm-proj value="${escapeHtml(defProj)}" />
-          </div>
-          <div class="field-stack">
-            <label class="field-label" for="cm-topic">topic_key（可选）</label>
-            <input id="cm-topic" type="text" class="text-input mono" data-cm-topic placeholder="如 adr/cache" />
-          </div>
-        </div>
-        <div class="field-stack">
-          <label class="field-label" for="cm-content">正文 *</label>
-          <textarea id="cm-content" class="textarea" data-cm-content placeholder="填写记忆正文（保存时自动脱敏）"></textarea>
-        </div>
-        <div data-cm-err></div>
-      `,
-      actions: [
-        { id: 'cancel', label: '取消' },
-        { id: 'save', label: '创建记忆', variant: 'primary' },
-      ],
-      onAction: async (id, dlg) => {
-        if (id !== 'save') return;
-        const title = dlg.querySelector<HTMLInputElement>('[data-cm-title]')?.value.trim() ?? '';
-        const content = dlg.querySelector<HTMLTextAreaElement>('[data-cm-content]')?.value ?? '';
-        const errEl = dlg.querySelector<HTMLElement>('[data-cm-err]');
-        if (!title || !content.trim()) {
-          if (errEl) errEl.innerHTML = `<div class="banner banner-danger" style="margin:0;">标题和正文不能为空</div>`;
-          return true;
-        }
-        try {
-          const res = await this.bridge.mutateMemory({
-            action: 'create',
-            title,
-            content,
-            mem_type: dlg.querySelector<HTMLSelectElement>('[data-cm-type]')?.value || 'manual',
-            scope: dlg.querySelector<HTMLSelectElement>('[data-cm-scope]')?.value || 'project',
-            project: dlg.querySelector<HTMLInputElement>('[data-cm-proj]')?.value.trim() || 'global',
-            topic_key: dlg.querySelector<HTMLInputElement>('[data-cm-topic]')?.value.trim() || undefined,
-          });
-          if (!res.ok) throw new Error(res.message || '创建失败');
-          this.toast.show(res.message || '已创建记忆', 'success');
-          await Promise.all([this.loadOverview(), this.loadMemories()]);
-        } catch (err) {
-          if (errEl) {
-            errEl.innerHTML = `<div class="banner banner-danger" style="margin:0;">${escapeHtml(
-              err instanceof Error ? err.message : String(err),
-            )}</div>`;
-          }
-          return true;
-        }
-      },
-    });
-  }
-
   private confirmForgetMemory(detail: MemoryDetail): void {
     this.modal.open({
       title: '彻底遗忘记忆',
@@ -771,27 +678,254 @@ class AgyMemoryApp {
     });
   }
 
-  private confirmResetScope(scope: string): void {
+  private resolveProjectScopesForEngramProject(engramProject: string): ProjectScopeMapping[] {
+    const trimmed = engramProject.trim();
+    if (!trimmed) return [];
+    const normTarget = normalizeEngramProjectName(trimmed);
+    const seen = new Set<string>();
+    const out: ProjectScopeMapping[] = [];
+
+    const pushUnique = (item: ProjectScopeMapping) => {
+      if (!item.repo_id || item.repo_id === 'global' || seen.has(item.repo_id)) return;
+      seen.add(item.repo_id);
+      out.push(item);
+    };
+
+    const explicitMappings = this.overview?.project_scopes;
+    if (Array.isArray(explicitMappings) && explicitMappings.length > 0) {
+      const exact = explicitMappings.filter((m) => m.engram_project === trimmed || m.repo_id === trimmed);
+      if (exact.length > 0) {
+        exact.forEach(pushUnique);
+        return out;
+      }
+      const normMatches = explicitMappings.filter(
+        (m) =>
+          normalizeEngramProjectName(m.engram_project) === normTarget ||
+          normalizeEngramProjectName(m.repo_id) === normTarget,
+      );
+      normMatches.forEach(pushUnique);
+      return out;
+    }
+
+    // Graceful fallback when backend has not yet populated overview.project_scopes:
+    // match project scopes from overview.summaries (and loaded handbooks.scopes).
+    const candidates: Array<{ scope: string; label: string }> = [];
+    for (const s of this.overview?.summaries ?? []) {
+      if (s.scope !== 'global') candidates.push({ scope: s.scope, label: s.label || s.scope });
+    }
+    for (const s of this.handbooks?.scopes ?? []) {
+      if (s.scope !== 'global' && !candidates.some((c) => c.scope === s.scope)) {
+        candidates.push({ scope: s.scope, label: s.label || s.scope });
+      }
+    }
+    for (const c of candidates) {
+      const baseSlug = c.scope.split('__')[0] || c.scope;
+      if (
+        c.scope === trimmed ||
+        c.scope.toLowerCase() === trimmed.toLowerCase() ||
+        normalizeEngramProjectName(c.scope) === normTarget ||
+        normalizeEngramProjectName(baseSlug) === normTarget
+      ) {
+        pushUnique({ engram_project: trimmed, repo_id: c.scope, label: c.label });
+      }
+    }
+    return out;
+  }
+
+  private buildScopeClearBodyHtml(opts: {
+    isGlobal: boolean;
+    targetRepoId?: string;
+    engramProject?: string;
+    multipleMatches?: ProjectScopeMapping[];
+    engramOnly?: boolean;
+  }): string {
+    if (opts.isGlobal) {
+      return `
+        <p style="margin:0;">确定重置全局作用域 <span class="mono">global</span> 的全部记忆吗？</p>
+        <ul class="md-list" style="margin:0;">
+          <li>清空 <span class="mono">global/memory_summary.md</span> 与 <span class="mono">global/rollout_summaries/</span></li>
+          <li>清除全局 <span class="mono">stage1_outputs</span>、<span class="mono">consolidation_runs</span> Engram 水位与冷却，以及对应 Engram 全局记忆</li>
+          <li>重置跨项目全局信号提取水位，下次整理将重新提取跨项目信号</li>
+        </ul>
+        <p style="margin:0;" class="muted"><strong>不影响项目私有记忆与 Ad-hoc 笔记，操作不可恢复。</strong></p>
+      `;
+    }
+
+    const headerHtml =
+      opts.multipleMatches && opts.multipleMatches.length > 1
+        ? `
+          <p style="margin:0;">检测到多个仓库作用域对应项目 <strong>${escapeHtml(
+            opts.engramProject || '',
+          )}</strong>，请选择要清除的精确作用域（<span class="mono">repo_id</span>）：</p>
+          <div class="field-stack">
+            <label class="field-label" for="clear-proj-scope-select">目标作用域 (repo_id)</label>
+            <select id="clear-proj-scope-select" class="select-input mono" data-clear-proj-scope>
+              ${opts.multipleMatches
+                .map(
+                  (m) =>
+                    `<option value="${escapeHtml(m.repo_id)}">${escapeHtml(m.repo_id)}${
+                      m.label && m.label !== m.repo_id ? ` (${escapeHtml(m.label)})` : ''
+                    }</option>`,
+                )
+                .join('')}
+            </select>
+          </div>
+        `
+        : opts.engramOnly
+          ? `<p style="margin:0;">确定清除项目 <strong>${escapeHtml(
+              opts.engramProject || opts.targetRepoId || '',
+            )}</strong>（目标作用域 <span class="mono">${escapeHtml(
+              opts.targetRepoId || '',
+            )}</span>；当前尚无本地手册目录，将清理对应状态与 Engram 项目记忆）吗？</p>`
+          : opts.engramProject && opts.targetRepoId && opts.engramProject !== opts.targetRepoId
+            ? `<p style="margin:0;">确定清除项目 <strong>${escapeHtml(
+                opts.engramProject,
+              )}</strong>（作用域 <span class="mono">${escapeHtml(opts.targetRepoId)}</span>）的全部记忆吗？</p>`
+            : `<p style="margin:0;">确定清除作用域 <span class="mono">${escapeHtml(
+                opts.targetRepoId || '',
+              )}</span> 的全部项目记忆吗？</p>`;
+
+    return `
+      ${headerHtml}
+      <ul class="md-list" style="margin:0;">
+        <li>该项目 <span class="mono">memory_summary.md</span> 与 <span class="mono">rollout_summaries/</span></li>
+        <li>该项目 <span class="mono">stage1_outputs</span> 与会话水位（<span class="mono">sessions</span>）</li>
+        <li>对应的 <span class="mono">consolidation_runs</span> Engram 水位与自动整理冷却</li>
+        <li>对应的 Engram 项目记忆</li>
+      </ul>
+      <p style="margin:0;" class="muted"><strong>不影响 <span class="mono">global</span> 全局记忆与 Ad-hoc 笔记，操作不可恢复。</strong></p>
+    `;
+  }
+
+  private async executeScopeReset(targetRepoId: string): Promise<void> {
+    try {
+      const res = await this.bridge.mutateHandbook({ action: 'reset_scope', scope: targetRepoId });
+      this.toast.show(
+        res.message || (targetRepoId === 'global' ? '已重置全局记忆' : `已清除项目记忆 (${targetRepoId})`),
+        res.ok ? 'success' : 'warning',
+        4500,
+      );
+      if (res.ok) {
+        if (targetRepoId !== 'global' && this.selectedScope === targetRepoId) {
+          this.selectedScope = 'global';
+        }
+        this.selectedIds.clear();
+      }
+      const nextHandbookScope = this.selectedScope ?? 'global';
+      const wasFilteredProject = this.filter.project;
+      await this.loadOverview();
+      if (
+        res.ok &&
+        wasFilteredProject &&
+        this.overview &&
+        !this.overview.projects.some((p) => p.name === wasFilteredProject)
+      ) {
+        this.filter = { ...this.filter, project: '', offset: 0 };
+      }
+      await Promise.all([
+        this.loadMemories(),
+        this.loadHandbooks(nextHandbookScope),
+        this.loadOps(),
+      ]);
+    } catch (err) {
+      this.toast.show(err instanceof Error ? err.message : String(err), 'error', 5000);
+    }
+  }
+
+  private confirmClearProjectMemory(engramProject: string): void {
+    const trimmed = engramProject.trim();
+    if (!trimmed) return;
+    if (trimmed === 'global') {
+      this.confirmResetScope('global');
+      return;
+    }
+
+    const matches = this.resolveProjectScopesForEngramProject(trimmed);
+    if (matches.length > 1) {
+      this.modal.open({
+        title: `清除该项目记忆：${trimmed}`,
+        icon: ICONS.warning,
+        bodyHtml: this.buildScopeClearBodyHtml({
+          isGlobal: false,
+          engramProject: trimmed,
+          multipleMatches: matches,
+        }),
+        actions: [
+          { id: 'cancel', label: '取消' },
+          { id: 'confirm_clear', label: '确认清除', variant: 'danger' },
+        ],
+        onAction: async (choice, dialogEl) => {
+          if (choice !== 'confirm_clear') return;
+          const sel = dialogEl.querySelector<HTMLSelectElement>('[data-clear-proj-scope]');
+          const targetRepoId = sel?.value?.trim() || matches[0].repo_id;
+          await this.executeScopeReset(targetRepoId);
+        },
+      });
+      return;
+    }
+
+    if (matches.length === 1) {
+      const m = matches[0];
+      const titleLabel = m.label || trimmed;
+      this.modal.open({
+        title: `清除该项目记忆：${titleLabel}`,
+        icon: ICONS.warning,
+        bodyHtml: this.buildScopeClearBodyHtml({
+          isGlobal: false,
+          engramProject: trimmed,
+          targetRepoId: m.repo_id,
+        }),
+        actions: [
+          { id: 'cancel', label: '取消' },
+          { id: 'confirm_clear', label: '确认清除', variant: 'danger' },
+        ],
+        onAction: async (choice) => {
+          if (choice !== 'confirm_clear') return;
+          await this.executeScopeReset(m.repo_id);
+        },
+      });
+      return;
+    }
+
+    // Engram-only project (no local handbook directory yet)
     this.modal.open({
-      title: `重置作用域：${scope}`,
+      title: `清除该项目记忆：${trimmed}`,
       icon: ICONS.warning,
-      bodyHtml: `
-        <p style="margin:0;">确定重置作用域 <span class="mono">${escapeHtml(scope)}</span> 吗？</p>
-        <p style="margin:0;" class="muted">将清空该作用域的 <span class="mono">MEMORY.md</span>、<span class="mono">memory_summary.md</span>、<span class="mono">rollout_summaries/</span>、<span class="mono">stage1_outputs</span>、会话水位及对应 Engram 归档，<strong>无法恢复</strong>。</p>
-      `,
+      bodyHtml: this.buildScopeClearBodyHtml({
+        isGlobal: false,
+        engramProject: trimmed,
+        targetRepoId: trimmed,
+        engramOnly: true,
+      }),
       actions: [
         { id: 'cancel', label: '取消' },
-        { id: 'reset', label: '确认重置', variant: 'danger' },
+        { id: 'confirm_clear', label: '确认清除', variant: 'danger' },
       ],
       onAction: async (choice) => {
-        if (choice !== 'reset') return;
-        try {
-          const res = await this.bridge.mutateHandbook({ action: 'reset_scope', scope });
-          this.toast.show(res.message, res.ok ? 'success' : 'warning', 4500);
-          await Promise.all([this.loadHandbooks('global'), this.loadOverview(), this.loadOps()]);
-        } catch (err) {
-          this.toast.show(err instanceof Error ? err.message : String(err), 'error', 5000);
-        }
+        if (choice !== 'confirm_clear') return;
+        await this.executeScopeReset(trimmed);
+      },
+    });
+  }
+
+  private confirmResetScope(scope: string): void {
+    const isGlobal = scope === 'global';
+    const scopeItem = this.handbooks?.scopes.find((s) => s.scope === scope);
+    const label = scopeItem?.label || scope;
+    this.modal.open({
+      title: isGlobal ? '重置全局记忆' : `清除该项目记忆：${label}`,
+      icon: ICONS.warning,
+      bodyHtml: this.buildScopeClearBodyHtml({
+        isGlobal,
+        targetRepoId: scope,
+      }),
+      actions: [
+        { id: 'cancel', label: '取消' },
+        { id: 'confirm_clear', label: '确认清除', variant: 'danger' },
+      ],
+      onAction: async (choice) => {
+        if (choice !== 'confirm_clear') return;
+        await this.executeScopeReset(scope);
       },
     });
   }
@@ -1123,7 +1257,7 @@ class AgyMemoryApp {
       icon: ICONS.warning,
       bodyHtml: `
         <p style="margin:0;">确定删除归档文件 <span class="mono">${escapeHtml(item.rel_path)}</span> 吗？</p>
-        <p style="margin:0;" class="muted">删除后将同步移除 <span class="mono">stage1_outputs</span> 记录，并在下次记忆整理时通过差异检查自动清理 <span class="mono">MEMORY.md</span> / <span class="mono">memory_summary.md</span> 中的关联引用。</p>
+        <p style="margin:0;" class="muted">删除后将同步移除 <span class="mono">stage1_outputs</span> 记录，并在下次记忆整理时通过差异检查自动清理 <span class="mono">memory_summary.md</span> 中的关联引用。</p>
         <label class="checkbox-row">
           <input type="checkbox" data-del-paired ${hasPaired ? 'checked' : ''} />
           <div>

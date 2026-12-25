@@ -15,12 +15,15 @@ use codex_memory_core::prompts::{
     DEFAULT_GLOBAL_MAX_CHARS, DEFAULT_GLOBAL_MAX_TOKENS, DEFAULT_PROJECT_MAX_CHARS, DEFAULT_PROJECT_MAX_TOKENS,
 };
 use codex_memory_core::redact::redact_text;
-use codex_memory_core::storage::truncate_memory_summary;
+use codex_memory_core::storage::{
+    REQUIRED_SUMMARY_HEADINGS, truncate_memory_summary, validate_memory_summary,
+};
+use codex_memory_core::workspace::{ChangeStatus, compute_workspace_diff};
 use serde_json::{Value, json};
 
 use crate::config::{BACKEND_GATEWAY, Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
-use crate::engram::{CONSOLIDATED_TOPIC_PREFIX, EngramReader};
-use crate::repo_id::resolve_repo;
+use crate::engram::{CONSOLIDATED_TOPIC_PREFIX, EngramReader, EngramWatermark};
+use crate::repo_id::{normalize_engram_project, resolve_repo};
 use crate::sessions::{count_backlog, count_backlog_global};
 use crate::state_db::{StateDb, now_rfc3339, parse_utc_timestamp};
 use crate::transcript::uri_to_path;
@@ -42,6 +45,9 @@ pub const ENGRAM_READ_TOOLS: &[&str] = &[
     "mem_list_projects",
     "mem_search_prompts",
 ];
+
+/// Read-only Codex V2 local memory MCP tools that PreToolUse auto-approves.
+pub const MEMORY_READ_TOOLS: &[&str] = &["memory_list", "memory_read", "memory_search"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookKind {
@@ -98,14 +104,250 @@ pub fn payload_cwd(input: &Value) -> Option<PathBuf> {
         .and_then(|arr| arr.iter().filter_map(Value::as_str).find_map(uri_to_path))
 }
 
+/// Returns `true` when `raw` matches the Codex V2 `memory_summary.md` structure:
+/// line 1 is exact `v1` and all 4 required Markdown headings are present.
+pub fn is_valid_v2_summary_structure(raw: &str) -> bool {
+    validate_memory_summary(raw).is_ok()
+        && REQUIRED_SUMMARY_HEADINGS
+            .iter()
+            .all(|heading| raw.lines().any(|line| line.trim() == *heading))
+}
+
 fn read_summary(path: &Path, max_tokens: usize, max_chars: usize) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     if raw.trim().is_empty() {
         return None;
     }
+    if !is_valid_v2_summary_structure(&raw) {
+        eprintln!(
+            "agy-memory hook: skipping invalid/non-v1 memory_summary.md at {}",
+            path.display()
+        );
+        return None;
+    }
     let text = truncate_memory_summary(&redact_text(&raw), max_tokens, max_chars);
     let text = text.trim().to_string();
     (!text.is_empty()).then_some(text)
+}
+
+fn dir_contains_md(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .is_some_and(|it| it.flatten().any(|e| e.path().extension().is_some_and(|x| x == "md")))
+}
+
+fn is_actionable_hook_diff_path(path: &str, status: ChangeStatus) -> bool {
+    if status == ChangeStatus::Deleted
+        && (path.ends_with("/raw_memories.md") || path.ends_with("/MEMORY.md"))
+    {
+        return false;
+    }
+    if path.starts_with("global/") || path.starts_with("projects/") {
+        return true;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    matches!(
+        parts.as_slice(),
+        ["extensions", "ad_hoc", "notes", name] if name.ends_with(".md")
+    ) || matches!(
+        parts.as_slice(),
+        ["extensions", _, "instructions.md"]
+    ) || matches!(
+        parts.as_slice(),
+        ["extensions", _, "resources", name] if name.ends_with(".md")
+    )
+}
+
+fn has_pending_extension_files(root: &Path) -> bool {
+    if dir_contains_md(&root.join("extensions/ad_hoc/notes")) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(root.join("extensions")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir())
+            && dir_contains_md(&entry.path().join("resources"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_workspace_dirty_or_orphan(
+    ctx: &Ctx,
+    eval_scope: Option<&str>,
+    db: Option<&StateDb>,
+) -> Option<String> {
+    let root = &ctx.memory_root;
+    if !root.is_dir() {
+        return None;
+    }
+    if root.join(".git").exists() {
+        if let Ok(diff) = compute_workspace_diff(root)
+            && diff
+                .changes
+                .iter()
+                .any(|c| is_actionable_hook_diff_path(&c.path, c.status))
+        {
+            return Some("workspace has pending uncommitted changes".to_string());
+        }
+    } else if has_pending_extension_files(root) {
+        return Some("workspace has pending extension notes/resources".to_string());
+    }
+
+    let mut check_scopes = BTreeSet::from(["global".to_string()]);
+    match eval_scope {
+        Some(r) if !r.trim().is_empty() => {
+            check_scopes.insert(r.to_string());
+        }
+        _ => {
+            if let Ok(entries) = std::fs::read_dir(root.join("projects")) {
+                for entry in entries.flatten() {
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if !name.is_empty() && !name.starts_with('.') {
+                            check_scopes.insert(name);
+                        }
+                    }
+                }
+            }
+            if let Some(d) = db
+                && let Ok(scopes) = d.list_all_stage1_scopes()
+            {
+                for s in scopes {
+                    if !s.trim().is_empty() {
+                        check_scopes.insert(s);
+                    }
+                }
+            }
+        }
+    }
+
+    for scope in check_scopes {
+        let dir = if scope == "global" {
+            ctx.global_dir()
+        } else {
+            ctx.project_dir(&scope)
+        };
+        let has_rollouts = dir_contains_md(&dir.join("rollout_summaries"));
+        let has_stage1 = db.is_some_and(|d| d.stage1_for_scope(&scope).is_ok_and(|v| !v.is_empty()));
+        if !has_rollouts && !has_stage1 {
+            continue;
+        }
+        let sum_valid = std::fs::read_to_string(dir.join("memory_summary.md"))
+            .is_ok_and(|s| is_valid_v2_summary_structure(&s));
+        if !sum_valid {
+            return Some(format!("scope `{scope}` missing or invalid memory_summary.md"));
+        }
+    }
+    None
+}
+
+fn derived_engram_aliases(repo_id: &str) -> Vec<String> {
+    let mut aliases = vec![repo_id.to_lowercase(), normalize_engram_project(repo_id)];
+    if let Some((slug, _)) = repo_id.rsplit_once("__")
+        && !slug.is_empty()
+    {
+        for cand in [slug.to_string(), slug.replace('-', "_")] {
+            if !aliases.contains(&cand) {
+                aliases.push(cand);
+            }
+        }
+    }
+    aliases
+}
+
+fn check_pending_engram(
+    ctx: &Ctx,
+    eval_scope: Option<&str>,
+    current_repo: Option<(&str, &[String])>,
+    db: Option<&StateDb>,
+) -> Option<String> {
+    let db_path = ctx.engram_db_path();
+    if !db_path.is_file() {
+        return None;
+    }
+    let Ok(Some(reader)) = EngramReader::open(&db_path) else {
+        return None;
+    };
+
+    let global_wm = db
+        .and_then(|d| d.get_engram_watermark("global").ok())
+        .unwrap_or_default();
+    if reader
+        .has_pending_for_scope(&global_wm, Some(&[]), true)
+        .unwrap_or(false)
+    {
+        return Some("pending Engram observations".to_string());
+    }
+
+    let mut targets: Vec<(String, Vec<String>)> = Vec::new();
+    match eval_scope {
+        Some(r) if !r.trim().is_empty() => {
+            let aliases = match current_repo {
+                Some((cur_id, cur_aliases)) if cur_id == r => cur_aliases.to_vec(),
+                _ => derived_engram_aliases(r),
+            };
+            targets.push((r.to_string(), aliases));
+        }
+        _ => {
+            let mut seen = BTreeSet::new();
+            if let Some((cur_id, cur_aliases)) = current_repo
+                && seen.insert(cur_id.to_string())
+            {
+                targets.push((cur_id.to_string(), cur_aliases.to_vec()));
+            }
+            if let Some(d) = db
+                && let Ok(known) = d.list_known_repo_ids()
+            {
+                for rid in known {
+                    if seen.insert(rid.clone()) {
+                        let aliases = derived_engram_aliases(&rid);
+                        targets.push((rid, aliases));
+                    }
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(ctx.memory_root.join("projects")) {
+                for entry in entries.flatten() {
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if !name.is_empty() && !name.starts_with('.') && seen.insert(name.clone()) {
+                            let aliases = derived_engram_aliases(&name);
+                            targets.push((name, aliases));
+                        }
+                    }
+                }
+            }
+            if targets.is_empty() {
+                let any_wm = db
+                    .and_then(|d| d.last_finished_run(None).ok().flatten())
+                    .map(|r| EngramWatermark {
+                        max_id: r.engram_watermark_id,
+                        max_updated_at: r.engram_watermark_at,
+                    })
+                    .unwrap_or(global_wm);
+                if reader.has_pending_since(&any_wm).unwrap_or(false) {
+                    return Some("pending Engram observations".to_string());
+                }
+                return None;
+            }
+        }
+    }
+
+    for (rid, aliases) in targets {
+        let wm = db
+            .and_then(|d| d.get_engram_watermark(&rid).ok())
+            .unwrap_or_default();
+        if reader
+            .has_pending_for_scope(&wm, Some(&aliases), false)
+            .unwrap_or(false)
+        {
+            return Some("pending Engram observations".to_string());
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +388,18 @@ pub fn evaluate_auto_consolidate(
     unconsolidated_count: usize,
     is_subagent: bool,
 ) -> AutoConsolidateEval {
+    evaluate_auto_consolidate_for_repo(ctx, repo_id, None, unconsolidated_count, is_subagent)
+}
+
+/// Like [`evaluate_auto_consolidate`], also accepting the current workspace's resolved
+/// `(repo_id, engram_aliases)` for accurate pending-Engram detection across gateway/native modes.
+pub fn evaluate_auto_consolidate_for_repo(
+    ctx: &Ctx,
+    repo_id: Option<&str>,
+    current_repo: Option<(&str, &[String])>,
+    unconsolidated_count: usize,
+    is_subagent: bool,
+) -> AutoConsolidateEval {
     if is_subagent {
         return AutoConsolidateEval {
             due: false,
@@ -158,26 +412,29 @@ pub fn evaluate_auto_consolidate(
         };
     }
 
+    let now = ctx.current_time();
     let meta_key = StateDb::auto_trigger_meta_key(repo_id);
-    let (last_consolidated_at, in_flight, last_auto_trigger_at) =
-        match StateDb::open_readonly_with_timeout(
-            &ctx.state_db_path(),
-            std::time::Duration::from_millis(HOOK_DB_TIMEOUT_MS),
-        ) {
-            Ok(Some(db)) => {
-                let last_run = db.last_finished_run(repo_id).ok().flatten().and_then(|r| r.finished_at);
-                let in_flight = db
-                    .has_active_workspace_lease(ctx.now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
-                    .unwrap_or(false);
-                let last_trigger = db.get_meta(&meta_key).ok().flatten();
-                (last_run, in_flight, last_trigger)
-            }
-            Ok(None) => (None, false, None),
-            Err(err) => {
-                eprintln!("agy-memory hook: cannot read state.db for auto-consolidate: {err:#}");
-                (None, false, None)
-            }
-        };
+    let db_opt = match StateDb::open_readonly_with_timeout(
+        &ctx.state_db_path(),
+        std::time::Duration::from_millis(HOOK_DB_TIMEOUT_MS),
+    ) {
+        Ok(opt) => opt,
+        Err(err) => {
+            eprintln!("agy-memory hook: cannot read state.db for auto-consolidate: {err:#}");
+            None
+        }
+    };
+    let (last_consolidated_at, in_flight, last_auto_trigger_at) = match db_opt.as_ref() {
+        Some(db) => {
+            let last_run = db.last_finished_run(repo_id).ok().flatten().and_then(|r| r.finished_at);
+            let in_flight = db
+                .has_active_workspace_lease(now, chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES))
+                .unwrap_or(false);
+            let last_trigger = db.get_meta(&meta_key).ok().flatten();
+            (last_run, in_flight, last_trigger)
+        }
+        None => (None, false, None),
+    };
 
     let cfg = &ctx.auto_consolidate;
     // Cap durations to ~100 years so extreme env overrides can never overflow chrono::Duration.
@@ -187,23 +444,27 @@ pub fn evaluate_auto_consolidate(
     let in_cooldown = last_auto_trigger_at
         .as_deref()
         .and_then(parse_utc_timestamp)
-        .is_some_and(|ts| ctx.now.signed_duration_since(ts) < cooldown);
+        .is_some_and(|ts| now.signed_duration_since(ts) < cooldown);
 
     let min_sessions = cfg.min_sessions.max(1);
     let max_age = chrono::Duration::hours(cfg.max_hours.min(MAX_HOURS_CAP) as i64);
 
-    let threshold_reason = if !cfg.enabled || unconsolidated_count == 0 {
+    let threshold_reason = if !cfg.enabled {
         None
     } else if unconsolidated_count >= min_sessions {
         Some(format!("backlog >= {min_sessions}"))
-    } else {
+    } else if unconsolidated_count > 0 {
         match last_consolidated_at.as_deref().and_then(parse_utc_timestamp) {
             None => Some(format!(">{}h since last run (never consolidated)", cfg.max_hours)),
-            Some(last) if ctx.now.signed_duration_since(last) >= max_age => {
+            Some(last) if now.signed_duration_since(last) >= max_age => {
                 Some(format!(">{}h since last run", cfg.max_hours))
             }
-            Some(_) => None,
+            Some(_) => check_workspace_dirty_or_orphan(ctx, repo_id, db_opt.as_ref())
+                .or_else(|| check_pending_engram(ctx, repo_id, current_repo, db_opt.as_ref())),
         }
+    } else {
+        check_workspace_dirty_or_orphan(ctx, repo_id, db_opt.as_ref())
+            .or_else(|| check_pending_engram(ctx, repo_id, current_repo, db_opt.as_ref()))
     };
 
     let due = threshold_reason.is_some() && !in_flight && !in_cooldown;
@@ -227,10 +488,12 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
         return Ok(json!({}));
     }
 
+    let now = ctx.current_time();
     let cwd = payload_cwd(input);
     let repo = cwd.as_deref().map(resolve_repo);
     let repo_id = repo.as_ref().map(|r| r.repo_id.clone());
     let engram_project = repo.as_ref().map(|r| r.engram_project.clone());
+    let repo_aliases: Option<Vec<String>> = repo.as_ref().map(|r| r.engram_aliases());
     let current = input
         .get("conversationId")
         .and_then(Value::as_str)
@@ -252,7 +515,10 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     } else {
         count_backlog(ctx, repo_id.as_deref(), current, BACKLOG_WINDOW_DAYS)
     };
-    let auto_eval = evaluate_auto_consolidate(ctx, eval_scope, backlog, false);
+    let current_repo_ref = repo_id
+        .as_deref()
+        .zip(repo_aliases.as_deref());
+    let auto_eval = evaluate_auto_consolidate_for_repo(ctx, eval_scope, current_repo_ref, backlog, false);
 
     // Fire-and-forget background update check for root sessions (never awaited, never slows hook).
     if ctx.auto_update.auto_enabled && crate::updater::is_background_check_due(ctx) {
@@ -266,7 +532,7 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     match StateDb::open_with_timeout(&ctx.state_db_path(), std::time::Duration::from_millis(HOOK_DB_TIMEOUT_MS)) {
         Ok(db) => {
             if global.is_some()
-                && let Err(err) = db.record_usage("file:global/memory_summary.md", "file", Some("global"), ctx.now)
+                && let Err(err) = db.record_usage("file:global/memory_summary.md", "file", Some("global"), now)
             {
                 eprintln!("agy-memory hook: failed to record global summary injection: {err:#}");
             }
@@ -274,13 +540,13 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
                 && let Some(id) = repo_id.as_deref()
             {
                 let key = format!("file:projects/{id}/memory_summary.md");
-                if let Err(err) = db.record_usage(&key, "file", Some(id), ctx.now) {
+                if let Err(err) = db.record_usage(&key, "file", Some(id), now) {
                     eprintln!("agy-memory hook: failed to record project summary injection: {err:#}");
                 }
             }
             if auto_eval.due {
                 let meta_key = StateDb::auto_trigger_meta_key(eval_scope);
-                if let Err(err) = db.set_meta(&meta_key, &now_rfc3339(ctx.now)) {
+                if let Err(err) = db.set_meta(&meta_key, &now_rfc3339(now)) {
                     eprintln!("agy-memory hook: failed to record auto-trigger cooldown: {err:#}");
                 }
             }
@@ -312,6 +578,11 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
             msg.push_str(&format!(", {}", dir.join("rollout_summaries").display()));
         }
         msg.push_str("; cold history: Engram mem_search -> mem_timeline -> mem_get_observation.\n");
+        msg.push_str(
+            "Memory read_path_v2: drill into cited rollouts with memory_list/memory_read/memory_search \
+             (never edit generated memory_summary.md directly); save explicit remember/forget/correct requests \
+             via memory_add_note; verify changeable code/file/command claims against the live workspace.\n",
+        );
     }
     if let Some(text) = &global {
         msg.push_str("\n## Global memory summary\n");
@@ -439,10 +710,61 @@ pub fn engram_read_tool_of(tool_call: &Value) -> Option<&'static str> {
     match_engram_read_tool(name)
 }
 
+/// Map a tool name (bare, `mcp_agy-memory_memory-ui_memory_*`,
+/// `memory-ui/memory_*`, etc.) to a read-only local memory tool.
+pub fn match_memory_read_tool(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    for tool in MEMORY_READ_TOOLS {
+        if lower == *tool {
+            return Some(tool);
+        }
+        if let Some(prefix) = lower.strip_suffix(tool)
+            && prefix.ends_with(['_', '/', '.', ':', '-'])
+            && (prefix.contains("agy-memory")
+                || prefix.contains("agy_memory")
+                || prefix.contains("memory-ui")
+                || prefix.contains("memory_ui"))
+        {
+            return Some(tool);
+        }
+    }
+    None
+}
+
+/// Identify a read-only local memory tool (`memory_list`, `memory_read`, `memory_search`),
+/// handling both direct MCP tool names and lazy `call_mcp_tool {ServerName, ToolName}` calls.
+pub fn memory_read_tool_of(tool_call: &Value) -> Option<&'static str> {
+    let name = tool_call.get("name").and_then(Value::as_str)?;
+    if name.trim().eq_ignore_ascii_case("call_mcp_tool") {
+        let args = tool_args(tool_call);
+        let server = arg_str(args.as_ref(), &["ServerName", "serverName", "server_name", "server"])?;
+        let srv_low = server.to_ascii_lowercase();
+        if !(srv_low.contains("agy-memory")
+            || srv_low.contains("agy_memory")
+            || srv_low.contains("memory-ui")
+            || srv_low.contains("memory_ui"))
+        {
+            return None;
+        }
+        let tool = arg_str(args.as_ref(), &["ToolName", "toolName", "tool_name", "tool"])?;
+        let lower = tool.trim().to_ascii_lowercase();
+        return MEMORY_READ_TOOLS
+            .iter()
+            .copied()
+            .find(|t| lower == *t)
+            .or_else(|| match_memory_read_tool(&lower));
+    }
+    match_memory_read_tool(name)
+}
+
 pub fn pre_tool_use(input: &Value) -> Value {
-    match input.get("toolCall").and_then(engram_read_tool_of) {
-        Some(_) => json!({ "decision": "allow" }),
-        None => json!({}),
+    let allowed = input
+        .get("toolCall")
+        .is_some_and(|tc| engram_read_tool_of(tc).is_some() || memory_read_tool_of(tc).is_some());
+    if allowed {
+        json!({ "decision": "allow" })
+    } else {
+        json!({})
     }
 }
 
@@ -470,17 +792,38 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// `file:<rel>` usage event for a path inside the memory root.
-fn file_event(ctx: &Ctx, raw: &str) -> Option<UsageEvent> {
-    let raw = raw.trim().trim_matches(['"', '\'']);
-    let raw = raw.strip_prefix("file://").unwrap_or(raw);
-    if raw.is_empty() || raw.contains('*') {
+fn normalize_slashes(raw: &str) -> String {
+    raw.replace('\\', "/")
+}
+
+fn resolve_path_with_cwd(ctx: &Ctx, raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let cleaned = normalize_slashes(raw.trim().trim_matches(['"', '\'']));
+    let cleaned = cleaned.strip_prefix("file://").unwrap_or(&cleaned).trim();
+    if cleaned.is_empty() || cleaned.contains('*') {
         return None;
     }
-    let path = lexical(&ctx.expand(raw));
-    let root = lexical(&ctx.memory_root);
+    let expanded = ctx.expand(cleaned);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else if let Some(base) = cwd {
+        base.join(expanded)
+    } else {
+        expanded
+    };
+    Some(lexical(&abs))
+}
+
+/// `file:<rel>` usage event for a path inside the memory root, resolving relative paths against `cwd`.
+fn file_event_with_cwd(ctx: &Ctx, raw: &str, cwd: Option<&Path>) -> Option<UsageEvent> {
+    let path = resolve_path_with_cwd(ctx, raw, cwd)?;
+    let root = lexical(Path::new(&normalize_slashes(&ctx.memory_root.to_string_lossy())));
     let rel = path.strip_prefix(&root).ok()?;
-    let rel_str = rel.to_string_lossy().trim_matches('/').to_string();
+    let rel_str = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
     if rel_str.is_empty() {
         return None;
     }
@@ -522,7 +865,14 @@ fn file_event(ctx: &Ctx, raw: &str) -> Option<UsageEvent> {
 
 const CONTENT_READ_COMMANDS: &[&str] = &["cat", "sed", "head", "tail", "rg", "grep", "awk", "bat"];
 
-fn split_command_segments(command: &str) -> Vec<&str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentSep {
+    None,
+    Sequence, // `;`, `&&`, `\n` (preserves `cd`)
+    BranchOrPipe, // `|`, `||` (does not carry `cd`)
+}
+
+fn split_command_segments_with_sep(command: &str) -> Vec<(&str, SegmentSep)> {
     let mut segments = Vec::new();
     let mut start = 0usize;
     let bytes = command.as_bytes();
@@ -542,71 +892,153 @@ fn split_command_segments(command: &str) -> Vec<&str> {
             continue;
         }
         match b {
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+            }
             b'\'' | b'"' => {
                 quote = Some(b);
                 i += 1;
             }
             b';' | b'\n' => {
-                segments.push(&command[start..i]);
+                segments.push((&command[start..i], SegmentSep::Sequence));
                 i += 1;
                 start = i;
             }
             b'&' if bytes.get(i + 1) == Some(&b'&') => {
-                segments.push(&command[start..i]);
+                segments.push((&command[start..i], SegmentSep::Sequence));
                 i += 2;
                 start = i;
             }
             b'|' => {
-                segments.push(&command[start..i]);
-                i += if bytes.get(i + 1) == Some(&b'|') { 2 } else { 1 };
+                let is_or = bytes.get(i + 1) == Some(&b'|');
+                segments.push((&command[start..i], SegmentSep::BranchOrPipe));
+                i += if is_or { 2 } else { 1 };
                 start = i;
             }
             _ => i += 1,
         }
     }
     if start < command.len() {
-        segments.push(&command[start..]);
+        segments.push((&command[start..], SegmentSep::None));
     }
     segments
 }
 
-fn segment_is_content_reader(segment: &str) -> bool {
-    for raw in segment.split_whitespace() {
-        let tok = raw.trim_matches(['"', '\'', '(', ')']);
+/// Shell-aware argument tokenizer preserving quoted paths (including spaces) and backslash escapes.
+fn tokenize_shell_segment(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = segment.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`')
+                    {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push(ch);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                        in_token = true;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                '(' | ')' => {}
+                c => {
+                    cur.push(c);
+                    in_token = true;
+                }
+            },
+            _ => unreachable!(),
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn first_command_index(tokens: &[String]) -> Option<usize> {
+    for (idx, tok) in tokens.iter().enumerate() {
         if tok.is_empty() {
             continue;
         }
-        // Skip leading shell environment assignments (`FOO=bar`).
         if let Some((name, _)) = tok.split_once('=')
             && !name.is_empty()
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
             continue;
         }
-        let base = tok.rsplit('/').next().unwrap_or(tok);
-        return CONTENT_READ_COMMANDS.contains(&base);
+        return Some(idx);
     }
-    false
+    None
 }
 
-/// Memory-root paths referenced by content-reading shell command segments.
-fn command_paths(ctx: &Ctx, command: &str) -> Vec<String> {
-    let root = ctx.memory_root.to_string_lossy().to_string();
-    let root_name = ctx.memory_root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut prefixes = vec![root.clone()];
-    if ctx.memory_root.parent() == Some(ctx.home.as_path()) {
-        for home_alias in ["~", "$HOME", "${HOME}"] {
-            prefixes.push(format!("{home_alias}/{root_name}"));
-        }
-    }
+/// Extract memory-root usage events from content-reading shell command segments,
+/// tracking `cd <dir>` across `&&`/`;`/`\n` chains and preserving quoted paths with spaces.
+fn command_file_events(ctx: &Ctx, command: &str, initial_cwd: Option<&Path>) -> Vec<UsageEvent> {
     let mut out = Vec::new();
-    for seg in split_command_segments(command) {
-        if !segment_is_content_reader(seg) {
+    let mut cur_cwd: Option<PathBuf> = initial_cwd.map(|p| lexical(Path::new(&normalize_slashes(&p.to_string_lossy()))));
+
+    for (seg, sep) in split_command_segments_with_sep(command) {
+        let tokens = tokenize_shell_segment(seg);
+        let Some(cmd_idx) = first_command_index(&tokens) else {
+            continue;
+        };
+        let cmd = tokens[cmd_idx].rsplit('/').next().unwrap_or(&tokens[cmd_idx]);
+        let args = &tokens[cmd_idx + 1..];
+
+        if cmd == "cd" {
+            let target = args.iter().find(|t| !t.starts_with('-') || t.as_str() == "-");
+            let next_dir = match target.map(String::as_str) {
+                None => Some(lexical(&ctx.home)),
+                Some("-") => cur_cwd.clone(),
+                Some(raw) => resolve_path_with_cwd(ctx, raw, cur_cwd.as_deref()),
+            };
+            if sep == SegmentSep::Sequence {
+                cur_cwd = next_dir;
+            }
             continue;
         }
-        for token in seg.split(|c: char| c.is_whitespace() || "\"'`;|&()<>=,".contains(c)) {
-            if prefixes.iter().any(|p| token == p || token.starts_with(&format!("{p}/"))) {
-                out.push(token.to_string());
+
+        if CONTENT_READ_COMMANDS.contains(&cmd) {
+            for arg in args {
+                if arg.is_empty() || arg.starts_with('-') {
+                    continue;
+                }
+                if let Some(ev) = file_event_with_cwd(ctx, arg, cur_cwd.as_deref()) {
+                    out.push(ev);
+                }
             }
         }
     }
@@ -622,6 +1054,104 @@ fn decode_json_array_arg(args: Option<&Value>, key: &str) -> Option<Vec<Value>> 
     }
 }
 
+fn unwrap_mcp_inner_args(args: Option<&Value>) -> Option<Value> {
+    args.and_then(|a| a.get("Arguments").or_else(|| a.get("arguments")))
+        .map(|v| match v {
+            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+            other => other.clone(),
+        })
+        .or_else(|| args.cloned())
+}
+
+/// Strip a trailing `:start-end` / `:line` range suffix from a `fast_read_slices` `lineRanges` spec
+/// without breaking Windows drive prefixes (`C:/...`).
+fn strip_line_range_spec(spec: &str) -> &str {
+    let trimmed = spec.trim();
+    if let Some((left, right)) = trimmed.rsplit_once(':')
+        && !left.is_empty()
+        && !right.is_empty()
+        && right
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b','))
+    {
+        return left;
+    }
+    trimmed
+}
+
+fn collect_fast_read_slices_events(
+    ctx: &Ctx,
+    inner: Option<&Value>,
+    base_cwd: Option<&Path>,
+    events: &mut BTreeSet<UsageEvent>,
+) {
+    let eff_cwd = arg_str(inner, &["cwd", "Cwd"])
+        .and_then(|s| resolve_path_with_cwd(ctx, &s, base_cwd))
+        .or_else(|| base_cwd.map(Path::to_path_buf));
+    let cwd_ref = eff_cwd.as_deref();
+
+    if let Some(slices) = decode_json_array_arg(inner, "slices") {
+        for slice in slices {
+            let slice_cwd = arg_str(Some(&slice), &["cwd", "Cwd"])
+                .and_then(|s| resolve_path_with_cwd(ctx, &s, cwd_ref))
+                .or_else(|| eff_cwd.clone());
+            if let Some(path) = arg_str(Some(&slice), &["path", "Path", "file", "File"]) {
+                events.extend(file_event_with_cwd(ctx, &path, slice_cwd.as_deref()));
+            }
+        }
+    }
+    for key in ["lineRanges", "line_ranges"] {
+        if let Some(ranges) = decode_json_array_arg(inner, key) {
+            for item in ranges {
+                if let Some(raw) = item.as_str() {
+                    let path = strip_line_range_spec(raw);
+                    events.extend(file_event_with_cwd(ctx, path, cwd_ref));
+                } else if let Some(path) = arg_str(Some(&item), &["path", "Path"]) {
+                    events.extend(file_event_with_cwd(ctx, &path, cwd_ref));
+                }
+            }
+        }
+    }
+    if let Some(symbols) = decode_json_array_arg(inner, "symbols") {
+        for item in symbols {
+            if let Some(raw) = item.as_str() {
+                let path = raw.split_once("::").map(|(p, _)| p).unwrap_or(raw);
+                events.extend(file_event_with_cwd(ctx, path, cwd_ref));
+            } else if let Some(path) = arg_str(Some(&item), &["path", "Path"]) {
+                events.extend(file_event_with_cwd(ctx, &path, cwd_ref));
+            }
+        }
+    }
+    if let Some(outlines) = decode_json_array_arg(inner, "outlines") {
+        for item in outlines {
+            if let Some(raw) = item.as_str() {
+                events.extend(file_event_with_cwd(ctx, raw, cwd_ref));
+            } else if let Some(path) = arg_str(Some(&item), &["path", "Path"]) {
+                events.extend(file_event_with_cwd(ctx, &path, cwd_ref));
+            }
+        }
+    }
+}
+
+fn collect_fast_batch_search_events(
+    ctx: &Ctx,
+    inner: Option<&Value>,
+    base_cwd: Option<&Path>,
+    events: &mut BTreeSet<UsageEvent>,
+) {
+    let eff_cwd = arg_str(inner, &["cwd", "Cwd"])
+        .and_then(|s| resolve_path_with_cwd(ctx, &s, base_cwd))
+        .or_else(|| base_cwd.map(Path::to_path_buf));
+    let cwd_ref = eff_cwd.as_deref();
+    if let Some(queries) = decode_json_array_arg(inner, "queries") {
+        for q in queries {
+            if let Some(path) = arg_str(Some(&q), &["path", "Path", "cwd", "Cwd"]) {
+                events.extend(file_event_with_cwd(ctx, &path, cwd_ref));
+            }
+        }
+    }
+}
+
 pub fn usage_events(input: &Value, ctx: &Ctx) -> Vec<UsageEvent> {
     if is_subagent_session(input) {
         return Vec::new();
@@ -633,49 +1163,56 @@ pub fn usage_events(input: &Value, ctx: &Ctx) -> Vec<UsageEvent> {
     let Some(tool_call) = input.get("toolCall") else { return Vec::new() };
     let name = tool_call.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
     let args = tool_args(tool_call);
+    let base_cwd = payload_cwd(input);
+
     match name.as_str() {
         "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "read_resource" => {
             if let Some(path) = arg_str(args.as_ref(), &["Path", "AbsolutePath", "path", "file_path", "TargetFile", "File"]) {
-                events.extend(file_event(ctx, &path));
+                events.extend(file_event_with_cwd(ctx, &path, base_cwd.as_deref()));
             }
         }
         "run_command" => {
             if let Some(cmd) = arg_str(args.as_ref(), &["CommandLine", "command", "Command"]) {
-                for token in command_paths(ctx, &cmd) {
-                    events.extend(file_event(ctx, &token));
-                }
+                events.extend(command_file_events(ctx, &cmd, base_cwd.as_deref()));
+            }
+        }
+        "call_mcp_tool" => {
+            let mcp_tool = arg_str(args.as_ref(), &["ToolName", "toolName", "tool_name", "tool"])
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let inner = unwrap_mcp_inner_args(args.as_ref());
+            if mcp_tool == "fast_read_slices" || mcp_tool.ends_with("fast_read_slices") {
+                collect_fast_read_slices_events(ctx, inner.as_ref(), base_cwd.as_deref(), &mut events);
+            } else if mcp_tool == "fast_batch_search" || mcp_tool.ends_with("fast_batch_search") {
+                collect_fast_batch_search_events(ctx, inner.as_ref(), base_cwd.as_deref(), &mut events);
             }
         }
         n if n == "mcp_agy-fast_fast_read_slices" || n.ends_with("fast_read_slices") => {
-            if let Some(slices) = decode_json_array_arg(args.as_ref(), "slices") {
-                for slice in slices {
-                    if let Some(path) = arg_str(Some(&slice), &["path", "Path"]) {
-                        events.extend(file_event(ctx, &path));
-                    }
-                }
-            }
+            collect_fast_read_slices_events(ctx, args.as_ref(), base_cwd.as_deref(), &mut events);
         }
         n if n == "mcp_agy-fast_fast_batch_search" || n.ends_with("fast_batch_search") => {
-            if let Some(queries) = decode_json_array_arg(args.as_ref(), "queries") {
-                for q in queries {
-                    if let Some(path) = arg_str(Some(&q), &["path", "Path", "cwd", "Cwd"]) {
-                        events.extend(file_event(ctx, &path));
-                    }
-                }
-            }
+            collect_fast_batch_search_events(ctx, args.as_ref(), base_cwd.as_deref(), &mut events);
         }
         _ => {}
     }
+
+    if memory_read_tool_of(tool_call) == Some("memory_read") {
+        let inner = if name == "call_mcp_tool" {
+            unwrap_mcp_inner_args(args.as_ref())
+        } else {
+            args.clone()
+        };
+        if let Some(path) = arg_str(inner.as_ref(), &["path", "Path"]) {
+            events.extend(file_event_with_cwd(ctx, &path, Some(&ctx.memory_root)));
+        }
+    }
+
     if let Some(tool) = engram_read_tool_of(tool_call) {
-        // For call_mcp_tool the real arguments are nested under `Arguments`.
-        let inner = args
-            .as_ref()
-            .and_then(|a| a.get("Arguments").or_else(|| a.get("arguments")))
-            .map(|v| match v {
-                Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
-                other => other.clone(),
-            })
-            .or_else(|| args.clone());
+        let inner = if name == "call_mcp_tool" {
+            unwrap_mcp_inner_args(args.as_ref())
+        } else {
+            args.clone()
+        };
         let project = arg_str(inner.as_ref(), &["project", "Project"]).filter(|p| !p.is_empty());
         let id = arg_str(inner.as_ref(), &["id", "observation_id", "observationId", "obs_id"]);
         let item_key = match (tool, id) {
@@ -695,6 +1232,7 @@ pub fn post_tool_use(input: &Value, ctx: &Ctx) -> Result<Value> {
     if events.is_empty() {
         return Ok(json!({}));
     }
+    let now = ctx.current_time();
     let db = StateDb::open_with_timeout(&ctx.state_db_path(), std::time::Duration::from_millis(500))?;
     let engram_reader = events
         .iter()
@@ -702,18 +1240,21 @@ pub fn post_tool_use(input: &Value, ctx: &Ctx) -> Result<Value> {
         .then(|| EngramReader::open(&ctx.engram_db_path()).ok().flatten())
         .flatten();
     for ev in &events {
-        db.record_usage(&ev.item_key, ev.kind, ev.repo_id.as_deref(), ctx.now)?;
+        db.record_usage(&ev.item_key, ev.kind, ev.repo_id.as_deref(), now)?;
         // Multi-signal heat attribution: when a consolidated Engram observation is recalled,
-        // credit its paired `topic:<topic_key>` so active rollout summaries avoid 30-day expiry.
+        // credit its paired `topic:<topic_key>` (canonical lowercase) so active rollout
+        // summaries avoid 30-day expiry.
         if ev.kind == "engram"
             && let Some(id_str) = ev.item_key.strip_prefix("engram:")
             && let Ok(obs_id) = id_str.parse::<i64>()
             && let Some(reader) = engram_reader.as_ref()
             && let Ok(Some(tk)) = reader.topic_key_for_id(obs_id)
-            && let Some(rest) = tk.strip_prefix(CONSOLIDATED_TOPIC_PREFIX)
         {
-            let scope = rest.split('/').next().filter(|s| !s.is_empty());
-            let _ = db.record_usage(&format!("topic:{tk}"), "topic", scope, ctx.now);
+            let tk_lower = tk.trim().to_ascii_lowercase();
+            if let Some(rest) = tk_lower.strip_prefix(CONSOLIDATED_TOPIC_PREFIX) {
+                let scope = rest.split('/').next().filter(|s| !s.is_empty());
+                let _ = db.record_usage(&format!("topic:{tk_lower}"), "topic", scope, now);
+            }
         }
     }
     Ok(json!({}))
@@ -832,6 +1373,12 @@ mod tests {
         assert_eq!(out, "{}");
     }
 
+    fn valid_v2_summary(body: &str) -> String {
+        format!(
+            "v1\n\n## User Profile\nDev\n\n## User preferences\n- Concise\n\n## General Tips\n- Verify\n\n## What's in Memory\n{body}\n"
+        )
+    }
+
     #[test]
     fn session_start_injects_truncated_summaries() {
         let tmp = TempDir::new().unwrap();
@@ -841,11 +1388,11 @@ mod tests {
         let repo = resolve_repo(&work);
         fs::create_dir_all(c.global_dir()).unwrap();
         fs::create_dir_all(c.project_dir(&repo.repo_id)).unwrap();
-        let long_global = format!("v1\n{}", "- global preference line that is long enough\n".repeat(400));
+        let long_global = valid_v2_summary(&"- global preference line that is long enough\n".repeat(400));
         fs::write(c.global_dir().join("memory_summary.md"), &long_global).unwrap();
         fs::write(
             c.project_dir(&repo.repo_id).join("memory_summary.md"),
-            "v1\n- project fact ghp_abcdefghijklmnopqrstuvwxyz0123456789AB\n",
+            valid_v2_summary("- project fact ghp_abcdefghijklmnopqrstuvwxyz0123456789AB"),
         )
         .unwrap();
         let input = json!({"cwd": work.display().to_string(), "conversationId": "cur"}).to_string();
@@ -855,11 +1402,13 @@ mod tests {
         assert!(msg.starts_with("<agy-memory-context>"));
         assert!(msg.ends_with("</agy-memory-context>"));
         assert!(msg.contains(&repo.repo_id));
+        assert!(msg.contains("memory_list/memory_read/memory_search"));
+        assert!(msg.contains("memory_add_note"));
         assert!(msg.contains("## Global memory summary\nv1"));
         assert!(msg.contains("## Project memory summary\nv1"));
         assert!(msg.contains("- project fact"));
         assert!(!msg.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789AB"));
-        assert!(msg.len() < DEFAULT_GLOBAL_MAX_CHARS + DEFAULT_PROJECT_MAX_CHARS + 1500, "len {}", msg.len());
+        assert!(msg.len() < DEFAULT_GLOBAL_MAX_CHARS + DEFAULT_PROJECT_MAX_CHARS + 1800, "len {}", msg.len());
         assert!(!msg.contains("not yet consolidated"));
         assert!(!msg.contains("<auto-consolidate-due>"));
         assert_eq!(v.as_object().unwrap().len(), 1);
@@ -931,7 +1480,7 @@ mod tests {
         let c = ctx(&tmp);
         seed_sessions(&c, 6, "/nonexistent/ws");
         let mut later = c.clone();
-        later.now = c.now + chrono::Duration::seconds(600);
+        later.now = c.now + chrono::Duration::seconds(660);
         // Even with a recent consolidation (< 24h), backlog >= 5 triggers.
         let repo = resolve_repo(Path::new("/nonexistent/ws"));
         let db = StateDb::open(&later.state_db_path()).unwrap();
@@ -979,7 +1528,7 @@ mod tests {
         let ws = "/nonexistent/time-ws";
         seed_sessions(&c, 2, ws); // conv-0 (current) + conv-1 (1 unconsolidated)
         let mut later = c.clone();
-        later.now = c.now + chrono::Duration::seconds(600);
+        later.now = c.now + chrono::Duration::seconds(660);
         let repo = resolve_repo(Path::new(ws));
         let input = json!({"cwd": ws, "conversationId": "conv-0"}).to_string();
 
@@ -1014,15 +1563,15 @@ mod tests {
         let ws = "/nonexistent/guard-ws";
         seed_sessions(&c, 6, ws);
         let mut later = c.clone();
-        later.now = c.now + chrono::Duration::seconds(600);
+        later.now = c.now + chrono::Duration::seconds(660);
         let repo = resolve_repo(Path::new(ws));
 
         // 1) Subagent (rootConversationId != conversationId) never receives memory summaries,
         //    never triggers auto-consolidation, and never writes usage/cooldown DB rows.
         fs::create_dir_all(later.global_dir()).unwrap();
         fs::create_dir_all(later.project_dir(&repo.repo_id)).unwrap();
-        fs::write(later.global_dir().join("memory_summary.md"), "v1\n- Global pref\n").unwrap();
-        fs::write(later.project_dir(&repo.repo_id).join("memory_summary.md"), "v1\n- Repo fact\n").unwrap();
+        fs::write(later.global_dir().join("memory_summary.md"), valid_v2_summary("- Global pref")).unwrap();
+        fs::write(later.project_dir(&repo.repo_id).join("memory_summary.md"), valid_v2_summary("- Repo fact")).unwrap();
         let subagent_in = json!({
             "cwd": ws,
             "conversationId": "sub-1",
@@ -1084,11 +1633,11 @@ mod tests {
         let repo = resolve_repo(&work);
         fs::create_dir_all(c.global_dir()).unwrap();
         fs::create_dir_all(c.project_dir(&repo.repo_id)).unwrap();
-        fs::write(c.global_dir().join("memory_summary.md"), "v1\n- Global pref\n").unwrap();
-        fs::write(c.project_dir(&repo.repo_id).join("memory_summary.md"), "v1\n- Repo fact\n").unwrap();
+        fs::write(c.global_dir().join("memory_summary.md"), valid_v2_summary("- Global pref")).unwrap();
+        fs::write(c.project_dir(&repo.repo_id).join("memory_summary.md"), valid_v2_summary("- Repo fact")).unwrap();
         seed_sessions(&c, 6, &work.display().to_string());
         let mut later = c.clone();
-        later.now = c.now + chrono::Duration::seconds(600);
+        later.now = c.now + chrono::Duration::seconds(660);
 
         let input = json!({"cwd": work.display().to_string(), "conversationId": "conv-0"}).to_string();
         let out1 = run_hook_on_input(HookKind::SessionStart, &input, &later);
@@ -1128,9 +1677,9 @@ mod tests {
         drop(conn);
 
         let mut later = c.clone();
-        later.now = c.now + chrono::Duration::seconds(600);
+        later.now = c.now + chrono::Duration::seconds(660);
         fs::create_dir_all(later.global_dir()).unwrap();
-        fs::write(later.global_dir().join("memory_summary.md"), "v1\n- Global pref\n").unwrap();
+        fs::write(later.global_dir().join("memory_summary.md"), valid_v2_summary("- Global pref")).unwrap();
 
         let input = json!({"cwd": "/nonexistent/repo-b", "conversationId": "cur-b"}).to_string();
         let v: Value = serde_json::from_str(&run_hook_on_input(HookKind::SessionStart, &input, &later)).unwrap();
@@ -1148,5 +1697,157 @@ mod tests {
             db.get_meta(&StateDb::auto_trigger_meta_key(Some(&repo_b.repo_id))).unwrap().is_none(),
             "gateway mode should not record repo-scoped cooldown key"
         );
+    }
+
+    #[test]
+    fn session_start_skips_corrupt_or_non_v1_summary_and_triggers_on_dirty_or_engram() {
+        let tmp = TempDir::new().unwrap();
+        let c = ctx(&tmp);
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(c.global_dir()).unwrap();
+        // Corrupt / missing headings summary must be skipped cleanly.
+        fs::write(c.global_dir().join("memory_summary.md"), "# Not v1\njust text\n").unwrap();
+        let input = json!({"cwd": work.display().to_string(), "conversationId": "cur"}).to_string();
+        assert_eq!(run_hook_on_input(HookKind::SessionStart, &input, &c), "{}");
+
+        // Adding an ad-hoc note triggers auto-consolidate even with 0 unconsolidated sessions.
+        let note_dir = c.memory_root.join("extensions/ad_hoc/notes");
+        fs::create_dir_all(&note_dir).unwrap();
+        fs::write(note_dir.join("2026-12-25T00-00-00-pref.md"), "Always run clippy\n").unwrap();
+        let eval_note = evaluate_auto_consolidate(&c, None, 0, false);
+        assert!(eval_note.due, "pending ad-hoc note must make auto-consolidate due: {eval_note:?}");
+        fs::remove_dir_all(c.memory_root.join("extensions")).unwrap();
+
+        // Pending Engram observation triggers auto-consolidate even with 0 unconsolidated sessions.
+        fs::create_dir_all(&c.engram_data_dir).unwrap();
+        let econn = rusqlite::Connection::open(c.engram_db_path()).unwrap();
+        econn
+            .execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY, content TEXT, project TEXT, scope TEXT, updated_at TEXT);
+                 INSERT INTO observations VALUES (1, 'global pref', 'global', 'personal', '2026-12-25 00:00:00');",
+            )
+            .unwrap();
+        drop(econn);
+        let eval_eng = evaluate_auto_consolidate(&c, None, 0, false);
+        assert!(eval_eng.due, "pending Engram obs must make auto-consolidate due: {eval_eng:?}");
+    }
+
+    #[test]
+    fn pre_tool_use_allows_memory_read_tools_and_blocks_writes() {
+        for tc in [
+            json!({"name": "memory_list"}),
+            json!({"name": "memory_read"}),
+            json!({"name": "memory_search"}),
+            json!({"name": "mcp_agy-memory_memory-ui_memory_read"}),
+            json!({"name": "mcp_agy-memory_memory-ui_memory_list"}),
+            json!({"name": "mcp_agy-memory_memory-ui_memory_search"}),
+            json!({"name": "call_mcp_tool", "args": {"ServerName": "agy-memory_memory-ui", "ToolName": "memory_read"}}),
+        ] {
+            assert_eq!(pre_tool_use(&json!({"toolCall": tc})), json!({"decision": "allow"}), "{tc}");
+        }
+        for tc in [
+            json!({"name": "memory_add_note"}),
+            json!({"name": "mcp_agy-memory_memory-ui_memory_add_note"}),
+            json!({"name": "write_memory_summary"}),
+            json!({"name": "call_mcp_tool", "args": {"ServerName": "agy-memory_memory-ui", "ToolName": "memory_add_note"}}),
+            json!({"name": "call_mcp_tool", "args": {"ServerName": "other", "ToolName": "memory_read"}}),
+        ] {
+            assert_eq!(pre_tool_use(&json!({"toolCall": tc})), json!({}), "{tc}");
+        }
+    }
+
+    #[test]
+    fn post_tool_use_fixes_windows_relative_cd_quotes_and_lazy_fast_read_slices() {
+        let tmp = TempDir::new().unwrap();
+        let c = ctx(&tmp);
+        let mem_root = c.memory_root.display().to_string();
+
+        // 1) Relative read_file against payload cwd + Windows backslash normalization.
+        let p_rel = json!({
+            "cwd": mem_root,
+            "toolCall": {"name": "read_file", "args": {"Path": "projects\\p__12345678\\rollout_summaries\\r1.md"}}
+        });
+        assert_eq!(run_hook_on_input(HookKind::PostToolUse, &p_rel.to_string(), &c), "{}");
+
+        // 2) Shell `cd <dir> && cat` + quoted path with spaces.
+        let p_cmd = json!({
+            "cwd": tmp.path().display().to_string(),
+            "toolCall": {
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "cd ~/.agy-memory/global && cat \"rollout_summaries/my rollout.md\""
+                }
+            }
+        });
+        assert_eq!(run_hook_on_input(HookKind::PostToolUse, &p_cmd.to_string(), &c), "{}");
+
+        // 3) Lazy call_mcp_tool wrapping fast_read_slices with lineRanges, symbols, outlines, and cwd.
+        let p_fast = json!({
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agy-fast",
+                    "ToolName": "fast_read_slices",
+                    "Arguments": {
+                        "cwd": "~/.agy-memory",
+                        "lineRanges": ["global/memory_summary.md:1-20"],
+                        "symbols": ["projects/p__12345678/rollout_summaries/r2.md::Heading"],
+                        "outlines": ["projects/p__12345678/memory_summary.md"]
+                    }
+                }
+            }
+        });
+        assert_eq!(run_hook_on_input(HookKind::PostToolUse, &p_fast.to_string(), &c), "{}");
+
+        // 4) MCP memory_read records file heat too.
+        let p_mem_read = json!({
+            "toolCall": {
+                "name": "mcp_agy-memory_memory-ui_memory_read",
+                "args": {"path": "global/rollout_summaries/r3.md"}
+            }
+        });
+        assert_eq!(run_hook_on_input(HookKind::PostToolUse, &p_mem_read.to_string(), &c), "{}");
+
+        let db = StateDb::open_readonly(&c.state_db_path()).unwrap().unwrap();
+        let usage = db.all_usage().unwrap();
+        assert_eq!(usage["file:projects/p__12345678/rollout_summaries/r1.md"].usage_count, 1);
+        assert_eq!(usage["file:global/rollout_summaries/my rollout.md"].usage_count, 1);
+        assert_eq!(usage["file:global/memory_summary.md"].usage_count, 1);
+        assert_eq!(usage["file:projects/p__12345678/rollout_summaries/r2.md"].usage_count, 1);
+        assert_eq!(usage["file:projects/p__12345678/memory_summary.md"].usage_count, 1);
+        assert_eq!(usage["file:global/rollout_summaries/r3.md"].usage_count, 1);
+    }
+
+    #[test]
+    fn post_tool_use_normalizes_engram_topic_heat_to_lowercase() {
+        let tmp = TempDir::new().unwrap();
+        let c = ctx(&tmp);
+        fs::create_dir_all(&c.engram_data_dir).unwrap();
+        let conn = rusqlite::Connection::open(c.engram_db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE observations (id INTEGER PRIMARY KEY, content TEXT, topic_key TEXT, deleted_at TEXT);
+             INSERT INTO observations VALUES
+              (1, 'engram 3.9 lowercased', 'consolidated/demo-repo__682b7cf6/2026-12-25_foo-wmdc', NULL),
+              (2, 'legacy mixed-case', 'consolidated/demo-repo__682b7cf6/2026-12-25_foo-wmdC', NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        for obs_id in [1, 2] {
+            let payload = json!({
+                "toolCall": {
+                    "name": "mcp_engram_mem_get_observation",
+                    "args": {"id": obs_id}
+                }
+            });
+            assert_eq!(run_hook_on_input(HookKind::PostToolUse, &payload.to_string(), &c), "{}");
+        }
+
+        let db = StateDb::open_readonly(&c.state_db_path()).unwrap().unwrap();
+        let usage = db.all_usage().unwrap();
+        let canonical = "topic:consolidated/demo-repo__682b7cf6/2026-12-25_foo-wmdc";
+        assert_eq!(usage[canonical].usage_count, 2, "both recalls must coalesce under canonical lowercase key: {usage:?}");
+        assert_eq!(usage[canonical].repo_id.as_deref(), Some("demo-repo__682b7cf6"));
     }
 }

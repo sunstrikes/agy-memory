@@ -14,7 +14,15 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Holds an exclusive OS advisory lock on the memory workspace until dropped.
 pub struct MemoryWorkspaceLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for MemoryWorkspaceLock {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so a concurrent `fork()`->`exec()` in another
+        // thread cannot keep the open file description's `flock` alive past drop.
+        let _ = self.file.unlock();
+    }
 }
 
 impl MemoryWorkspaceLock {
@@ -47,7 +55,7 @@ impl MemoryWorkspaceLock {
             .open(&lock_path)
             .map_err(|e| CoreError::io(&lock_path, e))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(TryLockError::WouldBlock) => Err(CoreError::WorkspaceBusy(format!(
                 "lock {} is held by another consolidation or handbook mutation",
                 lock_path.display()

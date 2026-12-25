@@ -5,12 +5,12 @@
 
 use crate::error::CoreError;
 use crate::prompts::TokenBudgets;
-use crate::storage::{
-    extract_cited_rollout_filenames, validate_memory_summary_strict,
-};
-use std::collections::BTreeSet;
+use crate::storage::{extract_local_cited_rollout_filenames, validate_memory_summary_strict};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -205,28 +205,9 @@ pub fn compute_workspace_diff(root: &Path) -> Result<WorkspaceDiff, CoreError> {
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     untracked_paths.sort();
 
-    // Codex V2 diff hygiene: when a project scope already has added/modified
-    // `rollout_summaries/*.md` in this diff, omit its redundant `raw_memories.md`
-    // unified diff hunks (keeping `raw_memories.md` in `changes` / `## Status` and
-    // always keeping `global/raw_memories.md` which carries concise global prefs).
-    let omit_raw_diff = redundant_project_raw_memory_paths(&changes);
-
     let mut unified_diff = String::new();
     if current_head_sha(root)?.is_some() {
-        let mut diff_args: Vec<String> = vec![
-            "diff".into(),
-            "--no-color".into(),
-            "HEAD".into(),
-        ];
-        if !omit_raw_diff.is_empty() {
-            diff_args.push("--".into());
-            diff_args.push(".".into());
-            for path in &omit_raw_diff {
-                diff_args.push(format!(":(exclude){path}"));
-            }
-        }
-        let arg_refs: Vec<&str> = diff_args.iter().map(String::as_str).collect();
-        let tracked_diff = run_git(root, &arg_refs)?;
+        let tracked_diff = run_git(root, &["diff", "--no-color", "HEAD"])?;
         if !tracked_diff.is_empty() {
             unified_diff.push_str(&tracked_diff);
             if !unified_diff.ends_with('\n') {
@@ -236,51 +217,13 @@ pub fn compute_workspace_diff(root: &Path) -> Result<WorkspaceDiff, CoreError> {
     }
 
     for rel_path in &untracked_paths {
-        if omit_raw_diff.contains(rel_path) {
-            continue;
-        }
         append_untracked_file_diff(root, rel_path, &mut unified_diff)?;
-    }
-
-    for omitted in &omit_raw_diff {
-        let _ = writeln!(
-            unified_diff,
-            "# omitted redundant unified diff for {omitted} (already covered by rollout_summaries/)"
-        );
     }
 
     Ok(WorkspaceDiff {
         changes,
         unified_diff,
     })
-}
-
-/// Identifies `projects/<scope>/raw_memories.md` paths whose unified diff body is
-/// redundant because the same project scope already has added/modified files under
-/// `projects/<scope>/rollout_summaries/*.md` in the same diff.
-fn redundant_project_raw_memory_paths(changes: &[WorkspaceChange]) -> BTreeSet<String> {
-    let mut project_scopes_with_rollouts = BTreeSet::new();
-    let mut project_raw_paths = BTreeSet::new();
-    for change in changes {
-        if change.status == ChangeStatus::Deleted {
-            continue;
-        }
-        let parts: Vec<&str> = change.path.split('/').collect();
-        match parts.as_slice() {
-            ["projects", scope, "rollout_summaries", name] if name.ends_with(".md") => {
-                project_scopes_with_rollouts.insert((*scope).to_string());
-            }
-            ["projects", scope, "raw_memories.md"] => {
-                project_raw_paths.insert(((*scope).to_string(), change.path.clone()));
-            }
-            _ => {}
-        }
-    }
-    project_raw_paths
-        .into_iter()
-        .filter(|(scope, _)| project_scopes_with_rollouts.contains(scope))
-        .map(|(_, path)| path)
-        .collect()
 }
 
 /// Computes the workspace diff against the last baseline commit and writes
@@ -623,15 +566,237 @@ fn is_whitelisted_handbook_path(rel_path: &str, status: ChangeStatus) -> Option<
     }
 }
 
+/// Pre-consolidation snapshot of all `memory_summary.md` files in the workspace.
+///
+/// Used for safe Phase 2 rollback that restores only `memory_summary.md` files
+/// (deleting any newly created ones) without clobbering `extensions/ad_hoc/notes/`,
+/// `rollout_summaries/`, or concurrent `delete_rollout` operations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SummarySnapshots {
+    /// Map of workspace-relative path (`global/memory_summary.md` or
+    /// `projects/<scope>/memory_summary.md`) to its exact pre-consolidation bytes.
+    pub files: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl SummarySnapshots {
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// Captures a snapshot of all existing regular `memory_summary.md` files under
+/// `global/` and `projects/<scope>/`.
+pub fn snapshot_summary_files(root: &Path) -> Result<SummarySnapshots, CoreError> {
+    let mut files = BTreeMap::new();
+    for rel_path in discover_summary_relative_paths(root)? {
+        let full_path = root.join(&rel_path);
+        let meta = match fs::symlink_metadata(&full_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(CoreError::io(&full_path, err)),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&full_path).map_err(|e| CoreError::io(&full_path, e))?;
+        files.insert(rel_path, bytes);
+    }
+    Ok(SummarySnapshots { files })
+}
+
+/// Restores all `memory_summary.md` files to `snapshots`, deleting any newly created
+/// `memory_summary.md` files that were absent when the snapshot was taken.
+///
+/// Never touches `rollout_summaries/`, `extensions/` (including `ad_hoc/notes/`),
+/// `.git/`, runtime files, or `delete_rollout` deletions.
+pub fn restore_summary_snapshots(
+    root: &Path,
+    snapshots: &SummarySnapshots,
+) -> Result<(), CoreError> {
+    if let Ok(root_meta) = fs::symlink_metadata(root) {
+        if root_meta.file_type().is_symlink() {
+            return Err(CoreError::InvalidPath(format!(
+                "refusing to restore summary snapshots into symlinked root: {}",
+                root.display()
+            )));
+        }
+        if !root_meta.is_dir() {
+            return Err(CoreError::InvalidPath(format!(
+                "memory workspace root must be a directory: {}",
+                root.display()
+            )));
+        }
+    }
+
+    // Delete any newly created `memory_summary.md` not present in the snapshot.
+    for rel_path in discover_summary_relative_paths(root)? {
+        if snapshots.files.contains_key(&rel_path) {
+            continue;
+        }
+        let full_path = root.join(&rel_path);
+        match fs::symlink_metadata(&full_path) {
+            Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => {
+                match fs::remove_file(&full_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(CoreError::io(&full_path, err)),
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CoreError::io(&full_path, err)),
+        }
+    }
+
+    // Restore every snapshotted `memory_summary.md` back to its exact bytes,
+    // refusing to traverse any symlinked parent directory (`global`, `projects`, `projects/<scope>`).
+    for (rel_path, bytes) in &snapshots.files {
+        validate_summary_snapshot_rel_path(rel_path)?;
+        ensure_non_symlink_parent_dirs(root, rel_path)?;
+        let full_path = root.join(rel_path);
+        if let Ok(meta) = fs::symlink_metadata(&full_path)
+            && meta.file_type().is_symlink()
+        {
+            #[cfg(windows)]
+            if meta.file_type().is_symlink_dir() {
+                fs::remove_dir(&full_path).map_err(|e| CoreError::io(&full_path, e))?;
+            } else {
+                fs::remove_file(&full_path).map_err(|e| CoreError::io(&full_path, e))?;
+            }
+            #[cfg(not(windows))]
+            fs::remove_file(&full_path).map_err(|e| CoreError::io(&full_path, e))?;
+        }
+        fs::write(&full_path, bytes).map_err(|e| CoreError::io(&full_path, e))?;
+    }
+
+    Ok(())
+}
+
+fn ensure_non_symlink_parent_dirs(root: &Path, rel_path: &Path) -> Result<(), CoreError> {
+    let Some(parent_rel) = rel_path.parent() else {
+        return Ok(());
+    };
+    let mut cur = root.to_path_buf();
+    for component in parent_rel.components() {
+        cur.push(component.as_os_str());
+        let mut meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(CoreError::io(&cur, err)),
+        };
+        if meta.is_none() {
+            if let Err(err) = fs::create_dir(&cur)
+                && err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(CoreError::io(&cur, err));
+            }
+            meta = Some(fs::symlink_metadata(&cur).map_err(|e| CoreError::io(&cur, e))?);
+        }
+        let meta = meta.expect("directory metadata checked");
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::InvalidPath(format!(
+                "refusing to restore summary through symlinked directory: {}",
+                cur.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(CoreError::InvalidPath(format!(
+                "expected directory while restoring summary: {}",
+                cur.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn discover_summary_relative_paths(root: &Path) -> Result<Vec<PathBuf>, CoreError> {
+    let mut paths = Vec::new();
+    let global_dir = root.join("global");
+    if let Ok(meta) = fs::symlink_metadata(&global_dir)
+        && meta.is_dir()
+    {
+        let global_summary = global_dir.join("memory_summary.md");
+        if fs::symlink_metadata(&global_summary).is_ok() {
+            paths.push(PathBuf::from("global").join("memory_summary.md"));
+        }
+    }
+
+    let projects_dir = root.join("projects");
+    if let Ok(meta) = fs::symlink_metadata(&projects_dir)
+        && meta.is_dir()
+    {
+        let entries = match fs::read_dir(&projects_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
+            Err(err) => return Err(CoreError::io(&projects_dir, err)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| CoreError::io(&projects_dir, e))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| CoreError::io(entry.path(), e))?;
+            if !file_type.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
+                continue;
+            };
+            if name.starts_with('.') || !is_safe_segment(&name) {
+                continue;
+            }
+            let summary_path = entry.path().join("memory_summary.md");
+            if fs::symlink_metadata(&summary_path).is_ok() {
+                paths.push(PathBuf::from("projects").join(&name).join("memory_summary.md"));
+            }
+        }
+    }
+
+    paths.sort();
+    Ok(paths)
+}
+
+fn validate_summary_snapshot_rel_path(rel_path: &Path) -> Result<(), CoreError> {
+    let parts: Vec<&str> = rel_path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let valid = rel_path.components().count() == parts.len()
+        && match parts.as_slice() {
+            ["global", "memory_summary.md"] => true,
+            ["projects", scope, "memory_summary.md"] => is_safe_segment(scope),
+            _ => false,
+        };
+    if !valid {
+        return Err(CoreError::InvalidPath(format!(
+            "invalid summary snapshot path: {}",
+            rel_path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Strictly validates the consolidated Codex V2 workspace before baseline reset:
 /// 1. Rejects (after removing) any symbolic links inside `root`.
 /// 2. Rejects any changed path outside the Codex V2 `memory_summary.md`, `rollout_summaries/`,
 ///    and `extensions/` whitelist (blocks `skills/`, stray files, and added/modified legacy V1
-///    `MEMORY.md` or `raw_memories.md`; permits V1 files only as `Deleted` cleanup).
-/// 3. For every active scope, validates `memory_summary.md` against `v1`, all 4 headings,
-///    `< 10,000` UTF-8 bytes, and exact token/char budgets (never silently truncates), and
-///    verifies every `rollout_summaries/<file>.md` cited in a changed `memory_summary.md`
-///    exists on disk.
+///    `MEMORY.md` or `raw_memories.md`; permits V1 files only as `Deleted` cleanup, and permits
+///    generic `extensions/<ext>/instructions.md`, `extensions/<ext>/resources/*.md`, and
+///    `extensions/ad_hoc/notes/*.md` for added/modified/deleted).
+/// 3. For every active scope (any scope with `rollout_summaries/*.md` on disk, any workspace
+///    change, or an existing `memory_summary.md`), requires `memory_summary.md` to exist and
+///    pass `v1`, all 4 headings, `< 10,000` UTF-8 bytes, and exact token/char budgets (never
+///    silently truncates).
+/// 4. Unconditionally verifies that every local `rollout_summaries/<file>.md` cited in every
+///    existing `memory_summary.md` exists on disk (even when `memory_summary.md` was not
+///    modified in this run), while ignoring explicit cross-scope references such as
+///    `global/rollout_summaries/<file>.md` inside a project summary.
 pub fn validate_consolidation_workspace_strict(
     root: &Path,
     repo_id: &str,
@@ -647,28 +812,46 @@ pub fn validate_consolidation_workspace_strict(
 
     let diff = compute_workspace_diff(root)?;
     let mut errors = Vec::new();
-    let mut expected_scopes: BTreeSet<String> = BTreeSet::new();
-    expected_scopes.insert("global".to_string());
+    let mut scopes: BTreeSet<String> = BTreeSet::new();
+    scopes.insert("global".to_string());
     if !repo_id.trim().is_empty() {
-        expected_scopes.insert(repo_id.to_string());
+        scopes.insert(repo_id.to_string());
     }
     for s in extra_scopes {
         if !s.trim().is_empty() {
-            expected_scopes.insert(s.to_string());
+            scopes.insert(s.to_string());
         }
     }
-    let mut scopes = expected_scopes;
 
-    let mut scope_has_summary_changes: BTreeSet<String> = BTreeSet::new();
+    // Also discover any existing project scopes on disk that hold a summary or rollout summaries.
+    let projects_dir = root.join("projects");
+    if let Ok(meta) = fs::symlink_metadata(&projects_dir)
+        && meta.is_dir()
+        && let Ok(entries) = fs::read_dir(&projects_dir)
+    {
+        for entry in entries.flatten() {
+            if let Ok(ft) = entry.file_type()
+                && ft.is_dir()
+                && let Some(name) = entry.file_name().to_str()
+                && !name.starts_with('.')
+                && is_safe_segment(name)
+            {
+                let dir = entry.path();
+                if dir.join("memory_summary.md").exists()
+                    || scope_has_rollout_summaries(&dir).unwrap_or(false)
+                {
+                    scopes.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut scopes_with_changes: BTreeSet<String> = BTreeSet::new();
     for change in &diff.changes {
         match is_whitelisted_handbook_path(&change.path, change.status) {
             Some(Some(scope)) => {
                 scopes.insert(scope.clone());
-                if change.status != ChangeStatus::Deleted
-                    && change.path.ends_with("/memory_summary.md")
-                {
-                    scope_has_summary_changes.insert(scope);
-                }
+                scopes_with_changes.insert(scope);
             }
             Some(None) => {}
             None => {
@@ -682,14 +865,15 @@ pub fn validate_consolidation_workspace_strict(
     }
 
     for scope in scopes {
-        let scope_dir = if scope == "global" {
-            root.join("global")
+        let (scope_dir, scope_prefix) = if scope == "global" {
+            (root.join("global"), "global".to_string())
         } else {
-            root.join("projects").join(&scope)
+            (root.join("projects").join(&scope), format!("projects/{scope}"))
         };
         let summary_path = scope_dir.join("memory_summary.md");
-        let has_summary_change = scope_has_summary_changes.contains(&scope);
-        let must_exist = has_summary_change || summary_path.exists();
+        let has_rollouts = scope_has_rollout_summaries(&scope_dir)?;
+        let has_change = scopes_with_changes.contains(&scope);
+        let must_exist = has_rollouts || has_change || summary_path.exists();
         if !must_exist {
             continue;
         }
@@ -705,16 +889,16 @@ pub fn validate_consolidation_workspace_strict(
                 if let Err(err) = validate_memory_summary_strict(&summary, max_tokens, max_chars) {
                     errors.push(format!("{scope}: {err}"));
                 }
-                if has_summary_change {
-                    let cited: BTreeSet<String> =
-                        extract_cited_rollout_filenames(&summary).into_iter().collect();
-                    let summaries_dir = scope_dir.join("rollout_summaries");
-                    for filename in cited {
-                        if !summaries_dir.join(&filename).is_file() {
-                            errors.push(format!(
-                                "{scope}/memory_summary.md cites missing rollout summary: rollout_summaries/{filename}"
-                            ));
-                        }
+                let cited: BTreeSet<String> =
+                    extract_local_cited_rollout_filenames(&summary, &scope_prefix)
+                        .into_iter()
+                        .collect();
+                let summaries_dir = scope_dir.join("rollout_summaries");
+                for filename in cited {
+                    if !summaries_dir.join(&filename).is_file() {
+                        errors.push(format!(
+                            "{scope}/memory_summary.md cites missing rollout summary: rollout_summaries/{filename}"
+                        ));
                     }
                 }
             }
@@ -727,6 +911,30 @@ pub fn validate_consolidation_workspace_strict(
     } else {
         Err(CoreError::Validation(errors.join("; ")))
     }
+}
+
+fn scope_has_rollout_summaries(scope_dir: &Path) -> Result<bool, CoreError> {
+    let summaries_dir = scope_dir.join("rollout_summaries");
+    let entries = match fs::read_dir(&summaries_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CoreError::io(&summaries_dir, err)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| CoreError::io(&summaries_dir, e))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| CoreError::io(entry.path(), e))?;
+        if file_type.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| !name.starts_with('.') && name.ends_with(".md"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns the current `HEAD` commit SHA, or `None` if the repo has no commits yet.
@@ -772,6 +980,13 @@ pub fn remove_memory_symlinks(root: &Path) -> Result<usize, CoreError> {
             let path = entry.path();
             let file_type = entry.file_type().map_err(|e| CoreError::io(&path, e))?;
             if file_type.is_symlink() {
+                #[cfg(windows)]
+                if file_type.is_symlink_dir() {
+                    fs::remove_dir(&path).map_err(|e| CoreError::io(&path, e))?;
+                } else {
+                    fs::remove_file(&path).map_err(|e| CoreError::io(&path, e))?;
+                }
+                #[cfg(not(windows))]
                 fs::remove_file(&path).map_err(|e| CoreError::io(&path, e))?;
                 removed += 1;
             } else if file_type.is_dir() {
@@ -966,37 +1181,6 @@ mod tests {
     }
 
     #[test]
-    fn omits_redundant_project_raw_memories_diff_when_rollout_summaries_present() {
-        let dir = TempDir::new().unwrap();
-        let root = dir.path().join("agy-memory");
-        ensure_git_repo(&root).unwrap();
-
-        fs::create_dir_all(root.join("global")).unwrap();
-        fs::create_dir_all(root.join("projects/demo__12345678/rollout_summaries")).unwrap();
-        fs::write(root.join("global/raw_memories.md"), "GLOBAL_PREF_MARKER\n").unwrap();
-        fs::write(
-            root.join("projects/demo__12345678/raw_memories.md"),
-            "DUPLICATE_PROJECT_RAW_BODY\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("projects/demo__12345678/rollout_summaries/2026-12-23_demo.md"),
-            "CANONICAL_ROLLOUT_SUMMARY\n",
-        )
-        .unwrap();
-
-        let (diff, _) = generate_workspace_diff(&root).unwrap();
-        assert!(
-            diff.changes.iter().any(|c| c.path == "projects/demo__12345678/raw_memories.md"),
-            "raw_memories.md must remain in Status list"
-        );
-        assert!(diff.unified_diff.contains("CANONICAL_ROLLOUT_SUMMARY"));
-        assert!(diff.unified_diff.contains("GLOBAL_PREF_MARKER"));
-        assert!(!diff.unified_diff.contains("DUPLICATE_PROJECT_RAW_BODY"));
-        assert!(diff.unified_diff.contains("omitted redundant unified diff for projects/demo__12345678/raw_memories.md"));
-    }
-
-    #[test]
     fn recovers_from_corrupt_git_dir() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("agy-memory");
@@ -1164,6 +1348,15 @@ mod tests {
                 .is_ok()
         );
 
+        // Deleting whitelisted extension resources and modifying instructions also passes.
+        commit_baseline(&root, "baseline with extensions").unwrap().unwrap();
+        fs::remove_file(root.join("extensions/custom/resources/2026-12-24T00-00-00-r.md")).unwrap();
+        fs::write(root.join("extensions/custom/instructions.md"), "# custom v2\n").unwrap();
+        assert!(
+            validate_consolidation_workspace_strict(&root, "repo__12345678", TokenBudgets::default(), &[])
+                .is_ok()
+        );
+
         fs::write(root.join("extensions/ad_hoc/extra.md"), "nope\n").unwrap();
         fs::create_dir_all(root.join("extensions/custom/notes")).unwrap();
         fs::write(root.join("extensions/custom/notes/bad.md"), "nope\n").unwrap();
@@ -1176,37 +1369,44 @@ mod tests {
     }
 
     #[test]
-    fn validate_enforces_summary_v2_budget_and_cited_rollout_existence() {
+    fn validate_enforces_summary_presence_unconditional_citations_and_cross_scope_refs() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("agy-memory");
         ensure_git_repo(&root).unwrap();
 
-        let valid_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- rollout_summaries/2026-01-01_old.md — old\n";
+        let summary_citing_old = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- rollout_summaries/2026-01-01_old.md — old\n";
         fs::create_dir_all(root.join("global/rollout_summaries")).unwrap();
         fs::create_dir_all(root.join("projects/demo__12345678/rollout_summaries")).unwrap();
-        fs::write(root.join("global/memory_summary.md"), valid_summary).unwrap();
-        fs::write(root.join("projects/demo__12345678/memory_summary.md"), valid_summary).unwrap();
+        fs::write(root.join("global/memory_summary.md"), summary_citing_old).unwrap();
+        fs::write(
+            root.join("projects/demo__12345678/memory_summary.md"),
+            summary_citing_old,
+        )
+        .unwrap();
         commit_baseline(&root, "baseline").unwrap().unwrap();
 
-        // Unchanged global/memory_summary.md citing an old absent file does not break validation.
-        assert!(
-            validate_consolidation_workspace_strict(&root, "demo__12345678", TokenBudgets::default(), &[])
-                .is_ok()
-        );
+        // Even when memory_summary.md was NOT modified (has_summary_change == false),
+        // missing local cited rollout summaries MUST unconditionally fail validation.
+        let dangling_err = validate_consolidation_workspace_strict(
+            &root,
+            "demo__12345678",
+            TokenBudgets::default(),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(dangling_err.contains("global/memory_summary.md cites missing rollout summary: rollout_summaries/2026-01-01_old.md"), "{dangling_err}");
+        assert!(dangling_err.contains("demo__12345678/memory_summary.md cites missing rollout summary: rollout_summaries/2026-01-01_old.md"), "{dangling_err}");
 
-        // Changing memory_summary.md to cite a missing rollout summary fails validation.
-        let bad_cite = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- Test\n\n## What's in Memory\n- rollout_summaries/2026-12-24_missing.md — demo; thread_id=t1\n";
-        fs::write(root.join("projects/demo__12345678/memory_summary.md"), bad_cite).unwrap();
-        let cite_err =
-            validate_consolidation_workspace_strict(&root, "demo__12345678", TokenBudgets::default(), &[])
-                .unwrap_err()
-                .to_string();
-        assert!(cite_err.contains("2026-12-24_missing.md"), "{cite_err}");
-
-        // Adding the cited rollout summary satisfies validation.
+        // Adding the cited rollout summaries makes validation pass.
         fs::write(
-            root.join("projects/demo__12345678/rollout_summaries/2026-12-24_missing.md"),
-            "summary\n",
+            root.join("global/rollout_summaries/2026-01-01_old.md"),
+            "global summary\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("projects/demo__12345678/rollout_summaries/2026-01-01_old.md"),
+            "project summary\n",
         )
         .unwrap();
         assert!(
@@ -1214,11 +1414,45 @@ mod tests {
                 .is_ok()
         );
 
+        // Cross-scope reference `global/rollout_summaries/foo.md` inside a project summary
+        // is NOT mis-validated as a missing local project file.
+        let cross_scope_summary = "v1\n\n## User Profile\nDev\n\n## User preferences\n- Brief\n\n## General Tips\n- See global/rollout_summaries/2026-01-01_old.md\n\n## What's in Memory\n- rollout_summaries/2026-01-01_old.md — ok\n";
+        fs::write(
+            root.join("projects/demo__12345678/memory_summary.md"),
+            cross_scope_summary,
+        )
+        .unwrap();
+        assert!(
+            validate_consolidation_workspace_strict(&root, "demo__12345678", TokenBudgets::default(), &[])
+                .is_ok()
+        );
+
+        // A scope that has rollout_summaries/*.md on disk MUST have memory_summary.md.
+        fs::create_dir_all(root.join("projects/newproj__abcdef01/rollout_summaries")).unwrap();
+        fs::write(
+            root.join("projects/newproj__abcdef01/rollout_summaries/2026-12-25_first.md"),
+            "first rollout\n",
+        )
+        .unwrap();
+        let missing_sum_err = validate_consolidation_workspace_strict(
+            &root,
+            "demo__12345678",
+            TokenBudgets::default(),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing_sum_err.contains("newproj__abcdef01/memory_summary.md is missing"),
+            "{missing_sum_err}"
+        );
+
         // Exceeding summary budget fails validation.
+        fs::remove_dir_all(root.join("projects/newproj__abcdef01")).unwrap();
         let budgets = TokenBudgets::default();
         fs::write(
             root.join("global/memory_summary.md"),
-            format!("{valid_summary}{}", "a".repeat(budgets.global_max_chars + 10)),
+            format!("{summary_citing_old}{}", "a".repeat(budgets.global_max_chars + 10)),
         )
         .unwrap();
         let cap_err =
@@ -1226,6 +1460,116 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(cap_err.contains("global:") && cap_err.contains("exceeds budget"), "{cap_err}");
+    }
+
+    #[test]
+    fn snapshot_and_restore_summary_files_never_clobbers_ad_hoc_notes_or_delete_rollout() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        fs::create_dir_all(root.join("global/rollout_summaries")).unwrap();
+        fs::create_dir_all(root.join("projects/alpha/rollout_summaries")).unwrap();
+        fs::create_dir_all(root.join("projects/beta")).unwrap();
+        fs::create_dir_all(root.join("extensions/ad_hoc/notes")).unwrap();
+
+        fs::write(root.join("global/memory_summary.md"), "v1\n# orig global\n").unwrap();
+        fs::write(root.join("projects/alpha/memory_summary.md"), "v1\n# orig alpha\n").unwrap();
+        fs::write(
+            root.join("projects/alpha/rollout_summaries/2026-12-25_deleted.md"),
+            "to be deleted\n",
+        )
+        .unwrap();
+
+        let snaps = snapshot_summary_files(&root).unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert!(!snaps.is_empty());
+
+        // Simulate failed Phase 2 mutation + concurrent ad-hoc note + delete_rollout.
+        fs::write(root.join("global/memory_summary.md"), "BROKEN").unwrap();
+        fs::remove_file(root.join("projects/alpha/memory_summary.md")).unwrap();
+        fs::write(root.join("projects/beta/memory_summary.md"), "SPURIOUS NEW").unwrap();
+        fs::write(
+            root.join("extensions/ad_hoc/notes/2026-12-25T00-00-00-user-note.md"),
+            "must survive rollback\n",
+        )
+        .unwrap();
+        fs::remove_file(root.join("projects/alpha/rollout_summaries/2026-12-25_deleted.md"))
+            .unwrap();
+
+        restore_summary_snapshots(&root, &snaps).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("global/memory_summary.md")).unwrap(),
+            "v1\n# orig global\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("projects/alpha/memory_summary.md")).unwrap(),
+            "v1\n# orig alpha\n"
+        );
+        assert!(
+            !root.join("projects/beta/memory_summary.md").exists(),
+            "newly created summary absent from snapshot must be removed"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                root.join("extensions/ad_hoc/notes/2026-12-25T00-00-00-user-note.md")
+            )
+            .unwrap(),
+            "must survive rollback\n"
+        );
+        assert!(
+            !root
+                .join("projects/alpha/rollout_summaries/2026-12-25_deleted.md")
+                .exists(),
+            "deleted rollout must remain deleted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_and_restore_reject_symlinked_parent_directories() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("agy-memory");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("memory_summary.md"), "EXTERNAL_SECRET\n").unwrap();
+
+        // Symlinked `global` directory is skipped during snapshot discovery.
+        std::os::unix::fs::symlink(&outside, root.join("global")).unwrap();
+        let skipped = snapshot_summary_files(&root).unwrap();
+        assert!(skipped.is_empty());
+
+        // Restore refuses to write through symlinked `global` or `projects/<scope>`.
+        let mut fake_snaps = SummarySnapshots::default();
+        fake_snaps.files.insert(
+            PathBuf::from("global/memory_summary.md"),
+            b"OVERWRITTEN\n".to_vec(),
+        );
+        let err = restore_summary_snapshots(&root, &fake_snaps).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidPath(_)), "unexpected err: {err}");
+        assert_eq!(
+            fs::read_to_string(outside.join("memory_summary.md")).unwrap(),
+            "EXTERNAL_SECRET\n"
+        );
+
+        // Also check symlinked `projects/<scope>` parent directory.
+        fs::remove_file(root.join("global")).unwrap();
+        fs::create_dir_all(root.join("projects")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("projects/alpha")).unwrap();
+        let mut proj_snaps = SummarySnapshots::default();
+        proj_snaps.files.insert(
+            PathBuf::from("projects/alpha/memory_summary.md"),
+            b"OVERWRITTEN\n".to_vec(),
+        );
+        let proj_err = restore_summary_snapshots(&root, &proj_snaps).unwrap_err();
+        assert!(
+            matches!(proj_err, CoreError::InvalidPath(_)),
+            "unexpected err: {proj_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("memory_summary.md")).unwrap(),
+            "EXTERNAL_SECRET\n"
+        );
     }
 
     #[test]

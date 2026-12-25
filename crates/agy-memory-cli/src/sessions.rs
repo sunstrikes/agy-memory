@@ -112,7 +112,7 @@ pub fn eligible_sessions_all_repos(
 ) -> Vec<CandidateSession> {
     let rows = load_session_rows(ctx);
     let index = load_index(ctx);
-    let mut opts = EligibilityOpts::new(days, ctx.now);
+    let mut opts = EligibilityOpts::for_ctx(ctx, days);
     opts.current_conversation = current_conv.map(str::to_string);
     opts.include_subagents = include_subagents;
     eligible_sessions(ctx, &rows, &index, None, &opts, limit, true)
@@ -132,7 +132,7 @@ pub fn count_backlog_with_rows(
     days: i64,
 ) -> usize {
     let index = load_index(ctx);
-    let mut opts = EligibilityOpts::new(days, ctx.now);
+    let mut opts = EligibilityOpts::for_ctx(ctx, days);
     opts.current_conversation = current.map(str::to_string);
     eligible_sessions(ctx, rows, &index, target_repo, &opts, usize::MAX, false).len()
 }
@@ -184,7 +184,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        ctx.now = DateTime::from_timestamp(mtime + 600, 0).unwrap();
+        ctx.now = DateTime::from_timestamp(mtime + 660, 0).unwrap();
 
         let conn = Connection::open(app.join("conversation_summaries.db")).unwrap();
         conn.execute_batch(&format!(
@@ -208,7 +208,7 @@ mod tests {
 
         // Prepare mode (`infer_from_transcript = true`) keeps snone when targeting repo_a.
         let index = load_index(&ctx);
-        let opts = EligibilityOpts::new(7, ctx.now);
+        let opts = EligibilityOpts::for_ctx(&ctx, 7);
         let prep_a = eligible_sessions(&ctx, &HashMap::new(), &index, Some(&id_a), &opts, 10, true);
         let prep_ids: std::collections::HashSet<_> = prep_a.iter().map(|s| s.file.conversation_id.as_str()).collect();
         assert_eq!(prep_ids, std::collections::HashSet::from(["sa", "snone"]));

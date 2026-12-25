@@ -10,7 +10,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|mcp_.*|engram.*|mem_.*",
+        "matcher": "call_mcp_tool|mcp_.*|engram.*|mem_.*|memory_(list|read|search)",
         "hooks": [
           {
             "type": "command",
@@ -22,7 +22,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "read_file|view_file.*|read_resource|run_command|call_mcp_tool|mcp_agy-fast_fast_(read_slices|batch_search)|mcp_.*engram.*|engram.*|mem_.*",
+        "matcher": "read_file|view_file.*|read_resource|run_command|call_mcp_tool|mcp_agy-fast_fast_(read_slices|batch_search)|mcp_.*engram.*|engram.*|mem_.*|mcp_.*memory_.*|memory_.*",
         "hooks": [
           {
             "type": "command",

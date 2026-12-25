@@ -25,12 +25,19 @@ export interface SummaryHealth {
   exists: boolean;
   chars: number;
   max_chars: number;
+  bytes?: number;
   est_tokens: number;
   max_tokens: number;
   over_budget: boolean;
   valid_v1: boolean;
   injection_count: number;
   last_injected: string | null;
+}
+
+export interface ProjectScopeMapping {
+  engram_project: string;
+  repo_id: string;
+  label: string;
 }
 
 export interface LastConsolidation {
@@ -46,6 +53,7 @@ export interface OverviewData {
   total_exact_recalls: number;
   total_search_hits: number;
   projects: ProjectStat[];
+  project_scopes?: ProjectScopeMapping[];
   types: TypeStat[];
   top_recalled: TopRecalledItem[];
   summaries: SummaryHealth[];
@@ -55,6 +63,8 @@ export interface OverviewData {
   manual_model: string;
   last_consolidation: LastConsolidation | null;
 }
+
+export type OverviewResponse = OverviewData;
 
 export interface OpenDashboardPayload {
   overview: OverviewData;
@@ -126,20 +136,12 @@ export type MemoryMutationAction =
   | 'batch_soft_delete'
   | 'restore'
   | 'hard_delete'
-  | 'create'
-  | 'update'
   | 'forget';
 
 export interface MutateMemoryParams {
   action: MemoryMutationAction;
   ids?: number[];
   force_pinned?: boolean;
-  title?: string;
-  content?: string;
-  mem_type?: string;
-  project?: string;
-  scope?: string;
-  topic_key?: string;
 }
 
 export interface ForgetReport {
@@ -221,6 +223,7 @@ export interface HandbookSummaryDoc {
   content: string;
   chars: number;
   max_chars: number;
+  bytes?: number;
   est_tokens: number;
   max_tokens: number;
   over_budget: boolean;
@@ -290,12 +293,6 @@ export type MutateHandbookParams =
       action: 'delete_rollout';
       rel_path: string;
       also_soft_delete_engram?: boolean;
-    }
-  | {
-      action: 'save_handbook';
-      scope: string;
-      file: 'memory_summary.md';
-      content: string;
     }
   | {
       action: 'add_note';
@@ -407,14 +404,18 @@ export interface Phase2ConfigData {
   reasoning_effort: Phase2ReasoningEffort;
 }
 
+export interface AutoConsolidateConfig {
+  enabled: boolean;
+  model: string;
+  min_sessions: number;
+  max_hours: number;
+  cooldown_minutes: number;
+  min_idle_minutes?: number;
+  max_fail_count?: number;
+}
+
 export interface ConfigData {
-  auto_consolidate: {
-    enabled: boolean;
-    model: string;
-    min_sessions: number;
-    max_hours: number;
-    cooldown_minutes: number;
-  };
+  auto_consolidate: AutoConsolidateConfig;
   manual_consolidate: {
     model: string;
   };
@@ -462,6 +463,8 @@ export const DEFAULT_CONFIG: ConfigData = {
     min_sessions: 5,
     max_hours: 24,
     cooldown_minutes: 60,
+    min_idle_minutes: 10,
+    max_fail_count: 3,
   },
   manual_consolidate: {
     model: 'Gemini Helium (Medium)',

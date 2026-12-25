@@ -12,15 +12,18 @@
 //! (`workspace_uris`, `parent_conversation_id`), opened read-only, with a
 //! fallback heuristic over absolute paths seen in tool-call arguments.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use codex_memory_core::redact::redact_text;
+use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
@@ -28,8 +31,10 @@ use serde_json::Value;
 use crate::repo_id::{find_git_root, resolve_repo};
 use crate::state_db::{SessionRow, parse_utc_timestamp};
 
-/// Sessions modified more recently than this are considered still active.
-pub const MIN_IDLE_SECS: f64 = 120.0;
+/// Sessions modified more recently than this are considered still active (10 min default).
+pub const MIN_IDLE_SECS: f64 = (crate::config::DEFAULT_MIN_IDLE_MINUTES as f64) * 60.0;
+/// Default maximum Phase 1 failure retries before skipping a failed session.
+pub const DEFAULT_MAX_FAIL_COUNT: i64 = crate::config::DEFAULT_MAX_FAIL_COUNT;
 /// Default UTF-8 byte budget for a rendered Phase 1 session transcript
 /// (fits inside one `read_file` 46,080-byte / 800-line window with prompt framing).
 pub const DEFAULT_PHASE1_MAX_CHARS: usize = crate::config::DEFAULT_PHASE1_MAX_CHARS;
@@ -41,14 +46,27 @@ pub const TOOL_OUTPUT_MAX_CHARS: usize = 4_000;
 pub const TOOL_OUTPUT_MAX_LINES: usize = 120;
 /// Max characters for any single rendered evidence row.
 pub const MAX_ROW_CHARS: usize = 6_000;
+/// Max UTF-8 bytes for any single rendered evidence row (matches upstream Codex `MAX_ROW_BYTES`).
+pub const MAX_ROW_BYTES: usize = 10_000;
+/// Max lines for any single rendered evidence row.
+pub const MAX_ROW_LINES: usize = 160;
+/// Max tail bytes read from giant rollout transcripts (matches upstream Codex `MAX_ROLLOUT_BYTES`).
+pub const MAX_ROLLOUT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of transcripts returned by [`discover_sessions`] (newest by mtime).
+pub const THREAD_SCAN_LIMIT: usize = 5_000;
 /// Skip pathological JSONL lines exceeding 1 MiB.
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const USER_MAX_CHARS: usize = 6_000;
 const ASSISTANT_MAX_CHARS: usize = 4_000;
 const TOOL_ERROR_MAX_CHARS: usize = 3_000;
 const CHECKPOINT_MAX_CHARS: usize = 4_000;
-const TOOL_ARG_MAX_CHARS: usize = 160;
+const TOOL_ARG_MAX_CHARS: usize = 200;
+const TOOL_ARG_RICH_MAX_CHARS: usize = 600;
+const TOOL_CALL_MAX_CHARS: usize = 1_500;
 const MAX_TOOLS_PER_STEP: usize = 6;
+const MIN_TRUNCATED_ROW_BYTES: usize = 64;
+const SUMMARY_DB_BUSY_TIMEOUT_MS: u64 = 2_000;
+const SUMMARY_DB_RETRY_DELAYS_MS: &[u64] = &[100, 250];
 const OMITTED_MARKER: &str = "[... response items omitted ...]";
 /// Orchestration/bookkeeping tools that carry no durable signal.
 const NOISE_TOOLS: &[&str] = &[
@@ -75,9 +93,14 @@ pub struct SessionFile {
     pub size: u64,
 }
 
-/// List every conversation with a non-empty `transcript.jsonl`. When the same
-/// conversation exists under several brain dirs the newest copy wins.
+/// List conversations with a non-empty `transcript.jsonl`, bounded to the newest
+/// [`THREAD_SCAN_LIMIT`] sessions by mtime. When the same conversation exists
+/// under several brain dirs the newest copy wins.
 pub fn discover_sessions(brain_dirs: &[PathBuf]) -> Vec<SessionFile> {
+    discover_sessions_limited(brain_dirs, THREAD_SCAN_LIMIT)
+}
+
+fn discover_sessions_limited(brain_dirs: &[PathBuf], limit: usize) -> Vec<SessionFile> {
     let mut by_id: HashMap<String, SessionFile> = HashMap::new();
     for brain in brain_dirs {
         let Ok(entries) = fs::read_dir(brain) else { continue };
@@ -115,6 +138,7 @@ pub fn discover_sessions(brain_dirs: &[PathBuf]) -> Vec<SessionFile> {
     }
     let mut out: Vec<SessionFile> = by_id.into_values().collect();
     out.sort_by(|a, b| b.mtime.total_cmp(&a.mtime).then_with(|| a.conversation_id.cmp(&b.conversation_id)));
+    out.truncate(limit);
     out
 }
 
@@ -143,6 +167,21 @@ pub struct ConversationMeta {
 pub struct ConversationIndex {
     map: HashMap<String, ConversationMeta>,
     by_dir: HashMap<PathBuf, HashMap<String, ConversationMeta>>,
+    /// `<appDataDir>` paths whose existing `conversation_summaries.db` failed to load.
+    failed_dirs: HashSet<PathBuf>,
+    /// True if any existing `conversation_summaries.db` could not be opened or read.
+    load_failed: bool,
+}
+
+fn is_sqlite_busy_or_locked(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<rusqlite::Error>().is_some_and(|sql_err| {
+            matches!(
+                sql_err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            )
+        })
+    })
 }
 
 fn is_fresher_timestamp(existing: Option<&str>, candidate: Option<&str>) -> bool {
@@ -157,8 +196,12 @@ fn is_fresher_timestamp(existing: Option<&str>, candidate: Option<&str>) -> bool
 }
 
 impl ConversationIndex {
-    /// Load every `<appDataDir>/conversation_summaries.db` that exists. Any
-    /// error (missing file, locked, schema drift) degrades to an empty index.
+    /// Load every `<appDataDir>/conversation_summaries.db` that exists.
+    ///
+    /// Missing DB files are ignored, but when an existing DB cannot be opened or
+    /// read (locked, corrupt, permission error), the index records `load_failed = true`
+    /// so [`is_eligible`] fails closed rather than letting active/excluded/subagent
+    /// sessions slip through.
     pub fn load(app_data_dirs: &[PathBuf]) -> ConversationIndex {
         let mut index = ConversationIndex::default();
         let mut seen = HashSet::new();
@@ -168,17 +211,41 @@ impl ConversationIndex {
             }
             let db = dir.join("conversation_summaries.db");
             if db.is_file()
-                && let Err(err) = index.load_db(&db, dir)
+                && let Err(err) = index.load_db_with_retry(&db, dir)
             {
-                eprintln!("agy-memory: skipping {}: {err:#}", db.display());
+                index.load_failed = true;
+                index.failed_dirs.insert(dir.clone());
+                eprintln!(
+                    "agy-memory: failed to read {} (failing closed): {err:#}",
+                    db.display()
+                );
             }
         }
         index
     }
 
+    fn load_db_with_retry(&mut self, db: &Path, source_app_dir: &Path) -> Result<()> {
+        let mut last_err = None;
+        for attempt in 0..=SUMMARY_DB_RETRY_DELAYS_MS.len() {
+            match self.load_db(db, source_app_dir) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let retryable = is_sqlite_busy_or_locked(&err);
+                    last_err = Some(err);
+                    if retryable && let Some(&delay_ms) = SUMMARY_DB_RETRY_DELAYS_MS.get(attempt) {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        Err(last_err.expect("load_db_with_retry loop executed at least once"))
+    }
+
     fn load_db(&mut self, db: &Path, source_app_dir: &Path) -> Result<()> {
         let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-        conn.busy_timeout(Duration::from_millis(250))?;
+        conn.busy_timeout(Duration::from_millis(SUMMARY_DB_BUSY_TIMEOUT_MS))?;
         let mut cols = HashSet::new();
         {
             let mut stmt = conn.prepare("PRAGMA table_info(conversation_summaries)")?;
@@ -229,8 +296,12 @@ impl ConversationIndex {
                 r.get::<_, Option<String>>(9)?,
             ))
         })?;
+        let mut loaded_rows = Vec::new();
+        for row_res in rows {
+            loaded_rows.push(row_res?);
+        }
         let dir_map = self.by_dir.entry(source_app_dir.to_path_buf()).or_default();
-        for row in rows.flatten() {
+        for row in loaded_rows {
             let (Some(id), uris, parent, title, active, killed, battle_id, winning_id, nesting_depth, updated) = row
             else {
                 continue;
@@ -269,6 +340,24 @@ impl ConversationIndex {
             }
         }
         Ok(())
+    }
+
+    /// True when any existing `conversation_summaries.db` failed to load (fail-closed signal).
+    pub fn load_failed(&self) -> bool {
+        self.load_failed
+    }
+
+    /// True when `app_data_dir`'s existing `conversation_summaries.db` failed to load.
+    pub fn is_dir_failed(&self, app_data_dir: &Path) -> bool {
+        self.failed_dirs.contains(app_data_dir)
+    }
+
+    /// Mark the index as failed-to-load (for tests or degraded callers).
+    pub fn mark_load_failed(&mut self, app_data_dir: Option<&Path>) {
+        self.load_failed = true;
+        if let Some(dir) = app_data_dir {
+            self.failed_dirs.insert(dir.to_path_buf());
+        }
     }
 
     pub fn insert(&mut self, id: &str, meta: ConversationMeta) {
@@ -383,15 +472,108 @@ fn percent_decode(s: &str) -> String {
 pub struct EligibilityOpts {
     pub days: i64,
     pub min_idle_secs: f64,
+    pub max_fail_count: i64,
     pub current_conversation: Option<String>,
     pub include_subagents: bool,
     pub now: DateTime<Utc>,
 }
 
-impl EligibilityOpts {
-    pub fn new(days: i64, now: DateTime<Utc>) -> Self {
-        EligibilityOpts { days, min_idle_secs: MIN_IDLE_SECS, current_conversation: None, include_subagents: false, now }
+impl Default for EligibilityOpts {
+    fn default() -> Self {
+        Self {
+            days: 30,
+            min_idle_secs: MIN_IDLE_SECS,
+            max_fail_count: DEFAULT_MAX_FAIL_COUNT,
+            current_conversation: None,
+            include_subagents: false,
+            now: Utc::now(),
+        }
     }
+}
+
+impl EligibilityOpts {
+    /// Construct eligibility options wired to runtime configuration in `ctx`
+    /// (`ctx.min_idle_secs()`, `ctx.max_fail_count()`, and `ctx.current_time()`).
+    pub fn for_ctx(ctx: &crate::config::Ctx, max_age_days: i64) -> Self {
+        Self {
+            days: max_age_days,
+            min_idle_secs: ctx.min_idle_secs(),
+            max_fail_count: ctx.max_fail_count(),
+            current_conversation: None,
+            include_subagents: false,
+            now: ctx.current_time(),
+        }
+    }
+
+    /// Backwards-compatible constructor using the Codex V2 `MIN_IDLE_SECS` (`600s`) default.
+    pub fn new(days: i64, now: DateTime<Utc>) -> Self {
+        EligibilityOpts {
+            days,
+            min_idle_secs: MIN_IDLE_SECS,
+            max_fail_count: DEFAULT_MAX_FAIL_COUNT,
+            current_conversation: None,
+            include_subagents: false,
+            now,
+        }
+    }
+}
+
+fn starts_with_consolidate_command(trimmed_lower: &str) -> bool {
+    if let Some(rest) = trimmed_lower.strip_prefix("/consolidate-memory") {
+        return rest.is_empty() || rest.starts_with(char::is_whitespace);
+    }
+    trimmed_lower.starts_with("# consolidate persistent memory (`/consolidate-memory`)")
+}
+
+fn is_consolidation_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    starts_with_consolidate_command(&low) || low == "consolidate-memory"
+}
+
+fn is_consolidation_user_prompt(cleaned_prompt: &str) -> bool {
+    let low = cleaned_prompt.trim().to_ascii_lowercase();
+    starts_with_consolidate_command(&low)
+        || low.contains("<command-name>/consolidate-memory</command-name>")
+}
+
+/// Detect whether a root session is a `/consolidate-memory` consolidation run
+/// (via DB title or a bounded peek of its first `USER_INPUT` step).
+pub fn is_consolidation_session(path: &Path, title: Option<&str>) -> bool {
+    if title.is_some_and(is_consolidation_title) {
+        return true;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut total_bytes = 0usize;
+    let mut inspected = 0usize;
+    const MAX_INSPECT_LINES: usize = 16;
+    const MAX_INSPECT_BYTES: usize = 64 * 1024;
+    while inspected < MAX_INSPECT_LINES && total_bytes < MAX_INSPECT_BYTES {
+        let Ok(Some(chunk)) = read_bounded_line(&mut reader, MAX_INSPECT_BYTES) else {
+            break;
+        };
+        let BoundedLine::Ok(bytes) = chunk else {
+            inspected += 1;
+            continue;
+        };
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        inspected += 1;
+        let text = String::from_utf8_lossy(&bytes);
+        let Ok(step) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if step.get("type").and_then(Value::as_str) == Some("USER_INPUT") {
+            let content = extract_step_content(&step);
+            let cleaned = clean_user_input(&content);
+            return is_consolidation_user_prompt(&cleaned);
+        }
+    }
+    false
 }
 
 /// Is the session eligible for consolidation (ignoring repo association)?
@@ -402,6 +584,11 @@ pub fn is_eligible(
     opts: &EligibilityOpts,
 ) -> bool {
     if file.size == 0 {
+        return false;
+    }
+    // Fail closed whenever an existing conversation_summaries.db could not be read,
+    // preventing active/excluded/subagent sessions from slipping through.
+    if index.load_failed() || index.is_dir_failed(&file.app_data_dir) {
         return false;
     }
     if opts.current_conversation.as_deref() == Some(file.conversation_id.as_str()) {
@@ -425,20 +612,40 @@ pub fn is_eligible(
     if meta.is_some_and(|m| m.active) {
         return false;
     }
-    match state {
+    let state_eligible = match state {
         None => true,
         Some(row) => {
-            let mtime_advanced = row.last_mtime.is_none_or(|last| file.mtime > last + 0.5);
-            if let Some(retry_str) = row.retry_after.as_deref()
-                && let Some(retry_at) = parse_utc_timestamp(retry_str)
-                && retry_at > opts.now
-                && !mtime_advanced
-            {
+            if row.status.as_deref() == Some("forgotten") {
                 return false;
             }
-            row.consolidated_at.is_none() || mtime_advanced
+            let mtime_advanced = row.last_mtime.is_none_or(|last| file.mtime > last + 0.5);
+            if row.status.as_deref() == Some("failed") {
+                if row.fail_count >= opts.max_fail_count {
+                    return false;
+                }
+                if let Some(retry_str) = row.retry_after.as_deref()
+                    && let Some(retry_at) = parse_utc_timestamp(retry_str)
+                    && retry_at > opts.now
+                {
+                    return false;
+                }
+                true
+            } else {
+                if let Some(retry_str) = row.retry_after.as_deref()
+                    && let Some(retry_at) = parse_utc_timestamp(retry_str)
+                    && retry_at > opts.now
+                    && !mtime_advanced
+                {
+                    return false;
+                }
+                row.consolidated_at.is_none() || mtime_advanced
+            }
         }
+    };
+    if !state_eligible {
+        return false;
     }
+    !is_consolidation_session(&file.transcript_path, meta.and_then(|m| m.title.as_deref()))
 }
 
 /// Repo association using only the index (cheap; used by hooks).
@@ -543,6 +750,8 @@ pub struct TranscriptEntry {
 struct PendingToolCall {
     name: String,
     question_summary: Option<String>,
+    /// True when emitted inside any multi-tool `PLANNER_RESPONSE`.
+    in_parallel_batch: bool,
     /// True when emitted inside a multi-tool `PLANNER_RESPONSE` mixing noise and non-noise tools.
     in_mixed_parallel_batch: bool,
 }
@@ -570,27 +779,111 @@ pub struct ParsedTranscript {
     pub path_hints: Vec<PathBuf>,
 }
 
+enum BoundedLine {
+    Ok(Vec<u8>),
+    Oversized,
+}
+
+/// Read one `\n`-delimited line without ever allocating more than `max_bytes` bytes.
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<Option<BoundedLine>> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    let mut saw_any = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let (chunk, found_nl) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&avail[..pos], true),
+            None => (avail, false),
+        };
+        let consume_len = if found_nl { chunk.len() + 1 } else { chunk.len() };
+        if !oversized {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(consume_len);
+        if found_nl {
+            break;
+        }
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    if oversized {
+        Ok(Some(BoundedLine::Oversized))
+    } else {
+        Ok(Some(BoundedLine::Ok(buf)))
+    }
+}
+
 pub fn parse_transcript(path: &Path) -> Result<ParsedTranscript> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let reader = BufReader::new(file);
+    parse_transcript_with_max_bytes(path, MAX_ROLLOUT_BYTES)
+}
+
+fn parse_transcript_with_max_bytes(path: &Path, max_rollout_bytes: usize) -> Result<ParsedTranscript> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut out = ParsedTranscript::default();
     let mut pending_calls: VecDeque<PendingToolCall> = VecDeque::new();
+    let mut pending_questions: VecDeque<String> = VecDeque::new();
     let mut backfill: HashMap<i64, BackfillTarget> = HashMap::new();
     let mut git_branch_step: Option<i64> = None;
-    for line in reader.split(b'\n') {
-        let Ok(bytes) = line else { break };
-        if bytes.iter().all(u8::is_ascii_whitespace) {
-            continue;
+
+    let mut reader = if max_rollout_bytes > 0 && file_len > max_rollout_bytes as u64 {
+        // Peek first line (bounded) only for session start timestamp, then seek to bounded tail window.
+        {
+            let mut head_reader = BufReader::new(&mut file);
+            if let Ok(Some(BoundedLine::Ok(first_bytes))) = read_bounded_line(&mut head_reader, MAX_LINE_BYTES) {
+                let first_text = String::from_utf8_lossy(&first_bytes);
+                if let Ok(first_step) = serde_json::from_str::<Value>(&first_text)
+                    && let Some(ts) = first_step.get("created_at").and_then(Value::as_str)
+                {
+                    out.first_ts = Some(ts.to_string());
+                }
+            }
         }
-        out.line_count += 1;
-        if bytes.len() > MAX_LINE_BYTES {
-            out.bad_lines += 1;
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        match serde_json::from_str::<Value>(&text) {
-            Ok(step) => parse_step(&step, &mut out, &mut pending_calls, &mut backfill, &mut git_branch_step),
-            Err(_) => out.bad_lines += 1,
+        let tail_start = file_len - max_rollout_bytes as u64;
+        file.seek(SeekFrom::Start(tail_start))
+            .with_context(|| format!("seek tail of {}", path.display()))?;
+        let mut tail_reader = BufReader::new(file);
+        // Discard the partial line at `tail_start` with 0-byte buffer cap so we start on a clean JSONL boundary.
+        let _ = read_bounded_line(&mut tail_reader, 0);
+        tail_reader
+    } else {
+        BufReader::new(file)
+    };
+
+    while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+        match line {
+            BoundedLine::Oversized => {
+                out.line_count += 1;
+                out.bad_lines += 1;
+            }
+            BoundedLine::Ok(bytes) => {
+                if bytes.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                out.line_count += 1;
+                let text = String::from_utf8_lossy(&bytes);
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(step) => parse_step(
+                        &step,
+                        &mut out,
+                        &mut pending_calls,
+                        &mut pending_questions,
+                        &mut backfill,
+                        &mut git_branch_step,
+                    ),
+                    Err(_) => out.bad_lines += 1,
+                }
+            }
         }
     }
     if !backfill.is_empty() {
@@ -623,15 +916,26 @@ fn backfill_from_full(
     targets: &HashMap<i64, BackfillTarget>,
     git_branch_step: &mut Option<i64>,
 ) {
-    let Ok(file) = File::open(full_path) else { return };
-    let reader = BufReader::new(file);
+    let Ok(mut file) = File::open(full_path) else { return };
+    let max_full_scan = (MAX_ROLLOUT_BYTES as u64) * 4;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = if file_len > max_full_scan {
+        if file.seek(SeekFrom::Start(file_len - max_full_scan)).is_err() {
+            return;
+        }
+        let mut r = BufReader::new(file);
+        let _ = read_bounded_line(&mut r, 0);
+        r
+    } else {
+        BufReader::new(file)
+    };
     let mut found: HashMap<i64, String> = HashMap::with_capacity(targets.len());
-    for line in reader.split(b'\n') {
+    while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_LINE_BYTES) {
         if found.len() == targets.len() {
             break;
         }
-        let Ok(bytes) = line else { break };
-        if bytes.iter().all(u8::is_ascii_whitespace) || bytes.len() > MAX_LINE_BYTES {
+        let BoundedLine::Ok(bytes) = line else { continue };
+        if bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
@@ -640,8 +944,9 @@ fn backfill_from_full(
         if !targets.contains_key(&step_index) {
             continue;
         }
-        if let Some(content) = step.get("content").and_then(Value::as_str) {
-            found.insert(step_index, content.to_string());
+        let content = extract_step_content(&step);
+        if !content.is_empty() {
+            found.insert(step_index, content);
         }
     }
     if found.is_empty() {
@@ -656,37 +961,39 @@ fn backfill_from_full(
         if let Some(branch) = extract_git_branch(full_content) {
             set_git_branch(out, git_branch_step, step_index, branch);
         }
-        let (tier, raw) = if target.is_user_input {
+        // ALWAYS redact before clipping so <private> / <agy-memory-context> crossing clip
+        // boundaries are never severed and leaked.
+        let (tier, bounded) = if target.is_user_input {
             let cleaned = clean_user_input(full_content);
             if looks_like_subagent_notification(&cleaned) {
                 if target.was_human {
                     out.user_turns = out.user_turns.saturating_sub(1);
                 }
-                (EvidenceTier::OtherAgent, clip(&cleaned, CHECKPOINT_MAX_CHARS))
+                (EvidenceTier::OtherAgent, sanitize_and_clip(&cleaned, CHECKPOINT_MAX_CHARS))
             } else {
                 if !target.was_human {
                     out.user_turns += 1;
                 }
-                (EvidenceTier::Human, clip(&cleaned, USER_MAX_CHARS))
+                (EvidenceTier::Human, sanitize_and_clip(&cleaned, USER_MAX_CHARS))
             }
         } else {
-            (EvidenceTier::Final, clip(full_content.trim(), ASSISTANT_MAX_CHARS))
+            (EvidenceTier::Final, sanitize_and_clip(full_content, ASSISTANT_MAX_CHARS))
         };
-        let redacted = redact_text(&clip(raw.trim(), MAX_ROW_CHARS)).trim().to_string();
-        if redacted.is_empty() {
+        let text = bound_sanitized_row(&bounded);
+        if text.is_empty() {
             continue;
         }
         if let Some(idx) = target.entry_idx
             && let Some(entry) = out.entries.get_mut(idx)
         {
             entry.tier = tier;
-            entry.text = redacted;
+            entry.text = text;
         } else {
             out.entries.push(TranscriptEntry {
                 step_index,
                 tier,
                 created_at: target.created_at.clone(),
-                text: redacted,
+                text,
             });
             inserted_new = true;
         }
@@ -804,6 +1111,186 @@ pub fn count_lines(path: &Path) -> usize {
     BufReader::new(file).split(b'\n').flatten().filter(|l| !l.iter().all(u8::is_ascii_whitespace)).count()
 }
 
+static DATA_URI_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)data:image/[a-z0-9.+-]+(?:;[^;,\s\x22'\x29\x3e\x5d\x7d]*)*;base64,[A-Za-z0-9+/=_-]+")
+        .expect("valid data:image regex")
+});
+static DATA_URI_AUDIO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)data:audio/[a-z0-9.+-]+(?:;[^;,\s\x22'\x29\x3e\x5d\x7d]*)*;base64,[A-Za-z0-9+/=_-]+")
+        .expect("valid data:audio regex")
+});
+static INLINE_JSON_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)\{[^{}]*"mime_?type"\s*:\s*"image/[^"]+"[^{}]*"data"\s*:\s*"[A-Za-z0-9+/=\s_-]{32,}"[^{}]*\}"#,
+    )
+    .expect("valid inline json image regex")
+});
+static INLINE_JSON_IMAGE_REV_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)\{[^{}]*"data"\s*:\s*"[A-Za-z0-9+/=\s_-]{32,}"[^{}]*"mime_?type"\s*:\s*"image/[^"]+"[^{}]*\}"#,
+    )
+    .expect("valid inline json image rev regex")
+});
+static INLINE_JSON_AUDIO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)\{[^{}]*"mime_?type"\s*:\s*"audio/[^"]+"[^{}]*"data"\s*:\s*"[A-Za-z0-9+/=\s_-]{32,}"[^{}]*\}"#,
+    )
+    .expect("valid inline json audio regex")
+});
+static INLINE_JSON_AUDIO_REV_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)\{[^{}]*"data"\s*:\s*"[A-Za-z0-9+/=\s_-]{32,}"[^{}]*"mime_?type"\s*:\s*"audio/[^"]+"[^{}]*\}"#,
+    )
+    .expect("valid inline json audio rev regex")
+});
+static RAW_BASE64_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:iVBORw0KGgo|/9j/4AAQ|R0lGOD[ld]h)[A-Za-z0-9+/=]{64,}")
+        .expect("valid raw base64 image regex")
+});
+static RAW_BASE64_AUDIO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:T2dnUw|ZkxhQw|SUQz[A-Za-z0-9+/=]{2})[A-Za-z0-9+/=]{64,}")
+        .expect("valid raw base64 audio regex")
+});
+
+fn has_inline_media_hint(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let has_ascii_ci = |needle: &[u8]| {
+        bytes
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    has_ascii_ci(b"data:image/")
+        || has_ascii_ci(b"data:audio/")
+        || has_ascii_ci(b"image/")
+        || has_ascii_ci(b"audio/")
+        || text.contains("iVBORw0KGgo")
+        || text.contains("/9j/4AAQ")
+        || text.contains("R0lGOD")
+        || text.contains("T2dnUw")
+        || text.contains("ZkxhQw")
+        || text.contains("SUQz")
+}
+
+/// Replace inline base64/binary image and audio payloads with `[image omitted]` / `[audio omitted]`.
+pub fn omit_inline_media(text: &str) -> Cow<'_, str> {
+    if text.is_empty() || !has_inline_media_hint(text) {
+        return Cow::Borrowed(text);
+    }
+    let s = DATA_URI_IMAGE_RE.replace_all(text, "[image omitted]");
+    let s = DATA_URI_AUDIO_RE.replace_all(&s, "[audio omitted]");
+    let s = INLINE_JSON_IMAGE_RE.replace_all(&s, "[image omitted]");
+    let s = INLINE_JSON_IMAGE_REV_RE.replace_all(&s, "[image omitted]");
+    let s = INLINE_JSON_AUDIO_RE.replace_all(&s, "[audio omitted]");
+    let s = INLINE_JSON_AUDIO_REV_RE.replace_all(&s, "[audio omitted]");
+    let s = RAW_BASE64_IMAGE_RE.replace_all(&s, "[image omitted]");
+    let s = RAW_BASE64_AUDIO_RE.replace_all(&s, "[audio omitted]");
+    Cow::Owned(s.into_owned())
+}
+
+fn media_placeholder_for_part(part: &Value) -> Option<&'static str> {
+    let obj = part.as_object()?;
+    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+        let low = ty.to_ascii_lowercase();
+        if matches!(low.as_str(), "input_image" | "image" | "image_url" | "output_image") {
+            return Some("[image omitted]");
+        }
+        if matches!(low.as_str(), "input_audio" | "audio" | "output_audio") {
+            return Some("[audio omitted]");
+        }
+    }
+    for key in ["mimeType", "mime_type"] {
+        if let Some(mime) = obj.get(key).and_then(Value::as_str) {
+            let low = mime.to_ascii_lowercase();
+            if low.starts_with("image/") {
+                return Some("[image omitted]");
+            }
+            if low.starts_with("audio/") {
+                return Some("[audio omitted]");
+            }
+        }
+    }
+    if let Some(inline) = obj.get("inlineData").or_else(|| obj.get("inline_data"))
+        && let Some(ph) = media_placeholder_for_part(inline)
+    {
+        return Some(ph);
+    }
+    if obj.contains_key("image_url") || obj.contains_key("imageUrl") {
+        return Some("[image omitted]");
+    }
+    if obj.contains_key("input_audio") || obj.contains_key("audio") {
+        return Some("[audio omitted]");
+    }
+    None
+}
+
+fn extract_step_content(step: &Value) -> String {
+    let mut parts = Vec::new();
+    match step.get("content") {
+        Some(Value::String(s)) => {
+            if !s.is_empty() {
+                parts.push(s.clone());
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(ph) = media_placeholder_for_part(item) {
+                    parts.push(ph.to_string());
+                } else if let Some(s) = item.as_str() {
+                    parts.push(s.to_string());
+                } else if let Some(s) = item.get("text").and_then(Value::as_str) {
+                    parts.push(s.to_string());
+                }
+            }
+        }
+        Some(other @ Value::Object(_)) => {
+            if let Some(ph) = media_placeholder_for_part(other) {
+                parts.push(ph.to_string());
+            } else if let Some(s) = other.get("text").and_then(Value::as_str) {
+                parts.push(s.to_string());
+            }
+        }
+        _ => {}
+    }
+    for media_key in ["attachments", "media", "images"] {
+        if let Some(arr) = step.get(media_key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(ph) = media_placeholder_for_part(item) {
+                    parts.push(ph.to_string());
+                } else if media_key == "images" {
+                    parts.push("[image omitted]".to_string());
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+/// ALWAYS strip media and redact secrets/private blocks BEFORE clipping.
+fn sanitize_and_clip(raw: &str, max_chars: usize) -> String {
+    let media_clean = omit_inline_media(raw);
+    let redacted = redact_text(media_clean.trim());
+    clip(redacted.trim(), max_chars)
+}
+
+/// ALWAYS strip media and redact secrets/private blocks BEFORE line/char clipping.
+fn sanitize_and_clip_tool(raw: &str, max_lines: usize, max_chars: usize) -> String {
+    let media_clean = omit_inline_media(raw);
+    let redacted = redact_text(media_clean.trim());
+    let line_capped = clip_lines(redacted.trim(), max_lines);
+    clip(&line_capped, max_chars)
+}
+
+/// Final per-row bound on already-redacted text (enforcing lines, chars, and UTF-8 bytes).
+fn bound_sanitized_row(redacted_text: &str) -> String {
+    let trimmed = redacted_text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let line_capped = clip_lines(trimmed, MAX_ROW_LINES);
+    let char_capped = clip(&line_capped, MAX_ROW_CHARS);
+    clip_bytes(&char_capped, MAX_ROW_BYTES).trim().to_string()
+}
+
 fn summarize_ask_question(args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
     let raw = args?.get("questions")?;
     let parsed: Value = match raw {
@@ -819,9 +1306,102 @@ fn summarize_ask_question(args: Option<&serde_json::Map<String, Value>>) -> Opti
     (!qs.is_empty()).then(|| qs.join(" | "))
 }
 
-fn looks_like_ask_question_reply(body: &str) -> bool {
-    let trimmed = body.trim_start();
-    trimmed.starts_with("Duration:") && trimmed.contains("\nA1:")
+fn is_dismissed_answer(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "dismissed"
+                | "cancelled"
+                | "canceled"
+                | "skipped"
+                | "none"
+                | "n/a"
+                | "(dismissed)"
+                | "(cancelled)"
+                | "(canceled)"
+                | "(skipped)"
+                | "(no answer)"
+                | "no answer"
+                | "user dismissed"
+                | "user cancelled"
+                | "user canceled"
+        )
+        || low.starts_with("user dismissed")
+        || low.starts_with("user cancelled")
+        || low.starts_with("user canceled")
+}
+
+fn strip_answer_prefix(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('A')?;
+    let colon = rest.find(':')?;
+    if colon == 0 || !rest[..colon].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(rest[colon + 1..].trim())
+}
+
+/// Validate that a `GENERIC` tool output genuinely matches an `ask_question` user-answer shape
+/// (non-empty answer text, not dismissed/error/arbitrary JSON/unrelated tool output).
+fn is_valid_ask_question_reply(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || is_dismissed_answer(trimmed) {
+        return false;
+    }
+    let low_start = trimmed.to_ascii_lowercase();
+    if low_start.starts_with("error:") || low_start.starts_with("failed:") {
+        return false;
+    }
+    // Shape 1: Antigravity ask_question text format (`Duration: ...\nA1: <non-empty answer>`).
+    if trimmed.starts_with("Duration:") {
+        let mut saw_answer_key = false;
+        let mut has_non_empty_answer = false;
+        for line in trimmed.lines().skip(1) {
+            let l = line.trim();
+            if let Some(rest) = strip_answer_prefix(l) {
+                saw_answer_key = true;
+                if !is_dismissed_answer(rest) {
+                    has_non_empty_answer = true;
+                }
+            } else if saw_answer_key && !is_dismissed_answer(l) {
+                has_non_empty_answer = true;
+            }
+        }
+        return saw_answer_key && has_non_empty_answer;
+    }
+    // Shape 2: Codex RequestUserInputResponse JSON (`{"answers": {"q1": {"answers": ["..."]}}}`).
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed)
+            && let Some(Value::Object(answers)) = obj.get("answers")
+        {
+            return answers.values().any(|entry| {
+                entry
+                    .get("answers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .any(|s| !is_dismissed_answer(s))
+                    })
+                    || entry.as_str().is_some_and(|s| !is_dismissed_answer(s))
+            });
+        }
+        return false;
+    }
+    // Shape 3: Direct `A1: <non-empty answer>` format without Duration header.
+    if let Some(first_line) = trimmed.lines().next()
+        && let Some(rest) = strip_answer_prefix(first_line.trim())
+    {
+        if !is_dismissed_answer(rest) {
+            return true;
+        }
+        return trimmed.lines().skip(1).any(|l| {
+            let lt = l.trim();
+            let val = strip_answer_prefix(lt).unwrap_or(lt);
+            !is_dismissed_answer(val)
+        });
+    }
+    false
 }
 
 fn looks_like_subagent_notification(body: &str) -> bool {
@@ -834,6 +1414,7 @@ fn parse_step(
     step: &Value,
     out: &mut ParsedTranscript,
     pending_calls: &mut VecDeque<PendingToolCall>,
+    pending_questions: &mut VecDeque<String>,
     backfill: &mut HashMap<i64, BackfillTarget>,
     git_branch_step: &mut Option<i64>,
 ) {
@@ -846,15 +1427,28 @@ fn parse_step(
         }
         out.last_ts = Some(ts.clone());
     }
-    let content = step.get("content").and_then(Value::as_str).unwrap_or("");
-    if matches!(step_type, "USER_INPUT" | "SYSTEM_MESSAGE" | "GENERIC" | "CHECKPOINT")
-        && let Some(branch) = extract_git_branch(content)
+    let content = extract_step_content(step);
+    // Structured metadata field on the step itself (never untrusted GENERIC tool output).
+    if let Some(branch) = step
+        .get("git_branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|b| is_valid_branch_name(b))
+    {
+        set_git_branch(out, git_branch_step, step_index, branch.to_string());
+    }
+    // Never run extract_git_branch on GENERIC tool outputs (reading docs containing
+    // `git_branch: foo` must not pollute the session's branch) or skipped CHECKPOINTs.
+    if matches!(step_type, "USER_INPUT" | "SYSTEM_MESSAGE")
+        && let Some(branch) = extract_git_branch(&content)
     {
         set_git_branch(out, git_branch_step, step_index, branch);
     }
+    // Belt-and-suspenders: redact BEFORE bounding row length/bytes/lines.
     let push = |out: &mut ParsedTranscript, tier: EvidenceTier, raw: String| -> Option<usize> {
-        let clipped = clip(raw.trim(), MAX_ROW_CHARS);
-        let text = redact_text(&clipped).trim().to_string();
+        let media_clean = omit_inline_media(&raw);
+        let redacted = redact_text(media_clean.trim());
+        let text = bound_sanitized_row(&redacted);
         if !text.is_empty() {
             let idx = out.entries.len();
             out.entries.push(TranscriptEntry { step_index, tier, created_at: created_at.clone(), text });
@@ -866,12 +1460,13 @@ fn parse_step(
     match step_type {
         "USER_INPUT" => {
             pending_calls.clear();
-            let cleaned = clean_user_input(content);
+            pending_questions.clear();
+            let cleaned = clean_user_input(&content);
             let (entry_idx, was_human) = if looks_like_subagent_notification(&cleaned) {
-                (push(out, EvidenceTier::OtherAgent, clip(&cleaned, CHECKPOINT_MAX_CHARS)), false)
+                (push(out, EvidenceTier::OtherAgent, sanitize_and_clip(&cleaned, CHECKPOINT_MAX_CHARS)), false)
             } else {
                 out.user_turns += 1;
-                (push(out, EvidenceTier::Human, clip(&cleaned, USER_MAX_CHARS)), true)
+                (push(out, EvidenceTier::Human, sanitize_and_clip(&cleaned, USER_MAX_CHARS)), true)
             };
             if step_index >= 0 && has_truncated_content(step) {
                 backfill.insert(
@@ -882,9 +1477,10 @@ fn parse_step(
         }
         "PLANNER_RESPONSE" => {
             pending_calls.clear();
+            pending_questions.clear();
             let calls = step.get("tool_calls").and_then(Value::as_array);
             let has_calls = calls.is_some_and(|c| !c.is_empty());
-            let mut text = clip(content.trim(), ASSISTANT_MAX_CHARS);
+            let mut text = sanitize_and_clip(&content, ASSISTANT_MAX_CHARS);
             if let Some(calls) = calls {
                 collect_path_hints(calls, &mut out.path_hints);
                 let has_noise = calls.iter().any(|c| {
@@ -893,7 +1489,8 @@ fn parse_step(
                 let has_non_noise = calls.iter().any(|c| {
                     !NOISE_TOOLS.contains(&c.get("name").and_then(Value::as_str).unwrap_or("tool"))
                 });
-                let in_mixed_parallel_batch = calls.len() > 1 && has_noise && has_non_noise;
+                let in_parallel_batch = calls.len() > 1;
+                let in_mixed_parallel_batch = in_parallel_batch && has_noise && has_non_noise;
                 for call in calls {
                     let name = call.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
                     if name == "run_command"
@@ -907,13 +1504,18 @@ fn parse_step(
                         set_git_branch(out, git_branch_step, step_index, branch);
                     }
                     let question_summary = if name == "ask_question" {
-                        summarize_ask_question(call.get("args").and_then(Value::as_object))
+                        let q = summarize_ask_question(call.get("args").and_then(Value::as_object));
+                        if let Some(ref qs) = q {
+                            pending_questions.push_back(qs.clone());
+                        }
+                        q
                     } else {
                         None
                     };
                     pending_calls.push_back(PendingToolCall {
                         name,
                         question_summary,
+                        in_parallel_batch,
                         in_mixed_parallel_batch,
                     });
                 }
@@ -944,7 +1546,7 @@ fn parse_step(
             let body = if !error.is_empty() {
                 error.to_string()
             } else {
-                tool_output_body(content)
+                tool_output_body(&content)
             };
             let trimmed_body = body.trim();
             if failed {
@@ -952,14 +1554,25 @@ fn parse_step(
                 if let Some(code) = exit_code.filter(|c| *c != 0) {
                     text.push_str(&format!("exit_code={code}: "));
                 }
-                text.push_str(&clip(trimmed_body, TOOL_ERROR_MAX_CHARS));
+                text.push_str(&sanitize_and_clip(trimmed_body, TOOL_ERROR_MAX_CHARS));
                 push(out, EvidenceTier::ToolError, text);
-            } else if pending.as_ref().is_some_and(|p| p.name == "ask_question")
-                || looks_like_ask_question_reply(trimmed_body)
-            {
-                let text = match pending.and_then(|p| p.question_summary) {
-                    Some(q) => format!("Assistant question: {q}\nHuman reply: {}", clip(trimmed_body, USER_MAX_CHARS)),
-                    None => format!("Human reply: {}", clip(trimmed_body, USER_MAX_CHARS)),
+            } else if is_valid_ask_question_reply(trimmed_body) {
+                let question = if pending.as_ref().is_some_and(|p| p.name == "ask_question") {
+                    let q = pending.and_then(|p| p.question_summary);
+                    if q.is_some() {
+                        let _ = pending_questions.pop_front();
+                    }
+                    q
+                } else {
+                    pending_questions.pop_front()
+                };
+                let sanitized_reply = sanitize_and_clip(trimmed_body, USER_MAX_CHARS);
+                let text = match question {
+                    Some(q) => {
+                        let clean_q = sanitize_and_clip(&q, TOOL_ARG_RICH_MAX_CHARS);
+                        format!("Assistant question: {clean_q}\nHuman reply: {sanitized_reply}")
+                    }
+                    None => format!("Human reply: {sanitized_reply}"),
                 };
                 push(out, EvidenceTier::Human, text);
             } else if pending
@@ -967,31 +1580,62 @@ fn parse_step(
                 .is_some_and(|p| matches!(p.name.as_str(), "invoke_subagent" | "send_message"))
                 || looks_like_subagent_notification(trimmed_body)
             {
-                push(out, EvidenceTier::OtherAgent, clip(trimmed_body, TOOL_OUTPUT_MAX_CHARS));
+                push(
+                    out,
+                    EvidenceTier::OtherAgent,
+                    sanitize_and_clip(trimmed_body, TOOL_OUTPUT_MAX_CHARS),
+                );
             } else if let Some(p) = pending
                 .as_ref()
                 .filter(|p| !p.in_mixed_parallel_batch && NOISE_TOOLS.contains(&p.name.as_str()))
             {
                 let _ = p;
             } else if !trimmed_body.is_empty() {
+                // If FIFO popped an `ask_question` whose shape did NOT match a valid answer:
+                // - in a parallel batch, preserve `pending_questions` for the real reply and avoid
+                //   mislabeling an unrelated tool output as `[ask_question]`;
+                // - for a standalone dismissed/empty `ask_question`, consume the pending question
+                //   and keep it at `EvidenceTier::Tool` (never `Human`).
+                let mismatched_ask_q = pending.as_ref().is_some_and(|p| p.name == "ask_question");
+                if mismatched_ask_q && pending.as_ref().is_some_and(|p| !p.in_parallel_batch) {
+                    let _ = pending_questions.pop_front();
+                }
                 let prefix = pending
                     .as_ref()
+                    .filter(|p| !(p.name == "ask_question" && p.in_parallel_batch))
                     .map(|p| format!("[{}] ", p.name))
                     .unwrap_or_default();
-                let line_capped = clip_lines(trimmed_body, TOOL_OUTPUT_MAX_LINES);
-                push(
-                    out,
-                    EvidenceTier::Tool,
-                    format!("{prefix}{}", clip(&line_capped, TOOL_OUTPUT_MAX_CHARS)),
-                );
+                let sanitized = sanitize_and_clip_tool(trimmed_body, TOOL_OUTPUT_MAX_LINES, TOOL_OUTPUT_MAX_CHARS);
+                push(out, EvidenceTier::Tool, format!("{prefix}{sanitized}"));
+            }
+        }
+        "ERROR_MESSAGE" => {
+            let err = step.get("error").and_then(Value::as_str).unwrap_or("").trim();
+            let msg = step.get("message").and_then(Value::as_str).unwrap_or("").trim();
+            let body = if !content.trim().is_empty() {
+                content.trim()
+            } else if !err.is_empty() {
+                err
+            } else {
+                msg
+            };
+            if !body.is_empty() {
+                let sanitized = sanitize_and_clip(body, TOOL_ERROR_MAX_CHARS);
+                push(out, EvidenceTier::ToolError, format!("[error] {sanitized}"));
             }
         }
         "CHECKPOINT" => {
             pending_calls.clear();
-            push(out, EvidenceTier::OtherAgent, clip(content.trim(), CHECKPOINT_MAX_CHARS));
+            pending_questions.clear();
+            // Skip compaction checkpoints (mirrors upstream RolloutItem::Compacted => None);
+            // never label them as EvidenceTier::OtherAgent.
         }
-        "SYSTEM_MESSAGE" if looks_like_subagent_notification(content) => {
-            push(out, EvidenceTier::OtherAgent, clip(content.trim(), CHECKPOINT_MAX_CHARS));
+        "SYSTEM_MESSAGE" if looks_like_subagent_notification(&content) => {
+            push(
+                out,
+                EvidenceTier::OtherAgent,
+                sanitize_and_clip(&content, CHECKPOINT_MAX_CHARS),
+            );
         }
         _ => {}
     }
@@ -1053,6 +1697,110 @@ fn decode_arg(v: &Value) -> String {
     }
 }
 
+fn sanitize_single_line_arg(raw: &str, max_chars: usize) -> String {
+    let media_clean = omit_inline_media(raw);
+    let redacted = redact_text(media_clean.trim());
+    let flat = redacted.trim().replace(['\r', '\n'], " ");
+    clip(&flat, max_chars)
+}
+
+fn summarize_tool_args(args: &serde_json::Map<String, Value>) -> Option<String> {
+    const PRIMARY_KEYS: &[&str] = &[
+        "CommandLine",
+        "command",
+        "Path",
+        "path",
+        "file_path",
+        "AbsolutePath",
+        "TargetFile",
+        "Query",
+        "query",
+        "Url",
+        "url",
+        "SearchPath",
+        "Pattern",
+        "ToolName",
+        "tool_name",
+        "filename",
+    ];
+    const META_KEYS: &[&str] = &[
+        "ServerName",
+        "server_name",
+        "title",
+        "Title",
+        "topic_key",
+        "TopicKey",
+        "topic",
+        "type",
+        "obs_type",
+        "project",
+        "Project",
+        "scope",
+    ];
+    const RICH_KEYS: &[&str] = &[
+        "Target",
+        "Replacement",
+        "ReplacementContent",
+        "CodeContent",
+        "Edits",
+        "edits",
+        "ReplacementChunks",
+        "Content",
+        "content",
+        "note",
+        "Arguments",
+        "arguments",
+    ];
+
+    let mut fields: Vec<String> = Vec::new();
+    let mut used_key: Option<&str> = None;
+
+    for &k in PRIMARY_KEYS {
+        if let Some(v) = args.get(k) {
+            let val = sanitize_single_line_arg(&decode_arg(v), TOOL_ARG_MAX_CHARS);
+            if !val.is_empty() {
+                fields.push(val);
+                used_key = Some(k);
+                break;
+            }
+        }
+    }
+    for &k in META_KEYS {
+        if used_key == Some(k) {
+            continue;
+        }
+        if let Some(v) = args.get(k) {
+            let val = sanitize_single_line_arg(&decode_arg(v), TOOL_ARG_MAX_CHARS);
+            if !val.is_empty() {
+                fields.push(format!("{k}={val}"));
+            }
+        }
+    }
+    for &k in RICH_KEYS {
+        if let Some(v) = args.get(k) {
+            let decoded = decode_arg(v);
+            let val = if let Value::Array(arr) = v {
+                let raw_json = serde_json::to_string(arr).unwrap_or(decoded);
+                format!(
+                    "{} item(s): {}",
+                    arr.len(),
+                    sanitize_single_line_arg(&raw_json, TOOL_ARG_RICH_MAX_CHARS)
+                )
+            } else {
+                sanitize_single_line_arg(&decoded, TOOL_ARG_RICH_MAX_CHARS)
+            };
+            if !val.is_empty() {
+                fields.push(format!("{k}={val}"));
+            }
+        }
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some(clip(&fields.join(", "), TOOL_CALL_MAX_CHARS))
+    }
+}
+
 fn summarize_tool_calls(calls: &[Value]) -> String {
     let mut parts = Vec::new();
     let mut skipped = 0usize;
@@ -1066,14 +1814,8 @@ fn summarize_tool_calls(calls: &[Value]) -> String {
             continue;
         }
         let args = call.get("args").and_then(Value::as_object);
-        let key_arg = args.and_then(|a| {
-            ["CommandLine", "Path", "AbsolutePath", "TargetFile", "Query", "query", "Url", "SearchPath", "Pattern", "ToolName"]
-                .iter()
-                .find_map(|k| a.get(*k))
-                .map(decode_arg)
-        });
-        match key_arg {
-            Some(arg) => parts.push(format!("{name}({})", clip(&arg.replace('\n', " "), TOOL_ARG_MAX_CHARS))),
+        match args.and_then(summarize_tool_args) {
+            Some(arg_summary) => parts.push(format!("{name}({arg_summary})")),
             None => parts.push(name.to_string()),
         }
     }
@@ -1167,6 +1909,48 @@ pub fn render_transcript(parsed: &ParsedTranscript, max_bytes: usize) -> String 
     render_transcript_bounded(parsed, max_bytes, DEFAULT_PHASE1_MAX_LINES)
 }
 
+fn truncate_row_to_budget(text: &str, max_bytes: usize, max_lines: usize) -> Option<String> {
+    if max_lines < 2 || max_bytes <= MIN_TRUNCATED_ROW_BYTES {
+        return None;
+    }
+    let (header, body) = match text.split_once('\n') {
+        Some((h, b)) => (h, b),
+        None => {
+            let trimmed = clip_bytes(text, max_bytes);
+            return (!trimmed.is_empty()).then_some(trimmed);
+        }
+    };
+    let header_plus_nl = header.len() + 1;
+    if max_bytes < header_plus_nl + 16 {
+        return None;
+    }
+    let body_max_lines = max_lines - 1;
+    let body_max_bytes = max_bytes - header_plus_nl;
+    let body_lines_capped = if count_str_lines(body) > body_max_lines {
+        if body_max_lines == 1 {
+            let first = body
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            format!("{first} …[truncated]")
+        } else {
+            clip_lines(body, body_max_lines)
+        }
+    } else {
+        body.to_string()
+    };
+    let body_final = clip_bytes(&body_lines_capped, body_max_bytes);
+    if body_final.trim().is_empty() {
+        return None;
+    }
+    let out = format!("{header}\n{body_final}");
+    if out.len() <= max_bytes && count_str_lines(&out) <= max_lines {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 pub fn render_transcript_bounded(parsed: &ParsedTranscript, max_bytes: usize, max_lines: usize) -> String {
     let rows: Vec<(EvidenceTier, String)> = parsed
         .entries
@@ -1174,7 +1958,9 @@ pub fn render_transcript_bounded(parsed: &ParsedTranscript, max_bytes: usize, ma
         .map(|e| {
             let ts = e.created_at.as_deref().unwrap_or("?");
             let formatted = format!("[{} | {ts}]\n{}", e.tier.label(), e.text);
-            (e.tier, clip(&formatted, MAX_ROW_CHARS))
+            let line_capped = clip_lines(&formatted, MAX_ROW_LINES);
+            let char_capped = clip(&line_capped, MAX_ROW_CHARS);
+            (e.tier, clip_bytes(&char_capped, MAX_ROW_BYTES))
         })
         .collect();
 
@@ -1235,25 +2021,23 @@ pub fn render_transcript_bounded(parsed: &ParsedTranscript, max_bytes: usize, ma
             let (full_bytes, full_lines) = cost(sel_count + 1, sel_bytes + text.len(), sel_lines + row_lines, new_gaps);
             let chosen = if full_bytes <= max_bytes && full_lines <= max_lines {
                 text.clone()
-            } else if tier == EvidenceTier::Tool {
+            } else {
+                // Truncate exceeding rows to fit remaining budget for ALL EvidenceTiers
+                // (mirrors upstream Codex rollout_input.rs:265-296) instead of dropping
+                // high-priority Human/Final/ToolError entries.
                 let (overhead_bytes, overhead_lines) = cost(sel_count + 1, sel_bytes, sel_lines, new_gaps);
                 let avail_bytes = max_bytes.saturating_sub(overhead_bytes);
                 let avail_lines = max_lines.saturating_sub(overhead_lines);
-                if avail_bytes > 64 && avail_lines >= 2 {
-                    let line_trimmed = clip_lines(text, avail_lines);
-                    let trimmed = clip_bytes(&line_trimmed, avail_bytes);
-                    let (t_bytes, t_lines) =
-                        cost(sel_count + 1, sel_bytes + trimmed.len(), sel_lines + count_str_lines(&trimmed), new_gaps);
-                    if t_bytes <= max_bytes && t_lines <= max_lines {
-                        trimmed
-                    } else {
-                        continue;
-                    }
+                let Some(trimmed) = truncate_row_to_budget(text, avail_bytes, avail_lines) else {
+                    continue;
+                };
+                let (t_bytes, t_lines) =
+                    cost(sel_count + 1, sel_bytes + trimmed.len(), sel_lines + count_str_lines(&trimmed), new_gaps);
+                if t_bytes <= max_bytes && t_lines <= max_lines {
+                    trimmed
                 } else {
                     continue;
                 }
-            } else {
-                continue;
             };
             sel_count += 1;
             sel_bytes += chosen.len();
@@ -1313,7 +2097,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let lines = vec![
             serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-23T08:00:00Z",
-                "content":"<USER_REQUEST>\n修复 bug, key sk-proj-abcdefghijklmnopqrstuvwxyz0123456789 <private>my secret</private>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x\n</ADDITIONAL_METADATA>"}),
+                "content":"<USER_REQUEST>\n修复 bug, key sk-proj-abcdefghijklmnopqrstuvwxyz0123456789 <private>my secret</private> <agy-memory-context>old memory</agy-memory-context>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x\n</ADDITIONAL_METADATA>"}),
             serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-23T08:00:01Z",
                 "thinking":"hidden chain of thought","content":"先看代码。",
                 "tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo test\"","Cwd":"\"/work/repo\""}},{"name":"update_focus","args":{"focus":"\"x\""}},{"name":"read_file","args":{"Path":"\"/work/repo/src/lib.rs\""}},{"name":"ask_question","args":{"questions":[{"question":"用哪种策略？"}]}}]}),
@@ -1324,14 +2108,15 @@ mod tests {
             serde_json::json!({"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-23T08:00:05Z","content":"Duration: 5s\nA1: (Recommended) 分层保留"}),
             serde_json::json!({"step_index":6,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"GenerateContent failed","created_at":"2026-12-23T08:00:06Z","content":"x"}),
             serde_json::json!({"step_index":7,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-23T08:00:07Z","content":"noise"}),
-            serde_json::json!({"step_index":8,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-12-23T08:00:08Z","content":"# Resuming\nsummary <agy-memory-context>old memory</agy-memory-context> done"}),
+            serde_json::json!({"step_index":8,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-12-23T08:00:08Z","content":"# Resuming\ncheckpoint body must be skipped"}),
+            serde_json::json!({"step_index":9,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"ERROR","created_at":"2026-12-23T08:00:09Z","content":"upstream rate limit exceeded"}),
         ];
         let path = write_transcript(tmp.path(), "c1", &lines);
         // A corrupt line must not abort parsing.
         fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{not json\n").unwrap();
 
         let parsed = parse_transcript(&path).unwrap();
-        assert_eq!(parsed.line_count, 10);
+        assert_eq!(parsed.line_count, 11);
         assert_eq!(parsed.bad_lines, 1);
         assert_eq!(parsed.user_turns, 1);
         assert_eq!(parsed.first_ts.as_deref(), Some("2026-12-23T08:00:00Z"));
@@ -1346,7 +2131,7 @@ mod tests {
                 EvidenceTier::Tool,
                 EvidenceTier::Human,
                 EvidenceTier::ToolError,
-                EvidenceTier::OtherAgent,
+                EvidenceTier::ToolError, // ERROR_MESSAGE retained; CHECKPOINT skipped
             ]
         );
         let rendered = render_transcript(&parsed, 100_000);
@@ -1354,6 +2139,8 @@ mod tests {
         assert!(!rendered.contains("sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"));
         assert!(!rendered.contains("my secret"));
         assert!(!rendered.contains("old memory"));
+        assert!(!rendered.contains("checkpoint body must be skipped"));
+        assert!(rendered.contains("[error] upstream rate limit exceeded"));
         assert!(!rendered.contains("ADDITIONAL_METADATA"));
         assert!(!rendered.contains("hidden chain of thought"));
         assert!(rendered.contains("run_command(cargo test)"));
@@ -1366,7 +2153,7 @@ mod tests {
         assert!(rendered.contains("GenerateContent failed"));
         assert!(!rendered.contains("noise"));
         assert!(parsed.path_hints.contains(&PathBuf::from("/work/repo")));
-        assert_eq!(count_lines(&path), 10);
+        assert_eq!(count_lines(&path), 11);
     }
 
     #[test]
@@ -1639,7 +2426,7 @@ mod tests {
         let mut opts = EligibilityOpts::new(7, now);
         // Too fresh.
         assert!(!is_eligible(&a, None, &index, &opts));
-        opts.now = now + chrono::Duration::seconds(600);
+        opts.now = now + chrono::Duration::seconds(660);
         assert!(is_eligible(&a, None, &index, &opts));
         // Current conversation is skipped.
         opts.current_conversation = Some("a".into());
@@ -1648,7 +2435,7 @@ mod tests {
         // Outside the window.
         opts.now = now + chrono::Duration::days(8);
         assert!(!is_eligible(&a, None, &index, &opts));
-        opts.now = now + chrono::Duration::seconds(600);
+        opts.now = now + chrono::Duration::seconds(660);
         // Already consolidated at this mtime -> not eligible; newer mtime -> eligible.
         let mut row = SessionRow {
             conversation_id: "a".into(),
@@ -1817,5 +2604,368 @@ mod tests {
         assert_eq!(clean_user_input("<USER_REQUEST>\n do it \n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"), "do it");
         assert_eq!(clean_user_input("plain <ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA> text"), "plain  text");
         assert_eq!(clip("你好世界", 2), "你好 …[truncated]");
+    }
+
+    #[test]
+    fn redact_runs_before_clip_across_clip_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let pad_before = "A".repeat(USER_MAX_CHARS - 20);
+        let secret_private = "TOP_SECRET_PRIVATE_CROSSING_BOUNDARY";
+        let secret_ctx = "STALE_MEMORY_CONTEXT_CROSSING_BOUNDARY";
+        let big_user = format!(
+            "<USER_REQUEST>\n{pad_before}<private>{secret_private}{}</private><agy-memory-context>{secret_ctx}{}</agy-memory-context>\n</USER_REQUEST>",
+            "P".repeat(200),
+            "M".repeat(200),
+        );
+        let big_tool_arg = format!(
+            "{}<private>SECRET_IN_TOOL_ARG{}</private>",
+            "B".repeat(TOOL_ARG_RICH_MAX_CHARS - 10),
+            "Z".repeat(100)
+        );
+        let big_tool_output = format!(
+            "{}\n<private>\nSECRET_LINE_IN_TOOL_OUT\n{}\n</private>\nAFTER_OK",
+            (0..TOOL_OUTPUT_MAX_LINES)
+                .map(|i| format!("line-{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "S".repeat(500),
+        );
+        let lines = vec![
+            serde_json::json!({"step_index":0,"type":"USER_INPUT","content":big_user}),
+            serde_json::json!({"step_index":1,"type":"PLANNER_RESPONSE","content":"",
+                "tool_calls":[{"name":"write_file","args":{"Path":"\"/repo/a.txt\"","Content":serde_json::to_string(&big_tool_arg).unwrap()}}]}),
+            serde_json::json!({"step_index":2,"type":"GENERIC","status":"DONE","content":big_tool_output}),
+        ];
+        let path = write_transcript(tmp.path(), "redact_clip", &lines);
+        let parsed = parse_transcript(&path).unwrap();
+        let rendered = render_transcript(&parsed, 100_000);
+        assert!(!rendered.contains(secret_private), "private block leaked across user clip: {rendered}");
+        assert!(!rendered.contains(secret_ctx), "agy-memory-context leaked across user clip: {rendered}");
+        assert!(!rendered.contains("SECRET_IN_TOOL_ARG"), "private block leaked across tool arg clip: {rendered}");
+        assert!(!rendered.contains("SECRET_LINE_IN_TOOL_OUT"), "private block leaked across tool line clip: {rendered}");
+        assert!(rendered.contains("[REDACTED_PRIVATE]"));
+    }
+
+    #[test]
+    fn render_truncates_all_tiers_and_bounds_row_bytes_and_lines() {
+        // 1) Oversized rows are truncated (not dropped!) for ALL EvidenceTiers.
+        for tier in EvidenceTier::ALL_BY_PRIORITY {
+            let single = ParsedTranscript {
+                entries: vec![TranscriptEntry {
+                    step_index: 0,
+                    tier,
+                    created_at: Some("t0".into()),
+                    text: format!("TIER_HEAD_{tier:?} {} TIER_TAIL", "x".repeat(4_000)),
+                }],
+                ..Default::default()
+            };
+            let out = render_transcript_bounded(&single, 500, 50);
+            assert!(
+                !out.is_empty(),
+                "oversized {tier:?} entry must be truncated, never dropped to empty"
+            );
+            assert!(out.len() <= 500, "{tier:?} bytes={} > 500", out.len());
+            assert!(out.contains(&format!("TIER_HEAD_{tier:?}")), "{tier:?}: {out}");
+        }
+
+        // Combined Human + Final where Final exceeds remaining budget truncates Final instead of dropping it.
+        let parsed = ParsedTranscript {
+            entries: vec![
+                TranscriptEntry {
+                    step_index: 0,
+                    tier: EvidenceTier::Human,
+                    created_at: Some("t0".into()),
+                    text: "HUMAN_SHORT_PROMPT".into(),
+                },
+                TranscriptEntry {
+                    step_index: 1,
+                    tier: EvidenceTier::Final,
+                    created_at: Some("t1".into()),
+                    text: format!("FINAL_HEAD {} FINAL_TAIL", "y".repeat(4_000)),
+                },
+            ],
+            ..Default::default()
+        };
+        let out = render_transcript_bounded(&parsed, 500, 50);
+        assert!(out.len() <= 500, "bytes={} > 500", out.len());
+        assert!(out.contains("HUMAN_SHORT_PROMPT"), "{out}");
+        assert!(out.contains("FINAL_HEAD"), "Final tier should be truncated and kept: {out}");
+
+        // 2) Single huge CJK + multiline row is bounded by MAX_ROW_BYTES and MAX_ROW_LINES.
+        let cjk_multiline = (0..300)
+            .map(|i| format!("第{i}行：{}", "中文内容测试".repeat(20)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed_big = ParsedTranscript {
+            entries: vec![TranscriptEntry {
+                step_index: 0,
+                tier: EvidenceTier::Human,
+                created_at: Some("t0".into()),
+                text: cjk_multiline,
+            }],
+            ..Default::default()
+        };
+        let big_out = render_transcript_bounded(&parsed_big, 50_000, 1_000);
+        assert!(big_out.len() <= MAX_ROW_BYTES, "row bytes={} > {}", big_out.len(), MAX_ROW_BYTES);
+        assert!(
+            count_str_lines(&big_out) <= MAX_ROW_LINES,
+            "row lines={} > {}",
+            count_str_lines(&big_out),
+            MAX_ROW_LINES
+        );
+    }
+
+    #[test]
+    fn eligibility_failed_reextraction_fail_cap_forgotten_tombstone_and_for_ctx() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = crate::config::Ctx::for_home(tmp.path());
+        assert_eq!(MIN_IDLE_SECS, 600.0);
+        let ctx_opts = EligibilityOpts::for_ctx(&ctx, 14);
+        assert_eq!(ctx_opts.min_idle_secs, 600.0);
+        assert_eq!(ctx_opts.max_fail_count, 3);
+        assert_eq!(ctx_opts.days, 14);
+        assert_eq!(EligibilityOpts::default().min_idle_secs, 600.0);
+        assert_eq!(EligibilityOpts::default().max_fail_count, 3);
+
+        let now = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut opts = EligibilityOpts {
+            days: 7,
+            min_idle_secs: 600.0,
+            max_fail_count: 3,
+            current_conversation: None,
+            include_subagents: false,
+            now,
+        };
+        let file = SessionFile {
+            conversation_id: "s1".into(),
+            transcript_path: tmp.path().join("s1.jsonl"),
+            app_data_dir: tmp.path().to_path_buf(),
+            mtime: 1_800_000_000.0 - 700.0,
+            size: 100,
+        };
+        let index = ConversationIndex::default();
+
+        // Idle < 600s is ineligible; >= 600s is eligible.
+        let mut fresh = file.clone();
+        fresh.mtime = 1_800_000_000.0 - 599.0;
+        assert!(!is_eligible(&fresh, None, &index, &opts));
+        assert!(is_eligible(&file, None, &index, &opts));
+
+        // 1) `forgotten` tombstone is NEVER eligible, even if mtime advances.
+        let forgotten = SessionRow {
+            conversation_id: "s1".into(),
+            source_path: None,
+            repo_id: None,
+            last_mtime: Some(file.mtime - 1000.0),
+            last_line_count: Some(1),
+            consolidated_at: None,
+            status: Some("forgotten".into()),
+            run_id: None,
+            fail_count: 0,
+            retry_after: None,
+            last_error: None,
+        };
+        assert!(!is_eligible(&file, Some(&forgotten), &index, &opts));
+
+        // 2) `failed` row with consolidated_at.is_some() AND unchanged mtime IS eligible
+        //    once retry_after has passed and fail_count < max_fail_count.
+        let mut failed = SessionRow {
+            conversation_id: "s1".into(),
+            source_path: None,
+            repo_id: None,
+            last_mtime: Some(file.mtime),
+            last_line_count: Some(10),
+            consolidated_at: Some("2026-01-01T00:00:00Z".into()),
+            status: Some("failed".into()),
+            run_id: None,
+            fail_count: 2,
+            retry_after: Some((now - chrono::Duration::seconds(1)).to_rfc3339()),
+            last_error: Some("timeout".into()),
+        };
+        assert!(is_eligible(&file, Some(&failed), &index, &opts));
+
+        // Future retry_after blocks failed row even if mtime advanced.
+        failed.last_mtime = Some(file.mtime - 50.0);
+        failed.retry_after = Some((now + chrono::Duration::seconds(60)).to_rfc3339());
+        assert!(!is_eligible(&file, Some(&failed), &index, &opts));
+
+        // fail_count >= max_fail_count permanently skips failed row.
+        failed.retry_after = None;
+        failed.fail_count = 3;
+        assert!(!is_eligible(&file, Some(&failed), &index, &opts));
+        opts.max_fail_count = 4;
+        assert!(is_eligible(&file, Some(&failed), &index, &opts));
+    }
+
+    #[test]
+    fn conversation_index_fails_closed_on_corrupt_db_and_excludes_consolidation_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let app = tmp.path().join("app");
+        fs::create_dir_all(&app).unwrap();
+        // Write a corrupt SQLite file at conversation_summaries.db.
+        fs::write(app.join("conversation_summaries.db"), b"not a valid sqlite database").unwrap();
+        let corrupt_idx = ConversationIndex::load(std::slice::from_ref(&app));
+        assert!(corrupt_idx.load_failed());
+        assert!(corrupt_idx.is_dir_failed(&app));
+
+        let now = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let opts = EligibilityOpts {
+            days: 7,
+            min_idle_secs: 600.0,
+            max_fail_count: 3,
+            current_conversation: None,
+            include_subagents: false,
+            now,
+        };
+        let normal_path = write_transcript(
+            &app.join("brain"),
+            "normal",
+            &[serde_json::json!({"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nFix /consolidate-memory test bug\n</USER_REQUEST>"})],
+        );
+        let mk_file = |id: &str, path: PathBuf| SessionFile {
+            conversation_id: id.into(),
+            transcript_path: path,
+            app_data_dir: app.clone(),
+            mtime: 1_800_000_000.0 - 700.0,
+            size: 100,
+        };
+        // Corrupt DB fails closed -> ineligible.
+        assert!(!is_eligible(&mk_file("normal", normal_path.clone()), None, &corrupt_idx, &opts));
+
+        // Healthy index: normal session discussing /consolidate-memory in the middle of prompt stays eligible.
+        let mut healthy = ConversationIndex::default();
+        healthy.insert("normal", ConversationMeta { title: Some("Fix /consolidate-memory test bug".into()), ..Default::default() });
+        assert!(is_eligible(&mk_file("normal", normal_path), None, &healthy, &opts));
+
+        // Root /consolidate-memory session detected by title -> excluded.
+        healthy.insert("by-title", ConversationMeta { title: Some("/consolidate-memory --days 7".into()), ..Default::default() });
+        assert!(!is_eligible(&mk_file("by-title", tmp.path().join("missing.jsonl")), None, &healthy, &opts));
+
+        // Root /consolidate-memory session detected by first user prompt -> excluded.
+        let cmd_path = write_transcript(
+            &app.join("brain"),
+            "by-prompt",
+            &[serde_json::json!({"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\n/consolidate-memory\n</USER_REQUEST>"})],
+        );
+        assert!(!is_eligible(&mk_file("by-prompt", cmd_path), None, &healthy, &opts));
+
+        // Brief exclusive SQLite write lock (< 2000ms busy_timeout) recovers cleanly without failing closed.
+        let lock_app = tmp.path().join("lock_app");
+        fs::create_dir_all(&lock_app).unwrap();
+        let lock_db = lock_app.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&lock_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text,
+                    workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '',
+                    status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false);
+                 INSERT INTO conversation_summaries VALUES ('s-locked', 'Locked OK', '[]', '', 'IDLE', 0);",
+            )
+            .unwrap();
+        }
+        let db_for_thread = lock_db.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let conn = Connection::open(&db_for_thread).unwrap();
+            conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        rx.recv().unwrap();
+        let recovered = ConversationIndex::load(std::slice::from_ref(&lock_app));
+        holder.join().unwrap();
+        assert!(!recovered.load_failed(), "brief SQLite lock should succeed within 2000ms busy_timeout");
+        assert_eq!(recovered.get("s-locked").and_then(|m| m.title.as_deref()), Some("Locked OK"));
+    }
+
+    #[test]
+    fn fidelity_ask_question_guard_tools_git_branch_media_tail_and_scan_limit() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1) ask_question output-shape guard: out-of-order parallel tool + dismissed answer + valid JSON answer.
+        let lines = vec![
+            serde_json::json!({"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nCheck image data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ and audio data:audio/wav;base64,UklGRiQAAABXQVZF\n</USER_REQUEST>"}),
+            serde_json::json!({"step_index":1,"type":"PLANNER_RESPONSE","content":"",
+                "tool_calls":[
+                    {"name":"ask_question","args":{"questions":[{"question":"Proceed?"}]}},
+                    {"name":"edit_file","args":{"Path":"\"/repo/src/a.rs\"","Target":"\"old_fn()\"","Replacement":"\"new_fn()\""}},
+                    {"name":"write_file","args":{"Path":"\"/repo/src/b.rs\"","Content":"\"pub fn created() {}\""}},
+                    {"name":"apply_edits","args":{"path":"\"/repo/src/c.rs\"","edits":[{"line":1,"text":"updated"}]}},
+                    {"name":"mem_save","args":{"title":"\"SQLite Lock Fix\"","topic_key":"\"db/busy-timeout\"","project":"\"demo\"","type":"\"bugfix\"","content":"\"Set busy_timeout to 2000ms\""}}
+                ]}),
+            // Unrelated JSON / code tool output arrives while ask_question is at head of FIFO -> MUST NOT become Human!
+            serde_json::json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"{\"ok\":true,\"files\":[\"a.rs\"]}"}),
+            // Doc output containing `git_branch: polluted-doc-branch` -> MUST NOT set parsed.git_branch!
+            serde_json::json!({"step_index":3,"type":"GENERIC","status":"DONE","content":"git_branch: polluted-doc-branch\nOn branch also-polluted\nGit: branch `nope`"}),
+            // Actual ask_question reply arrives later in parallel batch -> promoted to Human with preserved question!
+            serde_json::json!({"step_index":4,"type":"GENERIC","status":"DONE","content":"{\"answers\":{\"q1\":{\"answers\":[\"Yes, ship it\"]}}}"}),
+            // Standalone dismissed ask_question -> MUST NOT become Human.
+            serde_json::json!({"step_index":5,"type":"PLANNER_RESPONSE","content":"",
+                "tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Extra?"}]}}]}),
+            serde_json::json!({"step_index":6,"type":"GENERIC","status":"DONE","content":"Duration: 1s\nA1: dismissed"}),
+            // Structured content array with input_image & input_audio.
+            serde_json::json!({"step_index":7,"type":"USER_INPUT","content":[
+                {"type":"input_text","text":"See screenshot"},
+                {"type":"input_image","image_url":"data:image/jpeg;base64,/9j/4AAQ"},
+                {"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}
+            ]}),
+        ];
+        let path = write_transcript(tmp.path(), "fid", &lines);
+        let parsed = parse_transcript(&path).unwrap();
+        assert_eq!(parsed.git_branch, None, "GENERIC tool outputs must never pollute git_branch");
+        let rendered = render_transcript(&parsed, 100_000);
+        // Media placeholders present, raw base64 gone.
+        assert!(rendered.contains("[image omitted]"), "{rendered}");
+        assert!(rendered.contains("[audio omitted]"), "{rendered}");
+        assert!(!rendered.contains("iVBORw0KGgoAAAANSUhEUgAAAAE"), "{rendered}");
+        assert!(!rendered.contains("UklGRiQAAABXQVZF"), "{rendered}");
+        // Expanded tool summaries preserved.
+        assert!(rendered.contains("edit_file(/repo/src/a.rs"), "{rendered}");
+        assert!(rendered.contains("Replacement=new_fn()"), "{rendered}");
+        assert!(rendered.contains("write_file(/repo/src/b.rs, Content=pub fn created() {})"), "{rendered}");
+        assert!(rendered.contains("apply_edits(/repo/src/c.rs"), "{rendered}");
+        assert!(rendered.contains("mem_save(title=SQLite Lock Fix, topic_key=db/busy-timeout, type=bugfix, project=demo, content=Set busy_timeout to 2000ms)"), "{rendered}");
+        // Out-of-order JSON tool output stayed Tool, NOT Human, and was NOT mislabeled as [ask_question].
+        let step2 = parsed.entries.iter().find(|e| e.step_index == 2).unwrap();
+        assert_eq!(step2.tier, EvidenceTier::Tool);
+        assert!(!step2.text.starts_with("[ask_question]"), "unrelated parallel output mislabeled: {}", step2.text);
+        // Real ask_question reply became Human with preserved question.
+        let step4 = parsed.entries.iter().find(|e| e.step_index == 4).unwrap();
+        assert_eq!(step4.tier, EvidenceTier::Human);
+        assert!(step4.text.contains("Assistant question: Proceed?"));
+        assert!(step4.text.contains("Yes, ship it"));
+        // Dismissed ask_question stayed Tool, NOT Human.
+        let step6 = parsed.entries.iter().find(|e| e.step_index == 6).unwrap();
+        assert_eq!(step6.tier, EvidenceTier::Tool);
+
+        // 2) Reverse/tail bounded scan reads only the newest tail window when file > max_rollout_bytes.
+        let mut big_lines = Vec::new();
+        for i in 0..40 {
+            big_lines.push(serde_json::json!({
+                "step_index": i,
+                "type": "USER_INPUT",
+                "created_at": format!("2026-12-23T08:{i:02}:00Z"),
+                "content": format!("TURN_{i:02}_{}", "x".repeat(120)),
+            }));
+        }
+        let big_path = write_transcript(tmp.path(), "tail_scan", &big_lines);
+        let tail_parsed = parse_transcript_with_max_bytes(&big_path, 1_500).unwrap();
+        assert_eq!(tail_parsed.first_ts.as_deref(), Some("2026-12-23T08:00:00Z"));
+        assert!(tail_parsed.entries.iter().any(|e| e.text.contains("TURN_39_")));
+        assert!(!tail_parsed.entries.iter().any(|e| e.text.contains("TURN_00_")));
+        assert_eq!(tail_parsed.bad_lines, 0, "partial head line at seek boundary must be discarded cleanly");
+
+        // 3) discover_sessions_limited enforces THREAD_SCAN_LIMIT (keeping newest by mtime).
+        assert_eq!(THREAD_SCAN_LIMIT, 5_000);
+        let brain = tmp.path().join("cap_brain");
+        for i in 0..5 {
+            write_transcript(&brain, &format!("s{i}"), &[serde_json::json!({"type":"USER_INPUT","content":"hi"})]);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let top2 = discover_sessions_limited(&[brain], 2);
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].conversation_id, "s4");
+        assert_eq!(top2[1].conversation_id, "s3");
     }
 }

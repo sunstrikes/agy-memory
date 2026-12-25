@@ -142,7 +142,8 @@ pub fn select_phase2_memories(
 ///
 /// Cited records (whose `thread_id` is in `cited_thread_ids`) use `policy.cited_max_unused_days`
 /// (when `Some`) for their inactivity cutoff. Sort order before `max_selected` cap:
-/// `pinned DESC -> cited DESC -> usage_count DESC -> effective_activity DESC -> source_updated_at DESC -> thread_id ASC`.
+/// `pinned DESC -> usage_count DESC -> effective_activity DESC -> cited DESC -> source_updated_at DESC -> thread_id ASC`
+/// so old handbook-cited entries extend retention without ever black-holing fresh sessions.
 pub fn select_phase2_memories_with_citations(
     records: &[Stage1Record],
     cited_thread_ids: &HashSet<String>,
@@ -174,9 +175,9 @@ pub fn select_phase2_memories_with_citations(
     eligible.sort_by(|(a_cited, a), (b_cited, b)| {
         b.pinned
             .cmp(&a.pinned)
-            .then_with(|| b_cited.cmp(a_cited))
             .then_with(|| b.usage_count.cmp(&a.usage_count))
             .then_with(|| effective_activity_at(b).cmp(&effective_activity_at(a)))
+            .then_with(|| b_cited.cmp(a_cited))
             .then_with(|| b.source_updated_at.cmp(&a.source_updated_at))
             .then_with(|| a.thread_id.cmp(&b.thread_id))
     });
@@ -216,6 +217,7 @@ mod tests {
         let generated_at = now - Duration::days(generated_days_ago);
         Stage1Record {
             thread_id: id.to_string(),
+            first_seen_at: None,
             source_updated_at: generated_at,
             generated_at,
             raw_memory: format!("raw {id}"),
@@ -337,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn cited_records_extend_retention_and_sort_after_pinned_before_usage() {
+    fn cited_records_extend_retention_without_outranking_hotter_or_newer_sessions() {
         let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
         let mut pinned_old = make_record("pinned", 500, 0, None, now);
         pinned_old.pinned = true;
@@ -346,9 +348,15 @@ mod tests {
             make_record("cited-80d", 80, 0, None, now),
             make_record("cited-95d", 95, 0, None, now),
             make_record("uncited-hot", 1, 50, Some(1), now),
+            make_record("cited-tie", 5, 0, None, now),
+            make_record("uncited-tie", 5, 0, None, now),
             make_record("uncited-40d", 40, 0, None, now),
         ];
-        let cited = HashSet::from(["cited-80d".to_string(), "cited-95d".to_string()]);
+        let cited = HashSet::from([
+            "cited-80d".to_string(),
+            "cited-95d".to_string(),
+            "cited-tie".to_string(),
+        ]);
 
         let res = select_phase2_memories_with_citations(
             &records,
@@ -357,7 +365,11 @@ mod tests {
             CitedSelectionPolicy::default(),
         );
         let selected_ids: Vec<&str> = res.selected.iter().map(|r| r.thread_id.as_str()).collect();
-        assert_eq!(selected_ids, vec!["pinned", "cited-80d", "uncited-hot"]);
+        // Order: pinned -> usage_count -> effective_activity -> cited -> source_updated_at -> thread_id
+        assert_eq!(
+            selected_ids,
+            vec!["pinned", "uncited-hot", "cited-tie", "uncited-tie", "cited-80d"]
+        );
         let mut pruned_ids = res.inactive_pruned_thread_ids();
         pruned_ids.sort_unstable();
         assert_eq!(pruned_ids, vec!["cited-95d", "uncited-40d"]);
@@ -370,6 +382,32 @@ mod tests {
             CitedSelectionPolicy::for_global(),
         );
         assert!(global_res.selected.iter().any(|r| r.thread_id == "cited-95d"));
+    }
+
+    #[test]
+    fn sixty_four_old_cited_entries_never_black_hole_brand_new_session() {
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let mut records = Vec::with_capacity(DEFAULT_MAX_SELECTED + 1);
+        let mut cited = HashSet::new();
+        for i in 0..DEFAULT_MAX_SELECTED {
+            let id = format!("old-cited-{i:02}");
+            cited.insert(id.clone());
+            // 40..=80 days old, usage_count = 0, eligible only because cited (90d window).
+            records.push(make_record(&id, 40 + (i as i64 % 40), 0, None, now));
+        }
+        records.push(make_record("brand-new-session", 0, 0, None, now));
+
+        let res = select_phase2_memories_with_citations(
+            &records,
+            &cited,
+            now,
+            CitedSelectionPolicy::default(),
+        );
+        assert_eq!(res.selected.len(), DEFAULT_MAX_SELECTED);
+        assert_eq!(res.selected[0].thread_id, "brand-new-session");
+        assert_eq!(res.pruned.len(), 1);
+        assert_eq!(res.pruned[0].reason, PruneReason::ExceededCapacity);
+        assert!(res.pruned[0].record.thread_id.starts_with("old-cited-"));
     }
 
     #[test]

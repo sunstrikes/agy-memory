@@ -28,6 +28,77 @@ const MAX_CONTENT_BYTES: usize = 100 * 1024;
 const ENGRAM_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUERY_IDS: usize = 1_000;
 
+/// SQL expression normalizing RFC3339 (`T...Z` / `+00:00`) and SQLite
+/// (`YYYY-MM-DD HH:MM:SS`) timestamps into one lexicographically comparable form.
+const SQL_NORM_UPDATED_AT: &str =
+    "COALESCE(TRIM(replace(replace(replace(updated_at, 'T', ' '), 'Z', ''), '+00:00', '')), '')";
+
+/// Normalize an Engram timestamp (`RFC3339` or SQLite UTC) to match [`SQL_NORM_UPDATED_AT`].
+pub fn normalize_timestamp(ts: &str) -> String {
+    ts.trim()
+        .replace('T', " ")
+        .replace('Z', "")
+        .replace("+00:00", "")
+}
+
+fn composite_key_parts(ts: Option<&str>, id: Option<i64>) -> (String, i64) {
+    let norm = ts.map(normalize_timestamp).unwrap_or_default();
+    (norm, id.unwrap_or(i64::MIN))
+}
+
+/// Derive the composite `(normalized_updated_at, id)` cursor watermark strictly from
+/// the provided observations (callers pass only the actually-ingested subset).
+pub fn watermark_for_observations(obs: &[EngramObservation]) -> EngramWatermark {
+    let mut best: Option<(String, i64)> = None;
+    for o in obs {
+        let key = (
+            o.updated_at.as_deref().map(normalize_timestamp).unwrap_or_default(),
+            o.id,
+        );
+        if best.as_ref().is_none_or(|cur| key > *cur) {
+            best = Some(key);
+        }
+    }
+    match best {
+        Some((norm_ts, id)) => EngramWatermark {
+            max_id: Some(id),
+            max_updated_at: (!norm_ts.is_empty()).then_some(norm_ts),
+        },
+        None => EngramWatermark::default(),
+    }
+}
+
+/// Advance `prev` monotonically using the composite `(normalized_updated_at, id)` cursor
+/// of `obs`, returning `prev` unchanged when `obs` is empty.
+pub fn advance_watermark(prev: &EngramWatermark, obs: &[EngramObservation]) -> EngramWatermark {
+    if obs.is_empty() {
+        return prev.clone();
+    }
+    let candidate = watermark_for_observations(obs);
+    let prev_key = composite_key_parts(prev.max_updated_at.as_deref(), prev.max_id);
+    let cand_key = composite_key_parts(candidate.max_updated_at.as_deref(), candidate.max_id);
+    if cand_key >= prev_key {
+        candidate
+    } else {
+        EngramWatermark {
+            max_id: prev.max_id,
+            max_updated_at: prev
+                .max_updated_at
+                .as_deref()
+                .map(normalize_timestamp)
+                .filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+enum ScopeFilter<'a> {
+    ProjectsAndGlobal(&'a [String]),
+    ProjectOnly(&'a [String]),
+    GlobalOnly,
+    AnyProject,
+    Any,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EngramObservation {
     pub id: i64,
@@ -97,7 +168,9 @@ impl EngramReader {
             filters.push("deleted_at IS NULL".to_string());
         }
         if self.cols.contains("topic_key") {
-            filters.push(format!("(topic_key IS NULL OR topic_key NOT LIKE '{CONSOLIDATED_TOPIC_PREFIX}%')"));
+            filters.push(format!(
+                "(topic_key IS NULL OR LOWER(topic_key) NOT LIKE '{CONSOLIDATED_TOPIC_PREFIX}%')"
+            ));
         }
         if self.cols.contains("superseded_by_sync_id") {
             filters.push("(superseded_by_sync_id IS NULL OR superseded_by_sync_id = '')".to_string());
@@ -108,80 +181,178 @@ impl EngramReader {
         filters
     }
 
-    /// Scope filter: the repo's project names (see `RepoInfo::engram_aliases`)
-    /// plus cross-project observations when `include_global` is true.
-    fn scope_filter(&self, projects: &[String], include_global: bool, params: &mut Vec<String>) -> Option<String> {
+    fn global_only_clause(&self) -> Option<String> {
         let mut ors = Vec::new();
         if self.cols.contains("project") {
-            let placeholders: Vec<String> = projects
-                .iter()
-                .map(|a| {
-                    params.push(a.to_lowercase());
-                    format!("?{}", params.len())
-                })
-                .collect();
-            if !placeholders.is_empty() {
-                ors.push(format!("LOWER(project) IN ({})", placeholders.join(", ")));
+            ors.push("(project IS NULL OR TRIM(project) = '' OR LOWER(TRIM(project)) = 'global')".to_string());
+        }
+        if self.cols.contains("scope") {
+            ors.push("LOWER(TRIM(scope)) IN ('personal', 'global', 'user')".to_string());
+        }
+        (!ors.is_empty()).then(|| format!("({})", ors.join(" OR ")))
+    }
+
+    fn project_only_clause(&self, projects: &[String], params: &mut Vec<SqlValue>) -> String {
+        if !self.cols.contains("project") {
+            return "1 = 0".to_string();
+        }
+        let placeholders: Vec<String> = projects
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("global"))
+            .map(|a| {
+                params.push(SqlValue::Text(a.to_lowercase()));
+                format!("?{}", params.len())
+            })
+            .collect();
+        if placeholders.is_empty() {
+            return "1 = 0".to_string();
+        }
+        let mut parts = vec![format!("LOWER(TRIM(project)) IN ({})", placeholders.join(", "))];
+        if self.cols.contains("scope") {
+            parts.push(
+                "(scope IS NULL OR TRIM(scope) = '' OR LOWER(TRIM(scope)) NOT IN ('personal', 'global', 'user'))"
+                    .to_string(),
+            );
+        }
+        format!("({})", parts.join(" AND "))
+    }
+
+    /// Scope filter supporting project-only, global/personal-only, combined, or any scope.
+    fn scope_clause(&self, scope: ScopeFilter<'_>, params: &mut Vec<SqlValue>) -> Option<String> {
+        match scope {
+            ScopeFilter::Any => None,
+            ScopeFilter::GlobalOnly => self.global_only_clause(),
+            ScopeFilter::AnyProject => {
+                if !self.cols.contains("project") {
+                    return Some("1 = 0".to_string());
+                }
+                let mut parts = vec![
+                    "project IS NOT NULL AND TRIM(project) != '' AND LOWER(TRIM(project)) != 'global'".to_string(),
+                ];
+                if self.cols.contains("scope") {
+                    parts.push(
+                        "(scope IS NULL OR TRIM(scope) = '' OR LOWER(TRIM(scope)) NOT IN ('personal', 'global', 'user'))"
+                            .to_string(),
+                    );
+                }
+                Some(format!("({})", parts.join(" AND ")))
             }
-            if include_global {
-                ors.push("project IS NULL OR project = '' OR LOWER(project) = 'global'".to_string());
+            ScopeFilter::ProjectOnly(projects) => Some(self.project_only_clause(projects, params)),
+            ScopeFilter::ProjectsAndGlobal(projects) => {
+                let mut ors = Vec::new();
+                if self.cols.contains("project") {
+                    let placeholders: Vec<String> = projects
+                        .iter()
+                        .map(|a| a.trim())
+                        .filter(|a| !a.is_empty())
+                        .map(|a| {
+                            params.push(SqlValue::Text(a.to_lowercase()));
+                            format!("?{}", params.len())
+                        })
+                        .collect();
+                    if !placeholders.is_empty() {
+                        ors.push(format!("LOWER(TRIM(project)) IN ({})", placeholders.join(", ")));
+                    }
+                }
+                if let Some(g) = self.global_only_clause() {
+                    ors.push(g);
+                }
+                (!ors.is_empty()).then(|| format!("({})", ors.join(" OR ")))
             }
         }
-        if include_global && self.cols.contains("scope") {
-            ors.push("LOWER(scope) IN ('personal', 'global', 'user')".to_string());
-        }
-        if !ors.is_empty() {
-            Some(format!("({})", ors.join(" OR ")))
-        } else if !include_global {
-            Some("1 = 0".to_string())
-        } else {
-            None
+    }
+
+    /// Append strict composite `(normalized_updated_at, id)` cursor filter for `prev`.
+    fn append_cursor_filter(&self, prev: &EngramWatermark, filters: &mut Vec<String>, params: &mut Vec<SqlValue>) {
+        if self.cols.contains("updated_at") {
+            let wm_ts = prev
+                .max_updated_at
+                .as_deref()
+                .map(normalize_timestamp)
+                .filter(|s| !s.is_empty());
+            match (wm_ts, prev.max_id) {
+                (Some(ts), Some(id)) => {
+                    params.push(SqlValue::Text(ts));
+                    let ts_idx = params.len();
+                    params.push(SqlValue::Integer(id));
+                    let id_idx = params.len();
+                    filters.push(format!(
+                        "({SQL_NORM_UPDATED_AT} > ?{ts_idx} OR ({SQL_NORM_UPDATED_AT} = ?{ts_idx} AND id > ?{id_idx}))"
+                    ));
+                }
+                (Some(ts), None) => {
+                    params.push(SqlValue::Text(ts));
+                    let ts_idx = params.len();
+                    filters.push(format!("{SQL_NORM_UPDATED_AT} > ?{ts_idx}"));
+                }
+                (None, Some(id)) => {
+                    params.push(SqlValue::Integer(id));
+                    let id_idx = params.len();
+                    filters.push(format!(
+                        "({SQL_NORM_UPDATED_AT} > '' OR ({SQL_NORM_UPDATED_AT} = '' AND id > ?{id_idx}))"
+                    ));
+                }
+                (None, None) => {}
+            }
+        } else if let Some(id) = prev.max_id {
+            params.push(SqlValue::Integer(id));
+            let id_idx = params.len();
+            filters.push(format!("id > ?{id_idx}"));
         }
     }
 
     pub fn watermark(&self) -> Result<EngramWatermark> {
-        let updated = if self.cols.contains("updated_at") { "MAX(updated_at)" } else { "NULL" };
-        let (max_id, max_updated_at) = self.conn.query_row(
-            &format!("SELECT MAX(id), {updated} FROM observations"),
-            [],
-            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?)),
-        )?;
-        Ok(EngramWatermark { max_id, max_updated_at })
+        if self.cols.contains("updated_at") {
+            let sql = format!(
+                "SELECT id, {SQL_NORM_UPDATED_AT} AS norm_ts FROM observations ORDER BY norm_ts DESC, id DESC LIMIT 1"
+            );
+            match self.conn.query_row(&sql, [], |r| {
+                let id: i64 = r.get(0)?;
+                let norm_ts: String = r.get(1)?;
+                Ok(EngramWatermark {
+                    max_id: Some(id),
+                    max_updated_at: (!norm_ts.is_empty()).then_some(norm_ts),
+                })
+            }) {
+                Ok(wm) => Ok(wm),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(EngramWatermark::default()),
+                Err(err) => Err(err.into()),
+            }
+        } else {
+            let max_id = self
+                .conn
+                .query_row("SELECT MAX(id) FROM observations", [], |r| r.get::<_, Option<i64>>(0))?;
+            Ok(EngramWatermark { max_id, max_updated_at: None })
+        }
     }
 
-    /// Oldest-first paginated fetch (`ORDER BY id ASC LIMIT (limit + 1)`) so
-    /// more than `limit` pending observations never skip older rows.
-    ///
-    /// `batch_watermark` is derived strictly from `prev` merged with the
-    /// fetched rows (never from the whole table), preserving `prev` if empty.
-    pub fn fetch_since_batch(
+    fn fetch_scoped_since_batch(
         &self,
         prev: &EngramWatermark,
-        aliases: &[String],
-        include_global: bool,
+        scope: ScopeFilter<'_>,
         limit: usize,
     ) -> Result<EngramFetchBatch> {
         let eff_limit = limit.max(1);
         let query_limit = eff_limit.saturating_add(1);
-        let mut params: Vec<String> = Vec::new();
+        let mut params: Vec<SqlValue> = Vec::new();
         let mut filters = self.base_filters();
-        if let Some(scope) = self.scope_filter(aliases, include_global, &mut params) {
-            filters.push(scope);
+        if let Some(scope_sql) = self.scope_clause(scope, &mut params) {
+            filters.push(scope_sql);
         }
-        let mut since_ors = Vec::new();
-        if let Some(id) = prev.max_id {
-            since_ors.push(format!("id > {id}"));
-        }
-        if let (Some(ts), true) = (&prev.max_updated_at, self.cols.contains("updated_at")) {
-            params.push(ts.clone());
-            since_ors.push(format!("updated_at > ?{}", params.len()));
-        }
-        if !since_ors.is_empty() {
-            filters.push(format!("({})", since_ors.join(" OR ")));
-        }
-        let where_clause = if filters.is_empty() { String::new() } else { format!("WHERE {}", filters.join(" AND ")) };
+        self.append_cursor_filter(prev, &mut filters, &mut params);
+        let where_clause = if filters.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", filters.join(" AND "))
+        };
+        let order_by = if self.cols.contains("updated_at") {
+            format!("ORDER BY {SQL_NORM_UPDATED_AT} ASC, id ASC")
+        } else {
+            "ORDER BY id ASC".to_string()
+        };
         let sql = format!(
-            "SELECT id, {}, {}, content, {}, {}, {}, {}, {} FROM observations {where_clause} ORDER BY id ASC LIMIT {query_limit}",
+            "SELECT id, {}, {}, content, {}, {}, {}, {}, {} FROM observations {where_clause} {order_by} LIMIT {query_limit}",
             self.col("type"),
             self.col("title"),
             self.col("project"),
@@ -207,27 +378,146 @@ impl EngramReader {
         let mut observations = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         let has_more = observations.len() > eff_limit;
         observations.truncate(eff_limit);
-        let batch_watermark = if observations.is_empty() {
-            prev.clone()
-        } else {
-            let max_id = prev
-                .max_id
-                .into_iter()
-                .chain(observations.iter().map(|o| o.id))
-                .max();
-            let max_updated_at = prev
-                .max_updated_at
-                .iter()
-                .chain(observations.iter().filter_map(|o| o.updated_at.as_ref()))
-                .max()
-                .cloned();
-            EngramWatermark { max_id, max_updated_at }
-        };
+        let batch_watermark = advance_watermark(prev, &observations);
         Ok(EngramFetchBatch { observations, batch_watermark, has_more })
     }
 
+    /// Composite `(normalized_updated_at ASC, id ASC)` paginated fetch so older
+    /// rows updated recently never skip unseen higher-ID rows.
+    ///
+    /// `batch_watermark` is derived strictly from `prev` advanced through the
+    /// fetched rows (never from the whole table), preserving `prev` if empty.
+    pub fn fetch_since_batch(
+        &self,
+        prev: &EngramWatermark,
+        aliases: &[String],
+        include_global: bool,
+        limit: usize,
+    ) -> Result<EngramFetchBatch> {
+        let scope = if include_global {
+            ScopeFilter::ProjectsAndGlobal(aliases)
+        } else {
+            ScopeFilter::ProjectOnly(aliases)
+        };
+        self.fetch_scoped_since_batch(prev, scope, limit)
+    }
+
+    /// Fetch ONLY project-scoped observations matching `aliases` (excludes global/personal rows).
+    pub fn fetch_project_since_batch(
+        &self,
+        prev: &EngramWatermark,
+        aliases: &[String],
+        limit: usize,
+    ) -> Result<EngramFetchBatch> {
+        self.fetch_scoped_since_batch(prev, ScopeFilter::ProjectOnly(aliases), limit)
+    }
+
+    /// Fetch ONLY global/personal observations (`scope IN ('personal','global','user') OR project IS NULL OR project = '' OR LOWER(project) = 'global'`).
+    pub fn fetch_global_since_batch(
+        &self,
+        prev: &EngramWatermark,
+        limit: usize,
+    ) -> Result<EngramFetchBatch> {
+        self.fetch_scoped_since_batch(prev, ScopeFilter::GlobalOnly, limit)
+    }
+
+    /// List active distinct non-empty project names that have live non-consolidated
+    /// project-scoped observations newer than `prev`.
+    pub fn active_projects_since(&self, prev: &EngramWatermark) -> Result<Vec<String>> {
+        if !self.cols.contains("project") {
+            return Ok(Vec::new());
+        }
+        let mut params: Vec<SqlValue> = Vec::new();
+        let mut filters = self.base_filters();
+        filters.push("project IS NOT NULL AND TRIM(project) != '' AND LOWER(TRIM(project)) != 'global'".to_string());
+        if self.cols.contains("scope") {
+            filters.push(
+                "(scope IS NULL OR TRIM(scope) = '' OR LOWER(TRIM(scope)) NOT IN ('personal', 'global', 'user'))"
+                    .to_string(),
+            );
+        }
+        self.append_cursor_filter(prev, &mut filters, &mut params);
+        let sql = format!(
+            "SELECT DISTINCT TRIM(project) FROM observations WHERE {} ORDER BY LOWER(TRIM(project)) ASC, TRIM(project) ASC",
+            filters.join(" AND ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        let mut seen_lower = HashSet::new();
+        for row in rows {
+            let proj = row?;
+            if seen_lower.insert(proj.to_lowercase()) {
+                out.push(proj);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fast O(1) check for whether ANY live non-consolidated Engram observation exists newer than `prev`.
+    pub fn has_pending_since(&self, prev: &EngramWatermark) -> Result<bool> {
+        self.has_pending_for_scope(prev, None, true)
+    }
+
+    /// Check whether any live non-consolidated Engram observation exists newer than `prev`
+    /// within the requested scope:
+    /// - `aliases = None, include_global = true`: any scope (global + all projects)
+    /// - `aliases = None, include_global = false`: any project-scoped observation (excluding global/personal)
+    /// - `aliases = Some(&[]), include_global = true`: global/personal only
+    /// - `aliases = Some(&[]), include_global = false`: empty scope (always `false`)
+    /// - `aliases = Some(a), include_global = false`: project-scoped matching `a` only
+    /// - `aliases = Some(a), include_global = true`: project `a` + global/personal
+    pub fn has_pending_for_scope(
+        &self,
+        prev: &EngramWatermark,
+        aliases: Option<&[String]>,
+        include_global: bool,
+    ) -> Result<bool> {
+        let scope = match (aliases, include_global) {
+            (None, true) => ScopeFilter::Any,
+            (None, false) => ScopeFilter::AnyProject,
+            (Some([]), true) => ScopeFilter::GlobalOnly,
+            (Some(a), true) => ScopeFilter::ProjectsAndGlobal(a),
+            (Some(a), false) => ScopeFilter::ProjectOnly(a),
+        };
+        let mut params: Vec<SqlValue> = Vec::new();
+        let mut filters = self.base_filters();
+        if let Some(scope_sql) = self.scope_clause(scope, &mut params) {
+            filters.push(scope_sql);
+        }
+        self.append_cursor_filter(prev, &mut filters, &mut params);
+        let where_clause = if filters.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", filters.join(" AND "))
+        };
+        let sql = format!("SELECT 1 FROM observations {where_clause} LIMIT 1");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(params.iter()))?;
+        Ok(rows.next()?.is_some())
+    }
+
+    /// Count live non-consolidated Engram observations across all scopes newer than `prev`.
+    pub fn count_pending_since(&self, prev: &EngramWatermark) -> Result<usize> {
+        let mut params: Vec<SqlValue> = Vec::new();
+        let mut filters = self.base_filters();
+        self.append_cursor_filter(prev, &mut filters, &mut params);
+        let where_clause = if filters.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", filters.join(" AND "))
+        };
+        let count: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM observations {where_clause}"),
+            params_from_iter(params.iter()),
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Observations for `projects` (+ global scope) created or updated after
-    /// the watermark, returned oldest first. Delegates to [`Self::fetch_since_batch`].
+    /// the watermark, ordered by `(normalized_updated_at ASC, id ASC)`.
+    /// Delegates to [`Self::fetch_since_batch`].
     pub fn fetch_since(&self, projects: &[String], since: &EngramWatermark, limit: usize) -> Result<Vec<EngramObservation>> {
         Ok(self.fetch_since_batch(since, projects, true, limit)?.observations)
     }
@@ -446,7 +736,7 @@ impl EngramReader {
     }
 
     /// Find live observation IDs whose `topic_key` starts with `prefix`
-    /// (escaping SQLite LIKE wildcards `\`, `%`, `_`).
+    /// (ASCII-case-insensitive, escaping SQLite LIKE wildcards `\`, `%`, `_`).
     pub fn find_ids_by_topic_prefix(&self, prefix: &str) -> Result<Vec<i64>> {
         if !self.cols.contains("topic_key") {
             return Ok(Vec::new());
@@ -462,16 +752,17 @@ impl EngramReader {
             ""
         };
         let sql = format!(
-            "SELECT id FROM observations WHERE topic_key LIKE ?1 ESCAPE '\\'{deleted} ORDER BY id ASC"
+            "SELECT id FROM observations WHERE LOWER(topic_key) LIKE LOWER(?1) ESCAPE '\\'{deleted} ORDER BY id ASC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([pattern], |r| r.get::<_, i64>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Find live, non-pinned observation IDs matching an exact `topic_key` within the
-    /// specified Engram `projects` (used for safe Phase 2 implicit-invalidation soft-deletes).
-    pub fn find_ids_by_exact_topic(&self, topic_key: &str, projects: &[String]) -> Result<Vec<i64>> {
+    /// Find all live observation IDs matching `topic_key` ASCII-case-insensitively
+    /// across all scopes (including `consolidated/*` and pinned entries, for `forget`
+    /// and `delete_rollout` synchronization).
+    pub fn find_live_ids_by_topic_key(&self, topic_key: &str) -> Result<Vec<i64>> {
         if !self.cols.contains("topic_key") {
             return Ok(Vec::new());
         }
@@ -479,7 +770,41 @@ impl EngramReader {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let mut filters = vec!["topic_key = ?1".to_string()];
+        let deleted = if self.cols.contains("deleted_at") {
+            " AND deleted_at IS NULL"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT id FROM observations WHERE LOWER(topic_key) = LOWER(?1){deleted} ORDER BY id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([trimmed], |r| r.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Find live, non-pinned observation IDs matching an exact `topic_key`
+    /// (ASCII-case-insensitively) within the specified Engram `projects`
+    /// (used for safe Phase 2 implicit-invalidation soft-deletes).
+    ///
+    /// Always excludes `topic_key LIKE 'consolidated/%'` so a hallucinated `superseded_topics`
+    /// entry can never soft-delete active consolidated rollout summaries.
+    pub fn find_ids_by_exact_topic(&self, topic_key: &str, projects: &[String]) -> Result<Vec<i64>> {
+        if !self.cols.contains("topic_key") {
+            return Ok(Vec::new());
+        }
+        let trimmed = topic_key.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .to_ascii_lowercase()
+                .starts_with(CONSOLIDATED_TOPIC_PREFIX)
+        {
+            return Ok(Vec::new());
+        }
+        let mut filters = vec![
+            "LOWER(topic_key) = LOWER(?1)".to_string(),
+            format!("LOWER(topic_key) NOT LIKE '{CONSOLIDATED_TOPIC_PREFIX}%'"),
+        ];
         let mut params: Vec<SqlValue> = vec![SqlValue::Text(trimmed.to_string())];
         if self.cols.contains("deleted_at") {
             filters.push("deleted_at IS NULL".to_string());
@@ -609,14 +934,14 @@ impl EngramReader {
         }
     }
 
-    /// Returns all active pinned `consolidated/*` topic keys so cold pruning skips them.
+    /// Returns all active pinned `consolidated/*` topic keys (ASCII-lowercased) so cold pruning skips them.
     pub fn pinned_consolidated_topics(&self) -> Result<HashSet<String>> {
         if !self.cols.contains("topic_key") || !self.cols.contains("pinned") {
             return Ok(HashSet::new());
         }
         let mut filters = vec![
             "pinned = 1".to_string(),
-            format!("topic_key LIKE '{CONSOLIDATED_TOPIC_PREFIX}%'"),
+            format!("LOWER(topic_key) LIKE '{CONSOLIDATED_TOPIC_PREFIX}%'"),
         ];
         if self.cols.contains("deleted_at") {
             filters.push("deleted_at IS NULL".to_string());
@@ -627,7 +952,7 @@ impl EngramReader {
         let mut out = HashSet::new();
         for row in rows {
             if let Some(tk) = row?.filter(|s| !s.trim().is_empty()) {
-                out.insert(tk);
+                out.insert(tk.trim().to_ascii_lowercase());
             }
         }
         Ok(out)
@@ -806,9 +1131,18 @@ fn escape_like(s: &str) -> String {
     out
 }
 
-/// Deterministic topic key: `consolidated/<repo_id|global>/<stem>`.
+/// Deterministic canonical topic key: `consolidated/<repo_id|global>/<stem>` (ASCII-lowercased).
+///
+/// Engram v3 unconditionally lowercases `--topic` when storing `topic_key` in `engram.db`,
+/// so returning the canonical lowercase form keeps generated keys aligned with `engram.db`
+/// while SQL and Rust lookups remain strictly ASCII-case-insensitive for legacy rows.
 pub fn topic_key(scope_id: &str, slug: &str) -> String {
-    format!("{CONSOLIDATED_TOPIC_PREFIX}{scope_id}/{}", crate::repo_id::sanitize_topic_stem(slug))
+    format!(
+        "{CONSOLIDATED_TOPIC_PREFIX}{}/{}",
+        scope_id.trim(),
+        crate::repo_id::sanitize_topic_stem(slug)
+    )
+    .to_ascii_lowercase()
 }
 
 /// Upsert one observation through the `engram` CLI. `data_dir` is passed as
@@ -999,22 +1333,23 @@ mod tests {
         assert_eq!(again[0].content, "A2");
         assert_eq!(reader.count_for_projects(&projects).unwrap(), 4);
         assert_eq!(reader.count_all().unwrap(), 6);
-        // Oldest-first paginated batching never skips older rows when > limit match.
-        // Because id=1 was updated above to 2026-12-03 00:00:00.5, batch1's watermark reflects that fetched row.
+        // Composite (normalized_updated_at ASC, id ASC) pagination:
+        // Because id=1 was updated above to 2026-12-03 00:00:00.5, it sorts LAST (after id=3, 5, 7).
         let batch1 = reader
             .fetch_since_batch(&EngramWatermark::default(), &projects, true, 2)
             .unwrap();
-        assert_eq!(batch1.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(batch1.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![3, 5]);
         assert!(batch1.has_more);
-        assert_eq!(batch1.batch_watermark.max_id, Some(3));
-        assert_eq!(batch1.batch_watermark.max_updated_at.as_deref(), Some("2026-12-03 00:00:00.5"));
+        assert_eq!(batch1.batch_watermark.max_id, Some(5));
+        assert_eq!(batch1.batch_watermark.max_updated_at.as_deref(), Some("2026-12-01 00:00:04"));
 
         let batch2 = reader
             .fetch_since_batch(&batch1.batch_watermark, &projects, true, 2)
             .unwrap();
-        assert_eq!(batch2.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![5, 7]);
+        assert_eq!(batch2.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![7, 1]);
         assert!(!batch2.has_more);
-        assert_eq!(batch2.batch_watermark.max_id, Some(7));
+        assert_eq!(batch2.batch_watermark.max_id, Some(1));
+        assert_eq!(batch2.batch_watermark.max_updated_at.as_deref(), Some("2026-12-03 00:00:00.5"));
 
         let batch3 = reader
             .fetch_since_batch(&batch2.batch_watermark, &projects, true, 2)
@@ -1027,7 +1362,7 @@ mod tests {
         let repo_only = reader
             .fetch_since_batch(&EngramWatermark::default(), &projects, false, 10)
             .unwrap();
-        assert_eq!(repo_only.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![1, 5, 7]);
+        assert_eq!(repo_only.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![5, 7, 1]);
         // Empty aliases with include_global = false returns no rows.
         let none = reader
             .fetch_since_batch(&EngramWatermark::default(), &[], false, 10)
@@ -1035,9 +1370,141 @@ mod tests {
         assert!(none.observations.is_empty());
 
         let oldest = reader.fetch_since(&projects, &EngramWatermark::default(), 2).unwrap();
-        assert_eq!(oldest.iter().map(|o| o.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(oldest.iter().map(|o| o.id).collect::<Vec<_>>(), vec![3, 5]);
         let rendered = render_observations(&again, 100);
         assert!(rendered.contains("engram #1 [bugfix] fix a"));
+    }
+
+    #[test]
+    fn composite_cursor_handles_mixed_timestamps_recent_updates_and_partial_watermarks() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("cursor.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY, type TEXT, title TEXT, content TEXT,
+                    project TEXT, scope TEXT, topic_key TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+                 INSERT INTO observations VALUES
+                  (1, 'bugfix', 'updated-old-row', 'A', 'repo', 'project', NULL, '2026-12-01 00:00:00', '2026-12-05T10:00:00Z', NULL),
+                  (2, 'bugfix', 'same-ts-low', 'B', 'repo', 'project', NULL, '2026-12-01 00:00:01', '2026-12-02 08:00:00', NULL),
+                  (3, 'bugfix', 'same-ts-rfc', 'C', 'repo', 'project', NULL, '2026-12-01 00:00:02', '2026-12-02T08:00:00Z', NULL),
+                  (4, 'bugfix', 'later-sqlite', 'D', 'repo', 'project', NULL, '2026-12-01 00:00:03', '2026-12-03 09:00:00', NULL),
+                  (5, 'bugfix', 'same-ts-high', 'E', 'repo', 'project', NULL, '2026-12-01 00:00:04', '2026-12-05 10:00:00', NULL);",
+            )
+            .unwrap();
+        let reader = EngramReader::open(&path).unwrap().unwrap();
+        let aliases = vec!["repo".to_string()];
+
+        // Full pagination of 2 items at a time must visit every row in strict (norm_updated_at, id) order:
+        // (Dec 2 08:00, 2), (Dec 2 08:00, 3), (Dec 3 09:00, 4), (Dec 5 10:00, 1), (Dec 5 10:00, 5)
+        let mut cursor = EngramWatermark::default();
+        let mut visited = Vec::new();
+        loop {
+            let batch = reader.fetch_since_batch(&cursor, &aliases, false, 2).unwrap();
+            visited.extend(batch.observations.iter().map(|o| o.id));
+            cursor = batch.batch_watermark;
+            if !batch.has_more {
+                break;
+            }
+        }
+        assert_eq!(visited, vec![2, 3, 4, 1, 5]);
+        assert_eq!(cursor.max_id, Some(5));
+        assert_eq!(cursor.max_updated_at.as_deref(), Some("2026-12-05 10:00:00"));
+
+        // Advancing watermark ONLY through the actually-ingested prefix preserves skipped rows for the next run.
+        let batch_all = reader.fetch_since_batch(&EngramWatermark::default(), &aliases, false, 10).unwrap();
+        let ingested_only = &batch_all.observations[..2]; // [id=2, id=3]
+        let partial_wm = watermark_for_observations(ingested_only);
+        assert_eq!(partial_wm.max_id, Some(3));
+        assert_eq!(partial_wm.max_updated_at.as_deref(), Some("2026-12-02 08:00:00"));
+
+        let remainder = reader.fetch_since_batch(&partial_wm, &aliases, false, 10).unwrap();
+        assert_eq!(remainder.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![4, 1, 5]);
+
+        // Even when an older row (id=1) is at Dec 5 10:00 and we stop after [id=4, id=1],
+        // the composite watermark (Dec 5 10:00, id=1) MUST still pick up id=5 at the exact same timestamp!
+        let mid_wm = advance_watermark(&partial_wm, &remainder.observations[..2]);
+        assert_eq!(mid_wm.max_id, Some(1));
+        assert_eq!(mid_wm.max_updated_at.as_deref(), Some("2026-12-05 10:00:00"));
+        let tail = reader.fetch_since_batch(&mid_wm, &aliases, false, 10).unwrap();
+        assert_eq!(tail.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![5]);
+
+        // Empty slice watermark is default.
+        assert_eq!(watermark_for_observations(&[]), EngramWatermark::default());
+    }
+
+    #[test]
+    fn per_scope_fetching_active_projects_pending_and_superseded_consolidated_guard() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("scopes.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE observations (id INTEGER PRIMARY KEY, type TEXT, title TEXT, content TEXT,
+                    project TEXT, scope TEXT, topic_key TEXT, pinned INTEGER DEFAULT 0,
+                    created_at TEXT, updated_at TEXT, deleted_at TEXT);
+                 INSERT INTO observations VALUES
+                  (1, 'bugfix', 'p-alpha', 'A', 'alpha', 'project', 'alpha/fix', 0, '2026-12-01 00:00:00', '2026-12-01 00:00:01', NULL),
+                  (2, 'bugfix', 'p-beta', 'B', 'Beta', 'project', 'beta/fix', 0, '2026-12-01 00:00:00', '2026-12-01 00:00:02', NULL),
+                  (3, 'preference', 'personal-with-proj', 'C', 'alpha', 'personal', 'pref/style', 0, '2026-12-01 00:00:00', '2026-12-01 00:00:03', NULL),
+                  (4, 'preference', 'null-proj', 'D', NULL, 'project', NULL, 0, '2026-12-01 00:00:00', '2026-12-01 00:00:04', NULL),
+                  (5, 'preference', 'empty-proj', 'E', '', '', NULL, 0, '2026-12-01 00:00:00', '2026-12-01 00:00:05', NULL),
+                  (6, 'summary', 'consolidated-rollout', 'F', 'alpha', 'project', 'consolidated/alpha/rollout-1', 0, '2026-12-01 00:00:00', '2026-12-01 00:00:06', NULL),
+                  (7, 'summary', 'consolidated-upper', 'G', 'alpha', 'project', 'CONSOLIDATED/alpha/rollout-2', 0, '2026-12-01 00:00:00', '2026-12-01 00:00:07', NULL),
+                  (8, 'bugfix', 'deleted-gamma', 'H', 'gamma', 'project', 'gamma/fix', 0, '2026-12-01 00:00:00', '2026-12-01 00:00:08', '2026-12-02');",
+            )
+            .unwrap();
+        let reader = EngramReader::open(&path).unwrap().unwrap();
+        let empty_wm = EngramWatermark::default();
+
+        // Project-only fetch excludes personal rows (id=3) even when project='alpha', and excludes consolidated/*.
+        let alpha_only = reader
+            .fetch_project_since_batch(&empty_wm, &["alpha".to_string()], 20)
+            .unwrap();
+        assert_eq!(alpha_only.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![1]);
+
+        // Global-only fetch returns personal + NULL/empty project rows (ids 3, 4, 5).
+        let global_only = reader.fetch_global_since_batch(&empty_wm, 20).unwrap();
+        assert_eq!(global_only.observations.iter().map(|o| o.id).collect::<Vec<_>>(), vec![3, 4, 5]);
+
+        // Active projects excludes deleted ('gamma'), personal-only, empty/null, and consolidated/*.
+        let active = reader.active_projects_since(&empty_wm).unwrap();
+        assert_eq!(active, vec!["alpha".to_string(), "Beta".to_string()]);
+        // After watermark past alpha (id=1), only Beta remains.
+        let active_after_1 = reader.active_projects_since(&alpha_only.batch_watermark).unwrap();
+        assert_eq!(active_after_1, vec!["Beta".to_string()]);
+
+        // Pending checks for SessionStart.
+        assert!(reader.has_pending_since(&empty_wm).unwrap());
+        assert_eq!(reader.count_pending_since(&empty_wm).unwrap(), 5);
+        assert!(reader.has_pending_for_scope(&empty_wm, Some(&[]), true).unwrap());
+        assert!(reader.has_pending_for_scope(&empty_wm, Some(&["alpha".to_string()]), false).unwrap());
+        assert!(!reader.has_pending_for_scope(&empty_wm, Some(&["gamma".to_string()]), false).unwrap());
+
+        let all_wm = EngramWatermark {
+            max_id: Some(5),
+            max_updated_at: Some("2026-12-01 00:00:05".to_string()),
+        };
+        assert!(!reader.has_pending_since(&all_wm).unwrap());
+        assert_eq!(reader.count_pending_since(&all_wm).unwrap(), 0);
+
+        // Superseded topics guard: find_ids_by_exact_topic NEVER returns consolidated/* topics.
+        assert_eq!(
+            reader.find_ids_by_exact_topic("alpha/fix", &["alpha".to_string()]).unwrap(),
+            vec![1]
+        );
+        assert!(
+            reader
+                .find_ids_by_exact_topic("consolidated/alpha/rollout-1", &["alpha".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            reader
+                .find_ids_by_exact_topic("CONSOLIDATED/alpha/rollout-2", &["alpha".to_string()])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1272,8 +1739,89 @@ mod tests {
         assert_eq!(topic_key("global", "memory-summary"), "consolidated/global/memory-summary");
         assert_eq!(
             topic_key("global", "2026-12-23_Demo_Rollout-Ab3Z"),
-            "consolidated/global/2026-12-23_demo_rollout-Ab3Z"
+            "consolidated/global/2026-12-23_demo_rollout-ab3z"
         );
+        assert_eq!(
+            topic_key("demo-repo__682b7cf6", "2026-12-25_foo-wmdC"),
+            "consolidated/demo-repo__682b7cf6/2026-12-25_foo-wmdc"
+        );
+    }
+
+    #[test]
+    fn topic_key_queries_match_case_insensitively_for_mixed_and_lowercase_hash4() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("engram.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE observations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, title TEXT, content TEXT,
+                    project TEXT, scope TEXT, topic_key TEXT, pinned INTEGER DEFAULT 0, deleted_at TEXT
+                 );
+                 INSERT INTO observations (type, title, content, project, scope, topic_key, pinned) VALUES
+                  ('summary', 'Lowercased by engram 3.9', 'body1', 'demo-repo', 'project', 'consolidated/demo-repo__682b7cf6/2026-12-25_foo-wmdc', 1),
+                  ('summary', 'Legacy mixed-case', 'body2', 'demo-repo', 'project', 'consolidated/demo-repo__682b7cf6/2026-12-25_bar-Ab3Z', 1),
+                  ('bugfix', 'Lowercased superseded', 'body3', 'demo-repo', 'project', 'demo-repo/old-bug-x9ab', 0),
+                  ('bugfix', 'Mixed-case superseded', 'body4', 'demo-repo', 'project', 'demo-repo/Legacy-Key-Pq7R', 0);",
+            )
+            .unwrap();
+        let reader = EngramReader::open(&path).unwrap().unwrap();
+
+        // Exact live lookup matches both directions of case mismatch.
+        assert_eq!(
+            reader
+                .find_live_ids_by_topic_key("consolidated/demo-repo__682b7cf6/2026-12-25_foo-wmdC")
+                .unwrap(),
+            vec![1]
+        );
+        assert_eq!(
+            reader
+                .find_live_ids_by_topic_key("consolidated/demo-repo__682b7cf6/2026-12-25_bar-ab3z")
+                .unwrap(),
+            vec![2]
+        );
+
+        // Prefix lookup is case-insensitive.
+        assert_eq!(
+            reader
+                .find_ids_by_topic_prefix("consolidated/demo-repo__682b7cf6/2026-12-25_foo-wmdC")
+                .unwrap(),
+            vec![1]
+        );
+        assert_eq!(
+            reader
+                .find_ids_by_topic_prefix("consolidated/demo-repo__682b7cf6/2026-12-25_bar-ab3z")
+                .unwrap(),
+            vec![2]
+        );
+
+        // find_ids_by_exact_topic matches case-insensitively and still excludes consolidated/*.
+        assert_eq!(
+            reader
+                .find_ids_by_exact_topic("demo-repo/OLD-BUG-X9AB", &["demo-repo".into()])
+                .unwrap(),
+            vec![3]
+        );
+        assert_eq!(
+            reader
+                .find_ids_by_exact_topic("demo-repo/legacy-key-pq7r", &["demo-repo".into()])
+                .unwrap(),
+            vec![4]
+        );
+        assert!(
+            reader
+                .find_ids_by_exact_topic(
+                    "consolidated/demo-repo__682b7cf6/2026-12-25_foo-wmdC",
+                    &["demo-repo".into()],
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        // pinned_consolidated_topics returns canonical lowercased keys for both rows.
+        let pinned = reader.pinned_consolidated_topics().unwrap();
+        assert!(pinned.contains("consolidated/demo-repo__682b7cf6/2026-12-25_foo-wmdc"));
+        assert!(pinned.contains("consolidated/demo-repo__682b7cf6/2026-12-25_bar-ab3z"));
     }
 
     /// Runs only when the real binary is installed; uses an isolated data dir.
@@ -1292,7 +1840,7 @@ mod tests {
             obs_type: "summary".into(),
             project: "proj__1234abcd".into(),
             scope: None,
-            topic_key: topic_key("proj__1234abcd", "x"),
+            topic_key: topic_key("proj__1234abcd", "2026-12-25_foo-wmdC"),
         };
         engram_save(bin, &data, &up).unwrap();
         up.content = "- 第二版 Markdown 列表内容\n- 含连字符开头".into();
@@ -1300,12 +1848,19 @@ mod tests {
         let conn = Connection::open(data.join("engram.db")).unwrap();
         let (n, content): (i64, String) = conn
             .query_row(
-                "SELECT COUNT(*), MAX(content) FROM observations WHERE topic_key = ?1 AND deleted_at IS NULL",
+                "SELECT COUNT(*), MAX(content) FROM observations WHERE LOWER(topic_key) = LOWER(?1) AND deleted_at IS NULL",
                 [&up.topic_key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         assert_eq!(n, 1);
         assert_eq!(content, "- 第二版 Markdown 列表内容\n- 含连字符开头");
+
+        // Verify reader lookup against real engram 3.9.0 with mixed-case Base62 -wmdC query.
+        let reader = EngramReader::open(&data.join("engram.db")).unwrap().unwrap();
+        let found = reader
+            .find_live_ids_by_topic_key("consolidated/proj__1234abcd/2026-12-25_foo-wmdC")
+            .unwrap();
+        assert_eq!(found.len(), 1);
     }
 }

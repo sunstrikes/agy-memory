@@ -15,7 +15,6 @@ export interface HandbooksTabCallbacks {
   onSelectScope: (scope: string) => void;
   onPreviewRollout: (relPath: string) => void;
   onDeleteRollout: (item: RolloutSummaryItem) => void;
-  onSaveHandbook: (scope: string, file: 'memory_summary.md', content: string) => Promise<void>;
   onAddNote: (slug: string, content: string) => Promise<void>;
   onDeleteNote: (filename: string) => Promise<void>;
   onResetScope: (scope: string) => void;
@@ -32,12 +31,8 @@ export class HandbooksTabView {
   private callbacks: HandbooksTabCallbacks;
   private summaryCollapsed = false;
   private summaryRaw = false;
-  private summaryEditing = false;
-  private summaryDraft = '';
-  private summaryError: string | null = null;
   private auditCollapsed = false;
   private noteError: string | null = null;
-  private lastScope = '';
   private lastVm: HandbooksViewModel | null = null;
 
   constructor(callbacks: HandbooksTabCallbacks) {
@@ -76,16 +71,18 @@ export class HandbooksTabView {
     }
 
     const sum = data.memory_summary;
+    const sumBytes = sum.bytes ?? new TextEncoder().encode(sum.content || '').length;
+    const bytesOverLimit = sum.exists && sumBytes >= 10_000;
+    const isOverBudget = sum.over_budget || bytesOverLimit;
     const sumRatio = pct(sum.est_tokens, sum.max_tokens);
-    const sumTone = budgetTone(sum.est_tokens, sum.max_tokens, sum.over_budget);
-    const sumBytes = new TextEncoder().encode(sum.content || '').length;
+    const sumTone = budgetTone(sum.est_tokens, sum.max_tokens, isOverBudget);
+    const budgetBadge = bytesOverLimit
+      ? `<span class="badge badge-danger">${ICONS.warning}${sum.over_budget ? '超出预算 (> 10 KB)' : '超出 10 KB'}</span>`
+      : sum.over_budget
+        ? `<span class="badge badge-danger">${ICONS.warning}超出预算</span>`
+        : '';
     const notes = data.ad_hoc_notes ?? [];
-
-    if (this.lastScope !== data.selected_scope) {
-      this.lastScope = data.selected_scope;
-      this.summaryEditing = false;
-      this.summaryError = null;
-    }
+    const resetLabel = data.selected_scope === 'global' ? '重置全局记忆' : '清除该项目记忆';
 
     this.container.innerHTML = `
       <div class="handbook-layout" style="${vm.loading ? 'opacity:0.72;' : ''}">
@@ -106,11 +103,11 @@ export class HandbooksTabView {
             `,
             )
             .join('')}
-          <button type="button" class="btn btn-sm btn-danger" style="margin-top:8px;" data-hb-reset-scope>重置作用域</button>
+          <button type="button" class="btn btn-sm btn-danger" style="margin-top:8px;" data-hb-reset-scope>${resetLabel}</button>
         </aside>
 
         <section class="handbook-main">
-          <!-- memory_summary.md -->
+          <!-- memory_summary.md (read-only V2 generated summary) -->
           <div class="doc-card">
             <div class="doc-card-header">
               <div class="doc-card-title-group">
@@ -120,10 +117,10 @@ export class HandbooksTabView {
                   sum.exists
                     ? sum.valid_v1
                       ? `<span class="badge badge-success">${ICONS.check}v1 校验通过</span>`
-                      : `<span class="badge badge-warning">${ICONS.warning}v1 格式异常</span>`
+                      : `<span class="badge badge-warning">${ICONS.warning}v1 / 4 标题格式异常</span>`
                     : `<span class="badge badge-neutral">尚未创建</span>`
                 }
-                ${sum.over_budget ? `<span class="badge badge-danger">超出预算</span>` : ''}
+                ${budgetBadge}
                 <span class="badge badge-info" title="${escapeHtml(
                   sum.last_usage ? `最近注入: ${sum.last_usage}` : '尚未开场注入',
                 )}">开场注入 ${formatNumber(sum.usage_count)} 次 · ${escapeHtml(
@@ -132,18 +129,13 @@ export class HandbooksTabView {
               </div>
               <div class="doc-card-tools">
                 ${
-                  !this.summaryCollapsed && !this.summaryEditing && sum.exists
+                  !this.summaryCollapsed && sum.exists
                     ? `
                       <div class="segmented">
                         <button type="button" class="segmented-btn ${!this.summaryRaw ? 'active' : ''}" data-sum-mode="render">渲染</button>
                         <button type="button" class="segmented-btn ${this.summaryRaw ? 'active' : ''}" data-sum-mode="raw">源码</button>
                       </div>
                     `
-                    : ''
-                }
-                ${
-                  !this.summaryCollapsed && !this.summaryEditing
-                    ? `<button type="button" class="btn btn-sm" data-sum-edit>编辑</button>`
                     : ''
                 }
                 <button type="button" class="btn btn-sm btn-ghost" data-toggle-summary>
@@ -164,28 +156,15 @@ export class HandbooksTabView {
                 </div>
               </div>
               ${
-                this.summaryError
-                  ? `<div class="banner banner-danger" style="margin-bottom:10px;">${ICONS.warning}<span>${escapeHtml(
-                      this.summaryError,
-                    )}</span></div>`
-                  : ''
-              }
-              ${
                 this.summaryCollapsed
                   ? ''
-                  : this.summaryEditing
-                    ? `<textarea class="textarea doc-editor" data-sum-editor>${escapeHtml(this.summaryDraft)}</textarea>
-                       <div class="row-actions" style="justify-content:flex-end;margin-top:8px;">
-                         <button type="button" class="btn btn-sm" data-sum-cancel>取消</button>
-                         <button type="button" class="btn btn-sm btn-primary" data-sum-save>保存</button>
-                       </div>`
-                    : sum.exists
-                      ? `<div class="doc-scroll">${
-                          this.summaryRaw
-                            ? `<pre class="doc-raw">${escapeHtml(sum.content)}</pre>`
-                            : `<div class="md-body">${renderMarkdown(sum.content)}</div>`
-                        }</div>`
-                      : `<div class="muted">当前作用域尚未生成 memory_summary.md，将在记忆整理后自动创建。</div>`
+                  : sum.exists
+                    ? `<div class="doc-scroll">${
+                        this.summaryRaw
+                          ? `<pre class="doc-raw">${escapeHtml(sum.content)}</pre>`
+                          : `<div class="md-body">${renderMarkdown(sum.content)}</div>`
+                      }</div>`
+                    : `<div class="muted">当前作用域尚未生成 memory_summary.md，将在记忆整理后自动创建。</div>`
               }
             </div>
           </div>
@@ -433,33 +412,6 @@ export class HandbooksTabView {
     this.container.querySelector('[data-toggle-summary]')?.addEventListener('click', () => {
       this.summaryCollapsed = !this.summaryCollapsed;
       if (this.lastVm) this.update(this.lastVm);
-    });
-    this.container.querySelector('[data-sum-edit]')?.addEventListener('click', () => {
-      this.summaryEditing = true;
-      this.summaryDraft = data.memory_summary.content;
-      this.summaryError = null;
-      if (this.lastVm) this.update(this.lastVm);
-    });
-    this.container.querySelector('[data-sum-cancel]')?.addEventListener('click', () => {
-      this.summaryEditing = false;
-      this.summaryError = null;
-      if (this.lastVm) this.update(this.lastVm);
-    });
-    this.container.querySelector<HTMLTextAreaElement>('[data-sum-editor]')?.addEventListener('input', (e) => {
-      this.summaryDraft = (e.target as HTMLTextAreaElement).value;
-    });
-    this.container.querySelector<HTMLButtonElement>('[data-sum-save]')?.addEventListener('click', async (e) => {
-      const btn = e.currentTarget as HTMLButtonElement;
-      btn.disabled = true;
-      this.summaryError = null;
-      try {
-        await this.callbacks.onSaveHandbook(data.selected_scope, 'memory_summary.md', this.summaryDraft);
-        this.summaryEditing = false;
-        if (this.lastVm) this.update(this.lastVm);
-      } catch (err) {
-        this.summaryError = err instanceof Error ? err.message : String(err);
-        if (this.lastVm) this.update(this.lastVm);
-      }
     });
     this.container.querySelectorAll<HTMLButtonElement>('[data-sum-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {

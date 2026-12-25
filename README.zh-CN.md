@@ -94,14 +94,15 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 
 | 功能 | 用途 | 怎么用 |
 |---|---|---|
-| **自动记忆与召回** | 把重要 bugfix、架构决策和偏好存在本地 Engram 中（支持中英文搜索），需要时自动查回。 | 正常使用 Antigravity 对话即可，全程自动。 |
-| **Codex V2 双层结构** | `~/.agy-memory/` 纯 Codex V2 双层结构（仅 `memory_summary.md` + `rollout_summaries/`，无 `MEMORY.md` 与 `raw_memories.md`）：项目 rollout `<= 9,000 B`，`global/rollout_summaries/` 仅保留 `<= 2 KB` 跨项目信号，摘要严格受控（`< 10,000 B`；`global <= 1000 tokens / 3500 chars`、`project <= 1500 tokens / 5200 chars`）且支持引用延长保留期（项目 90d / 全局 365d）。 | 自动生效；可在侧边栏查看或回滚历史版本。 |
-| **手动整理** | 把近期会话（默认近 7 天、最多 20 条）提炼进双层摘要与归档，并同步回 Engram。 | 在对话中输入 `/consolidate-memory`。 |
-| **后台自动整理** | 当前仓库积压 `>= 5` 条新会话，或超过 `24` 小时未整理（且有 `>= 1` 条新会话）时触发，遵循持久化 `cooldown_minutes` 冷却窗口（默认 `60`，范围 `1-10080`）。网关模式下由 `SessionStart` 直接拉起无头 `agy-memory consolidate auto`（零子代理）；原生模式下触发后台 `Memory Consolidator` 子代理。 | 默认开启；可在 **记忆 → 配置** 调整阈值、冷却时间、模型或开关。 |
-| **网关直连模式** | 直接对你的 HTTP LLM 网关（如本地 `codex-mixin` `http://127.0.0.1:8241`）执行无头 `consolidate auto`（`prepare -> run-phase1 -> apply-phase1 -> run-phase2 -> finalize`）：`run-phase2` 按 Codex V2 按脏域直接更新 `memory_summary.md`，支持独立 `phase2` 配置（`gateway_model` 空值回退、`disable_thinking`、`reasoning_effort`）及阶梯截断重试；网关不可用时自动按 `42 KB / 720 lines` 重分片回退到原生子代理。 | 在 **记忆 → 配置** 切换为网关模式，拉取 `/v1/models` 并分别配置 Phase 1 / Phase 2。 |
-| **临时权威笔记（`extensions/ad_hoc/`）** | 持久化记录用户指定的修正、新增与删除规则，Phase 2 整理时标记 `[ad-hoc note]`；同时对 `extensions/*/resources/*.md` 执行 14 天 TTL 自动清理（绝不删除 `ad_hoc/notes/`）。 | 运行 `agy-memory note add/list/rm` 或在面板中管理。 |
-| **跨库遗忘与重置** | 按会话、主题或关键词联动清理手册、`rollout_summaries/`、`state.db` 与 Engram（支持 `--dry-run`），或彻底重置指定范围。 | 运行 `agy-memory forget` 或 `agy-memory reset --scope <scope> --yes`。 |
-| **侧边栏面板（「记忆」）** | 内置于 Antigravity 左侧边栏的管理界面（无需额外常驻服务）：FTS5 搜索、置顶、软/硬删改记忆，面板内编辑与运维操作，浏览手册与 Git 历史，修改配置并支持热重启。 | 点击 Antigravity 左侧边栏 **记忆**（**记忆总览** / **双层手册** / **配置**）。 |
+| **自动记忆与召回** | 把重要 bugfix、架构决策和偏好存在本地 Engram 中（支持中英文搜索），并在新会话启动时自动注入 `<agy-memory-context>`。 | 正常使用 Antigravity 对话即可，全程自动。 |
+| **Codex V2 完整对齐** | 完整对齐 `openai/codex`（`codex-rs/memories/` + `codex-rs/ext/memories/`）的双层结构（仅 `memory_summary.md` + `rollout_summaries/`，无 `MEMORY.md`、`raw_memories.md` 与 `skills/`）：项目 rollout `<= 9,000 B`，`global/rollout_summaries/` 仅保留 `<= 2 KB` 跨项目信号，摘要严格受控（`< 10,000 B`；`global <= 1000 tokens / 3500 chars`、`project <= 1500 tokens / 5200 chars`），支持引用延长保留期（项目 90d / 全局 365d），且 Phase 1/2 持久化解耦（Phase 1 按会话提交，Phase 2 失败仅回滚摘要快照）。 | 自动生效；可在侧边栏浏览只读手册或 Git 历史。 |
+| **专用记忆 MCP 工具** | 在 `memory-ui` MCP 服务上提供 4 个本地记忆工具（`memory_list`、`memory_read`、`memory_search`、`memory_add_note`），读取时自动记录召回热度，用户显式要求记住/遗忘/更正时写入 `extensions/ad_hoc/notes/`，保持自动生成手册只读。 | 对话中需要回查细节或记录临时笔记时由 Agent 自动调用。 |
+| **手动整理** | 把近期符合条件的会话（默认近 7 天、最多 20 条、空闲 `>= 10m`、失败重试上限 `3` 次）提炼进多域摘要与归档，并同步回 Engram。 | 在对话中输入 `/consolidate-memory`。 |
+| **后台自动整理** | 当前仓库积压 `>= 5` 条新会话，或超过 `24` 小时未整理（且有 `>= 1` 条空闲 `>= 10m` 的新会话）时触发，遵循持久化 `cooldown_minutes` 冷却窗口（默认 `60`，范围 `1-10080`）。网关模式由 `SessionStart` 直接拉起无头 `agy-memory consolidate auto`（零子代理）；原生模式触发后台 `Memory Consolidator` 子代理。 | 默认开启；可在 **记忆 → 配置** 调整阈值、冷却时间、模型或开关。 |
+| **网关直连模式** | 直接对你的 HTTP LLM 网关（支持 `openai_responses`、`anthropic_messages`、`openai_chat`，如本地 `codex-mixin` `http://127.0.0.1:8241`）执行无头 `consolidate auto`（`prepare -> run-phase1 -> apply-phase1 -> run-phase2 -> finalize`）：动态 Phase 1 上下文预算、工作区级多轮工具调用 Phase 2（`memory_list`/`read`/`search` + `write_memory_summary` + `finish_consolidation`）覆盖 `global/` 与所有脏/孤立项目域、独立 `phase2` 配置（`gateway_model`、`gateway_protocol`、`disable_thinking`、`reasoning_effort`）、Phase 1/2 持久化解耦，以及网关不可用时按 `42 KB / 720 lines` 重分片回退到原生子代理。 | 在 **记忆 → 配置** 切换为网关模式，拉取 `/v1/models` 并分别配置 Phase 1 / Phase 2。 |
+| **扩展与权威临时笔记（`extensions/`）** | 在 `extensions/ad_hoc/notes/` 中持久化记录用户指令（整理时标记 `[ad-hoc note]`），同时支持通用 `extensions/<ext>/instructions.md` 与 `resources/*.md`；`resources/*.md` 按 14 天 TTL 自动清理（删除文件作为遗忘信号），绝不清理 `ad_hoc/notes/`。 | 调用 `memory_add_note`、运行 `agy-memory note add/list/rm` 或在面板中管理。 |
+| **跨库遗忘与重置** | `agy-memory forget` 联动清理手册、`rollout_summaries/`、`state.db` 与 Engram（支持 `--dry-run`），并在 `state.db` 写入永久 `forgotten` 墓碑防止已遗忘会话复活；`agy-memory reset --scope <scope> --yes [--keep-extensions]` 彻底重置指定范围，可选保留 `extensions/`。 | 运行 `agy-memory forget` 或 `agy-memory reset --scope <scope> --yes [--keep-extensions]`。 |
+| **侧边栏面板（「记忆」）** | 内置于 Antigravity 左侧边栏的管理界面（无需额外常驻服务）：FTS5 搜索、置顶、软/硬删改记忆；机器生成手册只读预览与 Git 历史、临时笔记管理、一键「清空项目记忆」（带两步确认）；修改配置并支持热重启。 | 点击 Antigravity 左侧边栏 **记忆**（**记忆总览** / **双层手册** / **配置**）。 |
 | **自动更新** | 支持同时检查和更新 `agy-memory` 与 `engram`（支持 `stable` / `beta` 通道），校验失败或异常时自动回滚。 | 在 **记忆 → 配置** 一键操作，或运行 `agy-memory update`。 |
 
 ## 性能对比（vs Codex v2）
@@ -153,13 +154,15 @@ cargo build --release -p memory-bench
 
 ## 配置
 
-绝大多数选项都可以直接在 **记忆 → 配置** 中修改（保存到 `~/.agy-memory/config.json`，无需重启 Antigravity），包括 `auto_consolidate.cooldown_minutes`（`1-10080`，默认 `60`）以及独立的 `phase2` 网关模型、思考开关和 `reasoning_effort`（`low` | `medium` | `high`）。
+绝大多数选项都可以直接在 **记忆 → 配置** 中修改（保存到 `~/.agy-memory/config.json`，无需重启 Antigravity），包括 `auto_consolidate.cooldown_minutes`（`1-10080`，默认 `60`）、`min_idle_minutes`（默认 `10`）、`max_fail_count`（默认 `3`），以及独立的 `phase2` 网关模型、协议、思考开关和 `reasoning_effort`（`low` | `medium` | `high`）。
 
 常用环境变量开关：
 
 ```bash
 export AGY_MEMORY_AUTO_CONSOLIDATE=0                   # 关闭后台自动整理
 export AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES=60 # 覆盖单仓库冷却分钟数
+export AGY_MEMORY_MIN_IDLE_MINUTES=10                  # 跳过近期活跃会话的最小空闲分钟数
+export AGY_MEMORY_MAX_FAIL_COUNT=3                     # Phase 1 失败会话最大重试次数
 export AGY_MEMORY_PHASE2_GATEWAY_MODEL=<model-id>      # 覆盖 Phase 2 网关模型（为空时回退 phase1）
 export AGY_MEMORY_PHASE2_REASONING_EFFORT=medium       # low | medium | high
 export AGY_MEMORY_AUTO_UPDATE=0                        # 关闭后台自动更新检查
@@ -169,16 +172,16 @@ export ENGRAM_DATA_DIR=/custom/path                    # 自定义 Engram 数据
 ## 常用命令
 
 ```bash
-agy-memory status --cwd .                                    # 查看 Repo ID、预算、租约、笔记和失败会话数
-agy-memory consolidate auto --cwd .                          # 端到端执行无头网关整理
-agy-memory note add --slug <slug> --content "<note>"         # 添加权威临时笔记（另有 list、rm）
-agy-memory forget --query "<kw>" --dry-run                   # 预览跨库遗忘（可选 --session / --topic）
-agy-memory reset --scope <global|<repo_id>|all> --yes        # 清空指定范围的手册、state.db 和 Engram
-agy-memory gateway models                                    # 查看已配置网关返回的模型列表
-agy-memory update --check --target all                       # 检查 agy-memory 和 engram 更新
-agy-memory update --target agy_memory                        # 更新 agy-memory（可选 --target engram 或 all）
+agy-memory status --cwd .                                               # 查看 Repo ID、预算、租约、笔记和失败会话数
+agy-memory consolidate auto --cwd .                                     # 端到端执行无头网关整理
+agy-memory note add --slug <slug> --content "<note>"                    # 添加权威临时笔记（另有 list、rm）
+agy-memory forget --query "<kw>" --dry-run                              # 预览跨库遗忘与永久墓碑（可选 --session / --topic）
+agy-memory reset --scope <global|<repo_id>|all> --yes --keep-extensions # 清空指定范围但保留 extensions/（省略参数则一并清空）
+agy-memory gateway models                                               # 查看已配置网关返回的模型列表
+agy-memory update --check --target all                                  # 检查 agy-memory 和 engram 更新
+agy-memory update --target agy_memory                                   # 更新 agy-memory（可选 --target engram 或 all）
 ```
 
 ## 致谢与协议
 
-基于 [Apache License 2.0](LICENSE) 开源。整理架构衍生自 [`openai/codex`](https://github.com/openai/codex/tree/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories)（同步说明见 [`upstream/UPSTREAM_SYNC.md`](upstream/UPSTREAM_SYNC.md)）。
+基于 [Apache License 2.0](LICENSE) 开源。整理架构与本地记忆工具衍生自 `openai/codex`（[`codex-rs/memories`](https://github.com/openai/codex/tree/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories) 与 [`codex-rs/ext/memories`](https://github.com/openai/codex/tree/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories)，同步说明见 [`upstream/UPSTREAM_SYNC.md`](upstream/UPSTREAM_SYNC.md)）。

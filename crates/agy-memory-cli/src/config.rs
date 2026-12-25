@@ -32,6 +32,10 @@ pub const ENV_AUTO_CONSOLIDATE_MIN_SESSIONS: &str = "AGY_MEMORY_AUTO_CONSOLIDATE
 pub const ENV_AUTO_CONSOLIDATE_MAX_HOURS: &str = "AGY_MEMORY_AUTO_CONSOLIDATE_MAX_HOURS";
 /// Env var overriding the per-repo cooldown window in minutes (default `60`).
 pub const ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: &str = "AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES";
+/// Env var overriding the minimum idle minutes before a session is eligible for extraction (default `10`).
+pub const ENV_MIN_IDLE_MINUTES: &str = "AGY_MEMORY_MIN_IDLE_MINUTES";
+/// Env var overriding the maximum Phase 1 failure retries before skipping a session (default `3`).
+pub const ENV_MAX_FAIL_COUNT: &str = "AGY_MEMORY_MAX_FAIL_COUNT";
 /// Env var overriding the automatic background consolidation model name.
 pub const ENV_AUTO_MODEL: &str = "AGY_MEMORY_AUTO_MODEL";
 /// Env var overriding the manual `/consolidate-memory` Phase 2 model name.
@@ -98,6 +102,11 @@ pub const DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS: u64 = 24;
 pub const DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: u64 = 60;
 pub const MIN_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: u64 = 1;
 pub const MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES: u64 = 10_080;
+pub const DEFAULT_MIN_IDLE_MINUTES: u64 = 10;
+pub const MAX_MIN_IDLE_MINUTES: u64 = 10_080;
+pub const DEFAULT_MAX_FAIL_COUNT: i64 = 3;
+pub const MIN_MAX_FAIL_COUNT: i64 = 1;
+pub const MAX_MAX_FAIL_COUNT: i64 = 100;
 pub const DEFAULT_AUTO_UPDATE_ENABLED: bool = true;
 pub const DEFAULT_UPDATE_CHANNEL: &str = "stable";
 pub const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
@@ -152,6 +161,12 @@ fn default_max_hours() -> u64 {
 }
 fn default_cooldown_minutes() -> u64 {
     DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES
+}
+fn default_min_idle_minutes() -> u64 {
+    DEFAULT_MIN_IDLE_MINUTES
+}
+fn default_max_fail_count() -> i64 {
+    DEFAULT_MAX_FAIL_COUNT
 }
 fn default_update_enabled() -> bool {
     DEFAULT_AUTO_UPDATE_ENABLED
@@ -346,6 +361,10 @@ pub struct AutoConsolidateData {
     pub max_hours: u64,
     #[serde(default = "default_cooldown_minutes")]
     pub cooldown_minutes: u64,
+    #[serde(default = "default_min_idle_minutes")]
+    pub min_idle_minutes: u64,
+    #[serde(default = "default_max_fail_count")]
+    pub max_fail_count: i64,
 }
 
 impl Default for AutoConsolidateData {
@@ -356,6 +375,8 @@ impl Default for AutoConsolidateData {
             min_sessions: DEFAULT_AUTO_CONSOLIDATE_MIN_SESSIONS,
             max_hours: DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS,
             cooldown_minutes: DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES,
+            min_idle_minutes: DEFAULT_MIN_IDLE_MINUTES,
+            max_fail_count: DEFAULT_MAX_FAIL_COUNT,
         }
     }
 }
@@ -458,6 +479,8 @@ pub struct AutoConsolidateConfig {
     pub min_sessions: usize,
     pub max_hours: u64,
     pub cooldown_minutes: u64,
+    pub min_idle_minutes: u64,
+    pub max_fail_count: i64,
 }
 
 impl Default for AutoConsolidateConfig {
@@ -468,6 +491,8 @@ impl Default for AutoConsolidateConfig {
             min_sessions: DEFAULT_AUTO_CONSOLIDATE_MIN_SESSIONS,
             max_hours: DEFAULT_AUTO_CONSOLIDATE_MAX_HOURS,
             cooldown_minutes: DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MINUTES,
+            min_idle_minutes: DEFAULT_MIN_IDLE_MINUTES,
+            max_fail_count: DEFAULT_MAX_FAIL_COUNT,
         }
     }
 }
@@ -498,6 +523,18 @@ impl AutoConsolidateConfig {
         {
             cfg.cooldown_minutes = val;
         }
+        if let Some(raw) = non_empty_env(ENV_MIN_IDLE_MINUTES)
+            && let Ok(val) = raw.trim().parse::<u64>()
+            && val <= MAX_MIN_IDLE_MINUTES
+        {
+            cfg.min_idle_minutes = val;
+        }
+        if let Some(raw) = non_empty_env(ENV_MAX_FAIL_COUNT)
+            && let Ok(val) = raw.trim().parse::<i64>()
+            && (MIN_MAX_FAIL_COUNT..=MAX_MAX_FAIL_COUNT).contains(&val)
+        {
+            cfg.max_fail_count = val;
+        }
         cfg
     }
 }
@@ -524,6 +561,14 @@ fn sanitize_loaded_config(mut data: ConfigData) -> ConfigData {
             data.auto_consolidate
                 .cooldown_minutes
                 .min(MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES)
+        };
+    data.auto_consolidate.min_idle_minutes =
+        data.auto_consolidate.min_idle_minutes.min(MAX_MIN_IDLE_MINUTES);
+    data.auto_consolidate.max_fail_count =
+        if data.auto_consolidate.max_fail_count < MIN_MAX_FAIL_COUNT {
+            DEFAULT_MAX_FAIL_COUNT
+        } else {
+            data.auto_consolidate.max_fail_count.min(MAX_MAX_FAIL_COUNT)
         };
     let manual_model = data.manual_consolidate.model.trim().to_string();
     if manual_model.is_empty() || manual_model.chars().any(char::is_control) {
@@ -605,6 +650,14 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
             "auto_consolidate.cooldown_minutes must be between {MIN_AUTO_CONSOLIDATE_COOLDOWN_MINUTES} and {MAX_AUTO_CONSOLIDATE_COOLDOWN_MINUTES}"
         );
     }
+    if data.auto_consolidate.min_idle_minutes > MAX_MIN_IDLE_MINUTES {
+        bail!("auto_consolidate.min_idle_minutes must be <= {MAX_MIN_IDLE_MINUTES}");
+    }
+    if !(MIN_MAX_FAIL_COUNT..=MAX_MAX_FAIL_COUNT).contains(&data.auto_consolidate.max_fail_count) {
+        bail!(
+            "auto_consolidate.max_fail_count must be between {MIN_MAX_FAIL_COUNT} and {MAX_MAX_FAIL_COUNT}"
+        );
+    }
     let Some(backend) = normalize_phase1_backend(&data.phase1.backend) else {
         bail!("phase1.backend must be `native` or `gateway`");
     };
@@ -672,6 +725,8 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
             min_sessions: data.auto_consolidate.min_sessions,
             max_hours: data.auto_consolidate.max_hours,
             cooldown_minutes: data.auto_consolidate.cooldown_minutes,
+            min_idle_minutes: data.auto_consolidate.min_idle_minutes,
+            max_fail_count: data.auto_consolidate.max_fail_count,
         },
         manual_consolidate: ManualConsolidateData {
             model: manual_model.to_string(),
@@ -782,6 +837,32 @@ where
             "auto_consolidate.cooldown_minutes".to_string(),
             EnvOverride {
                 env_var: ENV_AUTO_CONSOLIDATE_COOLDOWN_MINUTES.to_string(),
+                value: val.to_string(),
+            },
+        );
+    }
+    if let Some(raw) = env_get(ENV_MIN_IDLE_MINUTES)
+        && let Ok(val) = raw.trim().parse::<u64>()
+        && val <= MAX_MIN_IDLE_MINUTES
+    {
+        effective.auto_consolidate.min_idle_minutes = val;
+        env_overrides.insert(
+            "auto_consolidate.min_idle_minutes".to_string(),
+            EnvOverride {
+                env_var: ENV_MIN_IDLE_MINUTES.to_string(),
+                value: val.to_string(),
+            },
+        );
+    }
+    if let Some(raw) = env_get(ENV_MAX_FAIL_COUNT)
+        && let Ok(val) = raw.trim().parse::<i64>()
+        && (MIN_MAX_FAIL_COUNT..=MAX_MAX_FAIL_COUNT).contains(&val)
+    {
+        effective.auto_consolidate.max_fail_count = val;
+        env_overrides.insert(
+            "auto_consolidate.max_fail_count".to_string(),
+            EnvOverride {
+                env_var: ENV_MAX_FAIL_COUNT.to_string(),
                 value: val.to_string(),
             },
         );
@@ -1106,12 +1187,39 @@ impl Ctx {
             min_sessions: state.effective.auto_consolidate.min_sessions,
             max_hours: state.effective.auto_consolidate.max_hours,
             cooldown_minutes: state.cooldown_minutes,
+            min_idle_minutes: state.effective.auto_consolidate.min_idle_minutes,
+            max_fail_count: state.effective.auto_consolidate.max_fail_count,
         };
         self.manual_model = state.effective.manual_consolidate.model.clone();
         self.phase1 = state.effective.phase1.clone();
         self.phase1_model = state.effective.phase1.native_model.clone();
         self.phase2 = state.effective.phase2.clone();
         self.auto_update = state.effective.update.clone();
+    }
+
+    /// Minimum session idle duration in seconds before extraction eligibility (default `600.0`).
+    pub fn min_idle_secs(&self) -> f64 {
+        (self.auto_consolidate.min_idle_minutes as f64) * 60.0
+    }
+
+    /// Maximum Phase 1 failure count before a failed session is skipped (default `3`).
+    pub fn max_fail_count(&self) -> i64 {
+        self.auto_consolidate.max_fail_count
+    }
+
+    /// Effective Phase 2 gateway wire protocol: uses `phase2.gateway_protocol` when set,
+    /// otherwise inherits `phase1.gateway_protocol` (default `openai_responses`).
+    pub fn effective_phase2_gateway_protocol(&self) -> &str {
+        let p2 = self.phase2.gateway_protocol.trim();
+        if !p2.is_empty() {
+            return p2;
+        }
+        let p1 = self.phase1.gateway_protocol.trim();
+        if !p1.is_empty() {
+            p1
+        } else {
+            DEFAULT_PHASE1_GATEWAY_PROTOCOL
+        }
     }
 
     /// Effective per-session UTF-8 byte ceiling for Phase 1 staging:
@@ -1263,6 +1371,8 @@ mod tests {
                 min_sessions: 9,
                 max_hours: 48,
                 cooldown_minutes: 90,
+                min_idle_minutes: 15,
+                max_fail_count: 5,
             },
             manual_consolidate: ManualConsolidateData {
                 model: "Gemini Neon (High)".into(),
@@ -1584,5 +1694,114 @@ mod tests {
             live.current_time() > l0,
             "live clock must advance so consolidation duration_ms reflects real wall-clock time"
         );
+    }
+
+    #[test]
+    fn min_idle_minutes_and_max_fail_count_defaults_persistence_validation_and_env() {
+        let tmp = TempDir::new().unwrap();
+        let mem_root = tmp.path().join(".agy-memory");
+        let cfg_path = mem_root.join(CONFIG_FILENAME);
+
+        // Compiled defaults + Ctx helpers + phase2 protocol inheritance.
+        let ctx_def = Ctx::for_home(tmp.path());
+        assert_eq!(ctx_def.auto_consolidate.min_idle_minutes, 10);
+        assert_eq!(ctx_def.min_idle_secs(), 600.0);
+        assert_eq!(ctx_def.max_fail_count(), 3);
+        assert_eq!(ctx_def.effective_phase2_gateway_protocol(), PROTOCOL_OPENAI_RESPONSES);
+
+        // Inheriting phase1.gateway_protocol when phase2.gateway_protocol is "".
+        let mut cfg = ConfigData::default();
+        cfg.phase1.gateway_protocol = PROTOCOL_ANTHROPIC_MESSAGES.into();
+        cfg.phase2.gateway_protocol = String::new();
+        cfg.auto_consolidate.min_idle_minutes = 20;
+        cfg.auto_consolidate.max_fail_count = 5;
+        let saved = save_config_data(&mem_root, &cfg).unwrap();
+        assert_eq!(saved.auto_consolidate.min_idle_minutes, 20);
+        assert_eq!(saved.auto_consolidate.max_fail_count, 5);
+        assert_eq!(saved.phase2.gateway_protocol, "");
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(raw["auto_consolidate"]["min_idle_minutes"], 20);
+        assert_eq!(raw["auto_consolidate"]["max_fail_count"], 5);
+        assert_eq!(raw["phase2"]["gateway_protocol"], "");
+
+        let ctx_loaded = Ctx::for_home(tmp.path());
+        assert_eq!(ctx_loaded.min_idle_secs(), 1200.0);
+        assert_eq!(ctx_loaded.max_fail_count(), 5);
+        assert_eq!(ctx_loaded.effective_phase2_gateway_protocol(), PROTOCOL_ANTHROPIC_MESSAGES);
+
+        // Explicit phase2.gateway_protocol overrides phase1.
+        let mut cfg_p2 = saved.clone();
+        cfg_p2.phase2.gateway_protocol = PROTOCOL_OPENAI_CHAT.into();
+        save_config_data(&mem_root, &cfg_p2).unwrap();
+        let ctx_p2 = Ctx::for_home(tmp.path());
+        assert_eq!(ctx_p2.effective_phase2_gateway_protocol(), PROTOCOL_OPENAI_CHAT);
+
+        // Env overrides take precedence over persisted values (including min_idle_minutes = 0).
+        let envs: HashMap<&str, &str> = HashMap::from([
+            (ENV_MIN_IDLE_MINUTES, "0"),
+            (ENV_MAX_FAIL_COUNT, "7"),
+        ]);
+        let state = load_config_state_with_env(&cfg_path, |k| envs.get(k).map(|v| (*v).into()));
+        assert_eq!(state.config.auto_consolidate.min_idle_minutes, 20);
+        assert_eq!(state.effective.auto_consolidate.min_idle_minutes, 0);
+        assert_eq!(state.config.auto_consolidate.max_fail_count, 5);
+        assert_eq!(state.effective.auto_consolidate.max_fail_count, 7);
+        assert_eq!(
+            state.env_overrides["auto_consolidate.min_idle_minutes"].env_var,
+            ENV_MIN_IDLE_MINUTES
+        );
+        assert_eq!(
+            state.env_overrides["auto_consolidate.max_fail_count"].env_var,
+            ENV_MAX_FAIL_COUNT
+        );
+
+        // Invalid env values are ignored.
+        let bad_envs: HashMap<&str, &str> = HashMap::from([
+            (ENV_MIN_IDLE_MINUTES, "999999"),
+            (ENV_MAX_FAIL_COUNT, "0"),
+        ]);
+        let kept = load_config_state_with_env(&cfg_path, |k| bad_envs.get(k).map(|v| (*v).into()));
+        assert_eq!(kept.effective.auto_consolidate.min_idle_minutes, 20);
+        assert_eq!(kept.effective.auto_consolidate.max_fail_count, 5);
+        assert!(kept.env_overrides.is_empty());
+
+        // Validation rejects out-of-range values; 0 min_idle_minutes is allowed.
+        let mut zero_idle = ConfigData::default();
+        zero_idle.auto_consolidate.min_idle_minutes = 0;
+        assert!(save_config_data(&mem_root, &zero_idle).is_ok());
+
+        let mut bad_idle = ConfigData::default();
+        bad_idle.auto_consolidate.min_idle_minutes = MAX_MIN_IDLE_MINUTES + 1;
+        assert!(save_config_data(&mem_root, &bad_idle).is_err());
+
+        let mut bad_fail_low = ConfigData::default();
+        bad_fail_low.auto_consolidate.max_fail_count = 0;
+        assert!(save_config_data(&mem_root, &bad_fail_low).is_err());
+
+        let mut bad_fail_high = ConfigData::default();
+        bad_fail_high.auto_consolidate.max_fail_count = MAX_MAX_FAIL_COUNT + 1;
+        assert!(save_config_data(&mem_root, &bad_fail_high).is_err());
+
+        // Legacy config without min_idle_minutes / max_fail_count deserializes cleanly to defaults.
+        fs::write(
+            &cfg_path,
+            r#"{"version":1,"auto_consolidate":{"enabled":true,"model":"Gemini Helium (Low)","min_sessions":5,"max_hours":24,"cooldown_minutes":60}}"#,
+        )
+        .unwrap();
+        let legacy = load_config_state_with_env(&cfg_path, |_| None);
+        assert_eq!(legacy.effective.auto_consolidate.min_idle_minutes, DEFAULT_MIN_IDLE_MINUTES);
+        assert_eq!(legacy.effective.auto_consolidate.max_fail_count, DEFAULT_MAX_FAIL_COUNT);
+
+        // Out-of-range persisted values sanitize cleanly on load.
+        fs::write(
+            &cfg_path,
+            r#"{"version":1,"auto_consolidate":{"min_idle_minutes":999999,"max_fail_count":-2}}"#,
+        )
+        .unwrap();
+        let sanitized = load_config_state_with_env(&cfg_path, |_| None);
+        assert_eq!(sanitized.effective.auto_consolidate.min_idle_minutes, MAX_MIN_IDLE_MINUTES);
+        assert_eq!(sanitized.effective.auto_consolidate.max_fail_count, DEFAULT_MAX_FAIL_COUNT);
     }
 }

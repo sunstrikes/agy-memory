@@ -1,289 +1,433 @@
 {
   "upstream_repo": "https://github.com/openai/codex",
   "upstream_branch": "main",
-  "upstream_commit_sha": "52baeae2e1fde193e0f879f33ba5c5e39d385686",
-  "upstream_commit_date": "2026-12-23T08:15:05Z",
+  "upstream_commit_sha": "f8cc658d4616a071489aa0d2d67a04b57cb20412",
+  "upstream_commit_date": "2026-12-25T01:37:59Z",
   "upstream_license": "Apache-2.0",
-  "upstream_subtree": "codex-rs/memories",
-  "upstream_tree_url": "https://github.com/openai/codex/tree/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories",
-  "synced_at": "2026-12-23T08:57:00Z",
-  "file_count": 46,
+  "upstream_subtrees": [
+    "codex-rs/memories",
+    "codex-rs/ext/memories"
+  ],
+  "upstream_tree_urls": [
+    "https://github.com/openai/codex/tree/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories",
+    "https://github.com/openai/codex/tree/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories"
+  ],
+  "synced_at": "2026-12-25T04:00:00Z",
+  "file_count": 69,
   "files": [
     {
       "path": "codex-rs/memories/README.md",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/README.md",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/README.md",
       "bytes": 7488,
       "sha256": "c9c63a556b0b83dfcba11d78de4c9d8f0db77c452864d3ca5cd32e62f104cdff"
     },
     {
       "path": "codex-rs/memories/read/BUILD.bazel",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/read/BUILD.bazel",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/read/BUILD.bazel",
       "bytes": 120,
       "sha256": "18cca326f74867b0855cc166eb31cf8abf51d925a107cee58244f550b22b2e09"
     },
     {
       "path": "codex-rs/memories/read/Cargo.toml",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/read/Cargo.toml",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/read/Cargo.toml",
       "bytes": 419,
       "sha256": "e51d8384f3a844f0687b9ea4864e19286b3fec7edfee69bd365cd02fd42886b5"
     },
     {
       "path": "codex-rs/memories/read/src/citations.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/read/src/citations.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/read/src/citations.rs",
       "bytes": 2520,
       "sha256": "96549a57473f683a6c9d383a69bc30816ba177307dd2b01f6270eddfafa07156"
     },
     {
       "path": "codex-rs/memories/read/src/citations_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/read/src/citations_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/read/src/citations_tests.rs",
       "bytes": 2196,
       "sha256": "99bff775ed93feffb9a4d59e13b4329619bd6fe420ca29b5d72208d0a01f31a2"
     },
     {
       "path": "codex-rs/memories/read/src/lib.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/read/src/lib.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/read/src/lib.rs",
       "bytes": 449,
       "sha256": "08d65a132bcf11f439bf251620dedafcefbea713cf9e8569cfe4abcf6f23956a"
     },
     {
       "path": "codex-rs/memories/read/src/metrics.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/read/src/metrics.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/read/src/metrics.rs",
       "bytes": 64,
       "sha256": "ba10b5a9e344ca973946f9e313f5d02d5b263210e574f339f85adc95abc443f3"
     },
     {
       "path": "codex-rs/memories/read/src/usage.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/read/src/usage.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/read/src/usage.rs",
       "bytes": 2373,
       "sha256": "5010d10a5c10688ed7715ba7d937ed4e249d9ea7dae90675330ca17ca38705b0"
     },
     {
       "path": "codex-rs/memories/read/src/usage_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/read/src/usage_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/read/src/usage_tests.rs",
       "bytes": 1692,
       "sha256": "821d1aa43cbc1293c8f8f03ea8cc5f92d3f8f706bb6a0ef8bb9a66e8ea1e1284"
     },
     {
       "path": "codex-rs/memories/write/BUILD.bazel",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/BUILD.bazel",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/BUILD.bazel",
       "bytes": 227,
       "sha256": "ffd39c942fb8229ee7d7e948bd467702e5c0ca003be44f3a211403a3f04d3efd"
     },
     {
       "path": "codex-rs/memories/write/Cargo.toml",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/Cargo.toml",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/Cargo.toml",
       "bytes": 1716,
       "sha256": "841b3e4c16af23b0397544985dbdfaef880e85b0e6c23849f19689938600b8e5"
     },
     {
       "path": "codex-rs/memories/write/src/control.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/control.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/control.rs",
       "bytes": 3891,
       "sha256": "8489e8d76156804c151500cb6bfb54c4d4eeb23680f9c020676a5d300423a109"
     },
     {
       "path": "codex-rs/memories/write/src/guard.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/guard.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/guard.rs",
       "bytes": 2649,
       "sha256": "0f7f3d8380f608ab7c4d3850cac715bf1e762cd103d38e46331e6442e1891de3"
     },
     {
       "path": "codex-rs/memories/write/src/guard_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/guard_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/guard_tests.rs",
       "bytes": 2242,
       "sha256": "e594d0b868d4b10add7594908539d82d13b4e2534ddb63ebbbe130550da06c6c"
     },
     {
       "path": "codex-rs/memories/write/src/lib.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/lib.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/lib.rs",
       "bytes": 5184,
       "sha256": "566f74ca142c24d095ef17b251aecec9ad09788af5a6ab8248e66b2441bb748d"
     },
     {
       "path": "codex-rs/memories/write/src/metrics.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/metrics.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/metrics.rs",
       "bytes": 774,
       "sha256": "6755a09cc5dbeb9d389ad3caf11620e36ea3fc4bfe5cda5bfe85a0b6658c9894"
     },
     {
       "path": "codex-rs/memories/write/src/phase1.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/phase1.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/phase1.rs",
       "bytes": 28547,
       "sha256": "cbe96a91b8ab7079ffad81463b94024cb4aa5ecf4914c86a3bcaa46c7c90d1d4"
     },
     {
       "path": "codex-rs/memories/write/src/phase1_output.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/phase1_output.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/phase1_output.rs",
       "bytes": 2723,
       "sha256": "d9ee40a1367722dcdf6b4b743e2491fb9c921e68e86e54bde28b6fceb31cb7ee"
     },
     {
       "path": "codex-rs/memories/write/src/phase2.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/phase2.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/phase2.rs",
       "bytes": 23376,
       "sha256": "348a668c5f29561f07c884d37f887c4babf7e1914b74b47c9f4ce6087c6f4f43"
     },
     {
       "path": "codex-rs/memories/write/src/phase2_sandbox_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/phase2_sandbox_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/phase2_sandbox_tests.rs",
       "bytes": 3951,
       "sha256": "d948414982537d1cbad9a174caff548f195fd89ed33b15cedcedcf73abeb884d"
     },
     {
       "path": "codex-rs/memories/write/src/phase2_workspace_roots_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/phase2_workspace_roots_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/phase2_workspace_roots_tests.rs",
       "bytes": 3445,
       "sha256": "21ae686a2c80732cb490757a431eb5d789ccf494e9ea41d90f52859e6c03c967"
     },
     {
       "path": "codex-rs/memories/write/src/prompts.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/prompts.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/prompts.rs",
       "bytes": 6454,
       "sha256": "ae71fbd98fa0fe7bc0cf678ef908bfbdba915c21181c3a6cd3181a7efb98b9f1"
     },
     {
       "path": "codex-rs/memories/write/src/prompts_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/prompts_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/prompts_tests.rs",
       "bytes": 2538,
       "sha256": "9b2c8dcbc3ab875aa779665dbf02a311b0d5874ae7c01164d45d8dc0eeb96219"
     },
     {
       "path": "codex-rs/memories/write/src/rollout_input.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/rollout_input.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/rollout_input.rs",
       "bytes": 16373,
       "sha256": "0250e287ccbc94e0caff5deeae18ba1fef0de0d59f7f2e81511cc528883e8425"
     },
     {
       "path": "codex-rs/memories/write/src/rollout_input_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/rollout_input_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/rollout_input_tests.rs",
       "bytes": 4055,
       "sha256": "3e89f33b75fd24bae600cc5c2667f8564ddb163a7f587faa56ad416ac8cd445a"
     },
     {
       "path": "codex-rs/memories/write/src/runtime.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/runtime.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/runtime.rs",
       "bytes": 16184,
       "sha256": "9f98a1e18ffabe6cb82f3bf4967cc8055bff831e6846cc53c9a1b61006c08026"
     },
     {
       "path": "codex-rs/memories/write/src/start.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/start.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/start.rs",
       "bytes": 3657,
       "sha256": "412245fda4468250db81053889264e1234f8307a602c7d295b65af92d820a6c3"
     },
     {
       "path": "codex-rs/memories/write/src/startup_dual_write_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/startup_dual_write_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/startup_dual_write_tests.rs",
       "bytes": 6320,
       "sha256": "4976cbf1e41fdf2527cd3c337bef39fe84e0960ca0ee2835545c11cc67e1d8d9"
     },
     {
       "path": "codex-rs/memories/write/src/startup_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/startup_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/startup_tests.rs",
       "bytes": 69674,
       "sha256": "7f6486528afa2c9fbeeb02cfe1bf82412cd6d36fd195c84d7c9fa36a2990e9b2"
     },
     {
       "path": "codex-rs/memories/write/src/storage.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/storage.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/storage.rs",
       "bytes": 8223,
       "sha256": "8409711b3361dcb4dd9f3a80f2c4d76e7242452c09e5ec494c1c4865e536ac3f"
     },
     {
       "path": "codex-rs/memories/write/src/storage_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/storage_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/storage_tests.rs",
       "bytes": 5289,
       "sha256": "59f6e0c8264b6662ef7f2a83cff86f02a06f2f86a2e46db360ef0740b488d6fb"
     },
     {
       "path": "codex-rs/memories/write/src/workspace.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/workspace.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/workspace.rs",
       "bytes": 8443,
       "sha256": "4e3859b7c93e56fa96d91de8fcad19712d368ff61fc3bbf9f8de3179c5768a62"
     },
     {
       "path": "codex-rs/memories/write/src/workspace_lock.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/workspace_lock.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/workspace_lock.rs",
       "bytes": 1297,
       "sha256": "7f893ad997f6aad8f70f91e12eb2d1f961f03a6a6a330cfcbf43bcd1627dcd1d"
     },
     {
       "path": "codex-rs/memories/write/src/workspace_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/workspace_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/workspace_tests.rs",
       "bytes": 5603,
       "sha256": "b225ab14e9505b4fb68726c706cd65aec9d777f476707ea20c990dbe8210e8a7"
     },
     {
       "path": "codex-rs/memories/write/src/extensions/ad_hoc.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/extensions/ad_hoc.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/extensions/ad_hoc.rs",
       "bytes": 920,
       "sha256": "25683f3f5ba2f26e59fc2cef494d6d9ecddc0880171d93daa3479d390dcd70f9"
     },
     {
       "path": "codex-rs/memories/write/src/extensions/ad_hoc_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/extensions/ad_hoc_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/extensions/ad_hoc_tests.rs",
       "bytes": 1097,
       "sha256": "f47b8d4df877cb893591ed7cb88ab1898e1667564f2948010c12f371a1f75958"
     },
     {
       "path": "codex-rs/memories/write/src/extensions/mod.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/extensions/mod.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/extensions/mod.rs",
       "bytes": 237,
       "sha256": "b467d33a6660f012e186ca74a8d1363f950f9d064ea9fa9fc7c855242802432a"
     },
     {
       "path": "codex-rs/memories/write/src/extensions/prune.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/extensions/prune.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/extensions/prune.rs",
       "bytes": 3394,
       "sha256": "41ec307dc697cc2bfd9eb2928bc2fe2a121210cba7aeda0cf1fe1ecb2affe1f1"
     },
     {
       "path": "codex-rs/memories/write/src/extensions/prune_tests.rs",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/src/extensions/prune_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/src/extensions/prune_tests.rs",
       "bytes": 2921,
       "sha256": "199dc69c18a0260d42ba68caf6d47e79221b6590879331760c7e4e99c926fff9"
     },
     {
       "path": "codex-rs/memories/write/templates/extensions/ad_hoc/instructions.md",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/templates/extensions/ad_hoc/instructions.md",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/templates/extensions/ad_hoc/instructions.md",
       "bytes": 733,
       "sha256": "d36a36083d92f9d44efbd95e0e4b6e81d7d149e812f2bca2009b6dd4b8aa93e7"
     },
     {
       "path": "codex-rs/memories/write/templates/memories/consolidation.md",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/templates/memories/consolidation.md",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/templates/memories/consolidation.md",
       "bytes": 51237,
       "sha256": "1450e24f84c03375aa5114c6c0857f515395129dcc00f65263221d03866852a0"
     },
     {
       "path": "codex-rs/memories/write/templates/memories/consolidation_v2.md",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/templates/memories/consolidation_v2.md",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/templates/memories/consolidation_v2.md",
       "bytes": 3128,
       "sha256": "7334fdb4aa5d958bcff54568a375d0b0145c19a611a1a22faa6bf251a46a5f0e"
     },
     {
       "path": "codex-rs/memories/write/templates/memories/stage_one_input.md",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/templates/memories/stage_one_input.md",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/templates/memories/stage_one_input.md",
       "bytes": 401,
       "sha256": "2e54c74909238022305c269c862910bb29509fda8b58ce671ef011f8d6453047"
     },
     {
       "path": "codex-rs/memories/write/templates/memories/stage_one_input_v2.md",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/templates/memories/stage_one_input_v2.md",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/templates/memories/stage_one_input_v2.md",
       "bytes": 939,
       "sha256": "8fd4bb25fe6bd746b2d46ad841ac3a195d220c3da0cb9230615e2347c6ef853e"
     },
     {
       "path": "codex-rs/memories/write/templates/memories/stage_one_system.md",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/templates/memories/stage_one_system.md",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/templates/memories/stage_one_system.md",
       "bytes": 30449,
       "sha256": "cf795e8a2f5f52d333af2613bf1ff79178112f5fd2161cc181a8ddf52e59da33"
     },
     {
       "path": "codex-rs/memories/write/templates/memories/stage_one_system_v2.md",
-      "url": "https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories/write/templates/memories/stage_one_system_v2.md",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories/write/templates/memories/stage_one_system_v2.md",
       "bytes": 3153,
       "sha256": "334c0d51a2c63bd317dac074155fb3ecf0a56af8b00657736bab9c74222372b4"
+    },
+    {
+      "path": "codex-rs/ext/memories/BUILD.bazel",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/BUILD.bazel",
+      "bytes": 187,
+      "sha256": "968fd45a68476a1d5888f53412ba9eb519e98aeb8825fedb5c1bcbeb7b721db2"
+    },
+    {
+      "path": "codex-rs/ext/memories/Cargo.toml",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/Cargo.toml",
+      "bytes": 956,
+      "sha256": "b53ffe9567465a01a696bb0de03bcc9c3fcaa0052a0aab794143a025c778526c"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/backend.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/backend.rs",
+      "bytes": 5629,
+      "sha256": "34747c1758b650a9e8d0c65f2fa8ccd5712327f4c4e7896277a60586fce696b4"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/extension.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/extension.rs",
+      "bytes": 5773,
+      "sha256": "de24e71949ec5a48a2db7919bf091f3873b869bc3586a6108e13d0f12e856d0f"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/lib.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/lib.rs",
+      "bytes": 784,
+      "sha256": "a6c7915326ad8420a70ec838d7cd40184967505734e2179923deb13b43c5b653"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/local.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/local.rs",
+      "bytes": 3837,
+      "sha256": "09cc1da1eec7ff20435d9fd706c31abb73f46f77caade9a5fa0b2f86393365b0"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/local/ad_hoc_note.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/local/ad_hoc_note.rs",
+      "bytes": 4659,
+      "sha256": "836ca641a6e9b07e9ed2ec387002d7a4452943fda29c9086d8d2d29d640ec6fd"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/local/list.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/local/list.rs",
+      "bytes": 2706,
+      "sha256": "b6b8f241bd62941746aefa73362ef404d765342ed21d9704f9cfafc2395816dc"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/local/path.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/local/path.rs",
+      "bytes": 2076,
+      "sha256": "80831ef64919b66e1e8cfa5fd72899aa6843d744a051ad5f20bfa100d02f31b0"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/local/read.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/local/read.rs",
+      "bytes": 2827,
+      "sha256": "554d8e711497a64b00a09a1f1f1b80af97128eca540fb6bffae925fd1f2d1e58"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/local/search.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/local/search.rs",
+      "bytes": 10881,
+      "sha256": "b2849a4319031774dd45a5a08a65ec36e65937a5eda8aca7d1894f490be077be"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/metrics.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/metrics.rs",
+      "bytes": 1931,
+      "sha256": "fd2b214266643ce6b8afe74055da2d81e610cad8df2d521f95b2e24999e9ec01"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/prompts.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/prompts.rs",
+      "bytes": 2275,
+      "sha256": "05fd1987748219a053074b9d3a6f79647875eda289f544e6047abafce7d470ab"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/prompts_tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/prompts_tests.rs",
+      "bytes": 2446,
+      "sha256": "49dd40f0595aa9c743f89644b13f65f6cbfb52eabeaa8276278d5be5381125eb"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/schema.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/schema.rs",
+      "bytes": 1293,
+      "sha256": "7ecc56831ea7780ff8d21806644aa785574e81716eb7194fc7a8d7dc55a414be"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/tests.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/tests.rs",
+      "bytes": 22994,
+      "sha256": "d5b6239383494c23649cacdde5da4da36b3abe44cd9a1b7a5d7ad2e83c0e23df"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/tools/ad_hoc_note.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/tools/ad_hoc_note.rs",
+      "bytes": 2827,
+      "sha256": "473ff2a1cd49b6f9a9ab8864d6fdbfb8645756110406b2982f185cd916055eca"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/tools/list.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/tools/list.rs",
+      "bytes": 2871,
+      "sha256": "a36698e3d5956e1834a79cff3f72d604af410a68b98bcb67208256ba4b0dcb0b"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/tools/mod.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/tools/mod.rs",
+      "bytes": 3824,
+      "sha256": "8ac83b5237a2368a00bb4098a1cf9fe60cb1ef09d7c6559b8fa1133879f8921b"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/tools/read.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/tools/read.rs",
+      "bytes": 2813,
+      "sha256": "f150a479ef089376bf04b76c432151ebf8b8c00d8bc79aa9443cb1e90905b820"
+    },
+    {
+      "path": "codex-rs/ext/memories/src/tools/search.rs",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/src/tools/search.rs",
+      "bytes": 3603,
+      "sha256": "7ed64e663eac3e2e504f335c9cd97f5c7c3b69ccedab864d3e8cfcd9fcb414df"
+    },
+    {
+      "path": "codex-rs/ext/memories/templates/memories/read_path.md",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/templates/memories/read_path.md",
+      "bytes": 6593,
+      "sha256": "2bc7736029884b714860a6f0d6b2fd26598bba58f2213b787f01fe2a491f4326"
+    },
+    {
+      "path": "codex-rs/ext/memories/templates/memories/read_path_v2.md",
+      "url": "https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories/templates/memories/read_path_v2.md",
+      "bytes": 2099,
+      "sha256": "2f81fa2e89f341a1b7b3cf11ee7b855087c4ab84ddad920980475465ef28ff27"
     }
   ]
 }

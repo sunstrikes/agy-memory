@@ -61,6 +61,7 @@ impl BenchRecord {
         let last_usage = self.last_used_days_ago.map(|d| now - Duration::days(d));
         Stage1Record {
             thread_id: self.id.clone(),
+            first_seen_at: None,
             source_updated_at: generated_at,
             generated_at,
             raw_memory: format!("### {}\n{}", self.title, self.content),

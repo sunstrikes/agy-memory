@@ -40,10 +40,21 @@ const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function cloneConfig(c: ConfigData): ConfigData {
   return {
-    auto_consolidate: { ...DEFAULT_CONFIG.auto_consolidate, ...c.auto_consolidate },
+    auto_consolidate: {
+      ...DEFAULT_CONFIG.auto_consolidate,
+      ...c.auto_consolidate,
+      min_idle_minutes:
+        c.auto_consolidate.min_idle_minutes ?? DEFAULT_CONFIG.auto_consolidate.min_idle_minutes ?? 10,
+      max_fail_count:
+        c.auto_consolidate.max_fail_count ?? DEFAULT_CONFIG.auto_consolidate.max_fail_count ?? 3,
+    },
     manual_consolidate: { ...c.manual_consolidate },
     phase1: { ...DEFAULT_CONFIG.phase1, ...(c.phase1 ?? {}) },
-    phase2: { ...DEFAULT_CONFIG.phase2, ...(c.phase2 ?? {}) },
+    phase2: {
+      ...DEFAULT_CONFIG.phase2,
+      ...(c.phase2 ?? {}),
+      gateway_protocol: c.phase2?.gateway_protocol ?? '',
+    },
     update: { ...(c.update ?? DEFAULT_CONFIG.update) },
   };
 }
@@ -63,6 +74,8 @@ function configsEqual(a: ConfigData, b: ConfigData): boolean {
     aa.min_sessions === ba.min_sessions &&
     aa.max_hours === ba.max_hours &&
     aa.cooldown_minutes === ba.cooldown_minutes &&
+    (aa.min_idle_minutes ?? 10) === (ba.min_idle_minutes ?? 10) &&
+    (aa.max_fail_count ?? 3) === (ba.max_fail_count ?? 3) &&
     a.manual_consolidate.model === b.manual_consolidate.model &&
     ap.backend === bp.backend &&
     ap.native_model === bp.native_model &&
@@ -74,6 +87,7 @@ function configsEqual(a: ConfigData, b: ConfigData): boolean {
     ap.concurrency === bp.concurrency &&
     ap.fallback_to_native === bp.fallback_to_native &&
     ap2.gateway_model === bp2.gateway_model &&
+    (ap2.gateway_protocol ?? '') === (bp2.gateway_protocol ?? '') &&
     ap2.disable_thinking === bp2.disable_thinking &&
     ap2.reasoning_effort === bp2.reasoning_effort &&
     au.auto_enabled === bu.auto_enabled &&
@@ -117,6 +131,7 @@ export class ConfigTabView {
   private draftPhase1NativeCustom = false;
   private draftGatewayModelCustom = false;
   private draftPhase2GwModelCustom = false;
+  private phase2ProtoExplicit = false;
   private initializedFromServer = false;
   private lastVm: ConfigViewModel | null = null;
   private validationError: string | null = null;
@@ -133,6 +148,7 @@ export class ConfigTabView {
     this.draftPhase1NativeCustom = !presets.includes(this.draft.phase1.native_model);
     this.draftGatewayModelCustom = false;
     this.draftPhase2GwModelCustom = false;
+    this.phase2ProtoExplicit = Boolean((this.draft.phase2.gateway_protocol ?? '').trim());
     this.initializedFromServer = true;
     this.validationError = null;
   }
@@ -193,8 +209,19 @@ export class ConfigTabView {
       'auto_consolidate.cooldown_minutes',
       'AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES',
     );
+    const ovMinIdle = findOverride(
+      overrides,
+      'auto_consolidate.min_idle_minutes',
+      'AGY_MEMORY_MIN_IDLE_MINUTES',
+    );
+    const ovMaxFail = findOverride(
+      overrides,
+      'auto_consolidate.max_fail_count',
+      'AGY_MEMORY_MAX_FAIL_COUNT',
+    );
     const ovManualModel = findOverride(overrides, 'manual_consolidate.model', 'AGY_MEMORY_MANUAL_MODEL');
     const ovP2GwModel = findOverride(overrides, 'phase2.gateway_model', 'AGY_MEMORY_PHASE2_GATEWAY_MODEL');
+    const ovP2GwProto = findOverride(overrides, 'phase2.gateway_protocol', 'AGY_MEMORY_PHASE2_GATEWAY_PROTOCOL');
     const ovP2NoThink = findOverride(overrides, 'phase2.disable_thinking', 'AGY_MEMORY_PHASE2_DISABLE_THINKING');
     const ovP2Effort = findOverride(overrides, 'phase2.reasoning_effort', 'AGY_MEMORY_PHASE2_REASONING_EFFORT');
     const ovP1Backend = findOverride(overrides, 'phase1.backend', 'AGY_MEMORY_PHASE1_BACKEND');
@@ -213,6 +240,7 @@ export class ConfigTabView {
     const curGwModel = this.draft.phase1.gateway_model;
     const curGwInList = gwModels.some((m) => m.id === curGwModel);
     const curP2GwModel = this.draft.phase2.gateway_model;
+    const curP2GwProto = this.draft.phase2.gateway_protocol ?? '';
     const curP2GwInList = gwModels.some((m) => m.id === curP2GwModel);
     const effectiveP2GwModel = curP2GwModel.trim() || curGwModel.trim();
 
@@ -675,6 +703,54 @@ export class ConfigTabView {
               ${renderOverrideBadge(ovCooldown)}
             </div>
           </div>
+
+          <div class="form-row">
+            <label class="form-label" for="cfg-min-idle">
+              <span>最小空闲时间（分钟）</span>
+              <span class="form-hint">会话静默达到该时长后才允许提取（0–10080 分钟，默认 10；0 表示不等待空闲）</span>
+            </label>
+            <div class="form-control">
+              <div class="form-inline">
+                <input
+                  id="cfg-min-idle"
+                  type="number"
+                  min="0"
+                  max="10080"
+                  step="1"
+                  class="text-input"
+                  data-cfg-min-idle
+                  value="${this.draft.auto_consolidate.min_idle_minutes ?? 10}"
+                  style="width: 110px;"
+                />
+                <span class="muted">分钟</span>
+              </div>
+              ${renderOverrideBadge(ovMinIdle)}
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label" for="cfg-max-fail">
+              <span>单会话最大失败次数</span>
+              <span class="form-hint">Phase 1 连续提取失败达到此次数后停止自动重试（1–100 次，默认 3）</span>
+            </label>
+            <div class="form-control">
+              <div class="form-inline">
+                <input
+                  id="cfg-max-fail"
+                  type="number"
+                  min="1"
+                  max="100"
+                  step="1"
+                  class="text-input"
+                  data-cfg-max-fail
+                  value="${this.draft.auto_consolidate.max_fail_count ?? 3}"
+                  style="width: 110px;"
+                />
+                <span class="muted">次</span>
+              </div>
+              ${renderOverrideBadge(ovMaxFail)}
+            </div>
+          </div>
         </div>
 
         <div class="config-card" id="cfg-card-p2">
@@ -710,6 +786,22 @@ export class ConfigTabView {
                       }
                     </div>
                     ${renderOverrideBadge(ovP2GwModel)}
+                  </div>
+                </div>
+
+                <div class="form-row">
+                  <label class="form-label" for="cfg-p2-gw-proto">
+                    <span>Phase 2 接口协议</span>
+                    <span class="form-hint">留空则跟随 Phase 1 协议（当前：${escapeHtml(this.draft.phase1.gateway_protocol)}）；混用跨协议模型时可单独指定</span>
+                  </label>
+                  <div class="form-control">
+                    <select id="cfg-p2-gw-proto" class="select-input" data-cfg-p2-gw-proto style="min-width: 280px;">
+                      <option value="" ${!curP2GwProto ? 'selected' : ''}>跟随 Phase 1 (${escapeHtml(this.draft.phase1.gateway_protocol)})</option>
+                      <option value="openai_responses" ${curP2GwProto === 'openai_responses' ? 'selected' : ''}>OpenAI Responses (/v1/responses)</option>
+                      <option value="anthropic_messages" ${curP2GwProto === 'anthropic_messages' ? 'selected' : ''}>Anthropic Messages (/v1/messages)</option>
+                      <option value="openai_chat" ${curP2GwProto === 'openai_chat' ? 'selected' : ''}>OpenAI Chat Completions (/v1/chat/completions)</option>
+                    </select>
+                    ${renderOverrideBadge(ovP2GwProto)}
                   </div>
                 </div>
 
@@ -1067,7 +1159,7 @@ export class ConfigTabView {
     this.container.querySelector<HTMLSelectElement>('[data-cfg-p1-gw-proto]')?.addEventListener('change', (e) => {
       const val = (e.target as HTMLSelectElement).value as Phase1GatewayProtocol;
       this.draft.phase1.gateway_protocol = val;
-      this.syncDirtyText();
+      this.render();
     });
 
     this.container.querySelector<HTMLInputElement>('[data-cfg-p1-no-think]')?.addEventListener('change', (e) => {
@@ -1150,6 +1242,20 @@ export class ConfigTabView {
       this.syncDirtyText();
     });
 
+    this.container.querySelector<HTMLInputElement>('[data-cfg-min-idle]')?.addEventListener('input', (e) => {
+      const raw = (e.target as HTMLInputElement).value;
+      const num = raw.trim() === '' ? -1 : Number(raw);
+      this.draft.auto_consolidate.min_idle_minutes = Number.isFinite(num) ? Math.trunc(num) : -1;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector<HTMLInputElement>('[data-cfg-max-fail]')?.addEventListener('input', (e) => {
+      const raw = (e.target as HTMLInputElement).value;
+      const num = raw.trim() === '' ? 0 : Number(raw);
+      this.draft.auto_consolidate.max_fail_count = Number.isFinite(num) ? Math.trunc(num) : 0;
+      this.syncDirtyText();
+    });
+
     this.container.querySelector<HTMLSelectElement>('[data-cfg-p2-gw-model-select]')?.addEventListener('change', (e) => {
       const val = (e.target as HTMLSelectElement).value;
       if (val === CUSTOM_SENTINEL) {
@@ -1157,6 +1263,16 @@ export class ConfigTabView {
       } else {
         this.draftPhase2GwModelCustom = false;
         this.draft.phase2.gateway_model = val;
+        if (!this.phase2ProtoExplicit) {
+          if (val === '') {
+            this.draft.phase2.gateway_protocol = '';
+          } else {
+            const matched = this.lastVm?.gatewayProbe?.models.find((m) => m.id === val);
+            if (matched?.suggested_protocol) {
+              this.draft.phase2.gateway_protocol = matched.suggested_protocol;
+            }
+          }
+        }
       }
       this.validationError = null;
       this.render();
@@ -1167,6 +1283,13 @@ export class ConfigTabView {
 
     this.container.querySelector<HTMLInputElement>('[data-cfg-p2-gw-model-input]')?.addEventListener('input', (e) => {
       this.draft.phase2.gateway_model = (e.target as HTMLInputElement).value;
+      this.syncDirtyText();
+    });
+
+    this.container.querySelector<HTMLSelectElement>('[data-cfg-p2-gw-proto]')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value as Phase1GatewayProtocol | '';
+      this.draft.phase2.gateway_protocol = val;
+      this.phase2ProtoExplicit = true;
       this.syncDirtyText();
     });
 
@@ -1218,6 +1341,7 @@ export class ConfigTabView {
       this.draftPhase1NativeCustom = !presets.includes(this.draft.phase1.native_model);
       this.draftGatewayModelCustom = false;
       this.draftPhase2GwModelCustom = false;
+      this.phase2ProtoExplicit = false;
       this.validationError = null;
       this.render();
       this.callbacks.onResetDefaults?.();
@@ -1287,6 +1411,18 @@ export class ConfigTabView {
         this.render();
         return;
       }
+      const minIdleMinutes = this.draft.auto_consolidate.min_idle_minutes ?? 10;
+      if (!Number.isInteger(minIdleMinutes) || minIdleMinutes < 0 || minIdleMinutes > 10080) {
+        this.validationError = '最小空闲时间必须为 0 到 10080 之间的整数。';
+        this.render();
+        return;
+      }
+      const maxFailCount = this.draft.auto_consolidate.max_fail_count ?? 3;
+      if (!Number.isInteger(maxFailCount) || maxFailCount < 1 || maxFailCount > 100) {
+        this.validationError = '单会话最大失败次数必须为 1 到 100 之间的整数。';
+        this.render();
+        return;
+      }
       if (!Number.isInteger(this.draft.update.check_interval_hours) || this.draft.update.check_interval_hours < 1) {
         this.validationError = '后台检查间隔小时必须为不小于 1 的整数。';
         this.render();
@@ -1300,6 +1436,8 @@ export class ConfigTabView {
           min_sessions: this.draft.auto_consolidate.min_sessions,
           max_hours: this.draft.auto_consolidate.max_hours,
           cooldown_minutes: this.draft.auto_consolidate.cooldown_minutes,
+          min_idle_minutes: minIdleMinutes,
+          max_fail_count: maxFailCount,
         },
         manual_consolidate: {
           model: manualModel,

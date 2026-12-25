@@ -151,10 +151,16 @@ impl MemoryPaths {
 /// - `<YYYY-MM-DD>_<slug>-<hash4>` when `rollout_slug` produces a non-empty sanitized slug
 /// - `<YYYY-MM-DD>_<hash4>` otherwise
 ///
+/// Uses `record.first_seen_at.unwrap_or(record.source_updated_at)` for the UTC date prefix
+/// so resumed UUIDv4 sessions spanning UTC midnight keep stable filenames.
 /// The 4-char base62 hash derived from `thread_id` prevents same-day slug collisions while
 /// keeping names readable and matching the `<YYYY-MM-DD>_<slug>.md` layout in the design spec.
 pub fn rollout_summary_file_stem(record: &Stage1Record) -> String {
-    let date_prefix = record.source_updated_at.format("%Y-%m-%d").to_string();
+    let date_prefix = record
+        .first_seen_at
+        .unwrap_or(record.source_updated_at)
+        .format("%Y-%m-%d")
+        .to_string();
     let short_hash = short_thread_hash(&record.thread_id);
 
     let Some(raw_slug) = record.rollout_slug.as_deref() else {
@@ -186,8 +192,10 @@ pub fn remove_obsolete_v1_files(scope_root: &Path) -> Result<bool, CoreError> {
 
 /// Renders a compact cross-project global signal rollout (`<= 2048` UTF-8 bytes for
 /// repo-attached cross-project signals, or `<= 4096` UTF-8 bytes for standalone global
-/// sessions with `source_repo_id == None`). Reads `record.rollout_summary` (V2) falling
-/// back to `record.raw_memory` (existing DB rows).
+/// sessions with `source_repo_id == None`). Reads `record.raw_memory` (concise global
+/// signal) first, falling back to `record.rollout_summary` when `raw_memory` is empty
+/// (e.g. standalone global sessions). Over-budget bodies use UTF-8 safe head (40%) +
+/// tail (60%) truncation so final conclusions survive.
 pub fn render_global_signal_rollout(
     record: &Stage1Record,
     source_repo_id: Option<&str>,
@@ -230,10 +238,20 @@ pub fn render_global_signal_rollout(
     }
 
     let available = max_bytes - header.len();
-    if available > GLOBAL_SIGNAL_TRUNCATION_NOTICE.len() + 4 {
-        let body_budget = available - GLOBAL_SIGNAL_TRUNCATION_NOTICE.len();
-        let cut = prev_utf8_boundary(body, body_budget);
-        format!("{header}{}{GLOBAL_SIGNAL_TRUNCATION_NOTICE}", &body[..cut])
+    if available > GLOBAL_SIGNAL_TRUNCATION_NOTICE.len() + 5 {
+        let body_budget = available - GLOBAL_SIGNAL_TRUNCATION_NOTICE.len() - 1;
+        let head_budget = (body_budget * 2) / 5;
+        let tail_budget = body_budget - head_budget;
+        let head_end = prev_utf8_boundary(body, head_budget);
+        let mut tail_start = next_utf8_boundary(body, body.len().saturating_sub(tail_budget));
+        if tail_start < head_end {
+            tail_start = head_end;
+        }
+        format!(
+            "{header}{}{GLOBAL_SIGNAL_TRUNCATION_NOTICE}{}\n",
+            &body[..head_end],
+            &body[tail_start..]
+        )
     } else {
         let body_budget = available.saturating_sub(1);
         let cut = prev_utf8_boundary(body, body_budget);
@@ -241,25 +259,177 @@ pub fn render_global_signal_rollout(
     }
 }
 
-/// Extracts `<filename>.md` entries referenced via `rollout_summaries/<filename>.md`
+/// Extracts all `<filename>.md` entries referenced via `rollout_summaries/<filename>.md`
 /// inside `memory_summary.md`, stripping trailing Markdown/prose punctuation.
 pub fn extract_cited_rollout_filenames(summary_md: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     for caps in CITED_ROLLOUT_RE.captures_iter(summary_md) {
-        let raw = &caps[1];
-        let trimmed = raw.trim_end_matches(['.', '*']);
-        if trimmed.len() <= 3
-            || !trimmed.ends_with(".md")
-            || trimmed.starts_with('.')
-            || trimmed.contains("..")
-            || trimmed.contains('*')
-            || trimmed.contains('?')
-        {
-            continue;
+        if let Some(filename) = clean_cited_rollout_filename(&caps[1]) {
+            out.insert(filename);
         }
-        out.insert(trimmed.to_string());
     }
     out
+}
+
+/// Extracts `<filename>.md` entries cited in `summary_md` that belong to `scope_prefix`
+/// (e.g. `"global"` or `"projects/<repo_id>"`).
+///
+/// - Unscoped citations (`rollout_summaries/<file>.md`, `./rollout_summaries/<file>.md`)
+///   always count as local to `scope_prefix`.
+/// - Explicit same-scope citations (e.g. `global/rollout_summaries/<file>.md` when
+///   `scope_prefix == "global"`, or `projects/<repo>/rollout_summaries/<file>.md` when
+///   `scope_prefix == "projects/<repo>"` or `"<repo>"`) count as local.
+/// - Explicit cross-scope citations (e.g. `global/rollout_summaries/<file>.md` or
+///   `projects/<other>/rollout_summaries/<file>.md` inside a project summary) are ignored
+///   so validation does not flag valid cross-scope references as missing local files.
+pub fn extract_local_cited_rollout_filenames(
+    summary_md: &str,
+    scope_prefix: &str,
+) -> HashSet<String> {
+    let target = normalize_scope_prefix(scope_prefix);
+    let mut out = HashSet::new();
+
+    for caps in CITED_ROLLOUT_RE.captures_iter(summary_md) {
+        let Some(full_match) = caps.get(0) else {
+            continue;
+        };
+        let Some(filename) = clean_cited_rollout_filename(&caps[1]) else {
+            continue;
+        };
+
+        let explicit_scope = extract_explicit_scope_prefix(summary_md, full_match.start());
+        let is_local = match explicit_scope {
+            None => true,
+            Some(ref explicit) => scope_matches(explicit, &target),
+        };
+        if is_local {
+            out.insert(filename);
+        }
+    }
+    out
+}
+
+fn clean_cited_rollout_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches(['.', '*']);
+    if trimmed.len() <= 3
+        || !trimmed.ends_with(".md")
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn normalize_scope_prefix(scope_prefix: &str) -> String {
+    let mut s = scope_prefix.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s.trim_matches('/').to_string()
+}
+
+fn scope_matches(explicit: &str, target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    if explicit == target {
+        return true;
+    }
+    if target != "global" && !target.starts_with("projects/") {
+        return explicit == format!("projects/{target}");
+    }
+    false
+}
+
+fn extract_explicit_scope_prefix(summary_md: &str, match_start: usize) -> Option<String> {
+    if match_start == 0 {
+        return None;
+    }
+    let prev_byte = summary_md.as_bytes()[match_start - 1];
+    if prev_byte != b'/' && prev_byte != b'\\' {
+        return None;
+    }
+
+    let before = &summary_md[..match_start];
+    let mut prefix_start = 0usize;
+    for (idx, ch) in before.char_indices().rev() {
+        if is_citation_prefix_delimiter(ch) {
+            prefix_start = idx + ch.len_utf8();
+            break;
+        }
+    }
+    let raw = &before[prefix_start..];
+    let mut normalized = raw.replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_string();
+    }
+    let normalized = normalized.trim_end_matches('/');
+    if normalized.is_empty() || normalized == "." {
+        return None;
+    }
+    if normalized == "global" || normalized.ends_with("/global") {
+        return Some("global".to_string());
+    }
+    if let Some(rest) = normalized.strip_prefix("projects/")
+        && !rest.is_empty()
+        && !rest.contains('/')
+    {
+        return Some(format!("projects/{rest}"));
+    }
+    if let Some((_, rest)) = normalized.rsplit_once("/projects/")
+        && !rest.is_empty()
+        && !rest.contains('/')
+    {
+        return Some(format!("projects/{rest}"));
+    }
+    Some(normalized.to_string())
+}
+
+fn is_citation_prefix_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '`' | '\''
+                | '"'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | ':'
+                | '#'
+                | '!'
+                | '?'
+                | '。'
+                | '，'
+                | '、'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '《'
+                | '》'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+        )
 }
 
 fn prev_utf8_boundary(s: &str, max_bytes: usize) -> usize {
@@ -267,8 +437,19 @@ fn prev_utf8_boundary(s: &str, max_bytes: usize) -> usize {
         return s.len();
     }
     let mut idx = max_bytes;
-    while !s.is_char_boundary(idx) {
+    while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;
+    }
+    idx
+}
+
+fn next_utf8_boundary(s: &str, min_bytes: usize) -> usize {
+    if min_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = min_bytes;
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
     }
     idx
 }
@@ -533,6 +714,7 @@ mod tests {
         let ts = Utc.with_ymd_and_hms(2026, 5, 10, 9, 30, 0).unwrap();
         Stage1Record {
             thread_id: thread_id.to_string(),
+            first_seen_at: None,
             source_updated_at: ts,
             generated_at: ts,
             raw_memory: format!("raw memory for {thread_id}"),
@@ -577,6 +759,24 @@ mod tests {
 
         let no_slug = sample_record("thread-gamma", None);
         assert!(rollout_summary_file_stem(&no_slug).starts_with("2026-05-10_"));
+    }
+
+    #[test]
+    fn rollout_stem_uses_first_seen_at_for_midnight_stability() {
+        let first_seen = Utc.with_ymd_and_hms(2026, 5, 10, 23, 55, 0).unwrap();
+        let next_day = Utc.with_ymd_and_hms(2026, 5, 11, 0, 15, 0).unwrap();
+
+        let mut day1 = sample_record("uuid-resumed-session", Some("nightly-work"));
+        day1.first_seen_at = Some(first_seen);
+        day1.source_updated_at = first_seen;
+
+        let mut day2 = day1.clone();
+        day2.source_updated_at = next_day;
+
+        let stem1 = rollout_summary_file_stem(&day1);
+        let stem2 = rollout_summary_file_stem(&day2);
+        assert_eq!(stem1, stem2);
+        assert!(stem1.starts_with("2026-05-10_nightly_work-"));
     }
 
     #[test]
@@ -691,10 +891,10 @@ mod tests {
     }
 
     #[test]
-    fn render_global_signal_rollout_bounds_utf8_and_excludes_rollout_summary() {
+    fn render_global_signal_rollout_bounds_utf8_preserves_head_tail_and_excludes_rollout_summary() {
         let mut rec = sample_record("conv-global", Some("prefs"));
         rec.rollout_summary = "MUST_NOT_APPEAR_FULL_PROJECT_SUMMARY".to_string();
-        rec.raw_memory = format!("中文偏好 {}", "优".repeat(1200));
+        rec.raw_memory = format!("HEAD_PREF {} TAIL_CONCLUSION", "优".repeat(1200));
 
         let rendered = render_global_signal_rollout(&rec, Some("demo__1234abcd"));
         assert!(rendered.len() <= DEFAULT_GLOBAL_SIGNAL_MAX_BYTES);
@@ -702,6 +902,8 @@ mod tests {
         assert!(rendered.contains("updated_at: 2026-05-10T09:30:00+00:00"));
         assert!(rendered.contains("source_repo_id: demo__1234abcd"));
         assert!(rendered.contains("cwd: /workspace/project"));
+        assert!(rendered.contains("HEAD_PREF"));
+        assert!(rendered.contains("TAIL_CONCLUSION"));
         assert!(rendered.contains("[... truncated ...]"));
         assert!(!rendered.contains("MUST_NOT_APPEAR_FULL_PROJECT_SUMMARY"));
 
@@ -748,5 +950,47 @@ Ignore rollout_summaries/*.md and rollout_summaries/<file>.md and rollout_summar
         .map(ToString::to_string)
         .collect();
         assert_eq!(cited, expected);
+    }
+
+    #[test]
+    fn extract_local_cited_rollout_filenames_ignores_foreign_scope_prefixes() {
+        let project_summary = "\
+- rollout_summaries/2026-05-10_local.md — local unscoped
+- ./rollout_summaries/2026-05-10_dot_local.md — dot-local
+- projects/demo__1234/rollout_summaries/2026-05-10_same_scope.md — explicit same scope
+- global/rollout_summaries/2026-05-10_global_ref.md — cross-scope global reference
+- projects/other__9999/rollout_summaries/2026-05-10_foreign_proj.md — cross-scope other project
+- 参见rollout_summaries/2026-05-10_cjk_adjacent.md。
+";
+
+        let proj_local =
+            extract_local_cited_rollout_filenames(project_summary, "projects/demo__1234");
+        assert_eq!(
+            proj_local,
+            HashSet::from([
+                "2026-05-10_local.md".to_string(),
+                "2026-05-10_dot_local.md".to_string(),
+                "2026-05-10_same_scope.md".to_string(),
+                "2026-05-10_cjk_adjacent.md".to_string(),
+            ])
+        );
+
+        // Bare repo_id also works cleanly.
+        assert_eq!(
+            extract_local_cited_rollout_filenames(project_summary, "demo__1234"),
+            proj_local
+        );
+
+        // Global scope accepts unscoped + global/ and ignores projects/*/
+        let global_local = extract_local_cited_rollout_filenames(project_summary, "global");
+        assert_eq!(
+            global_local,
+            HashSet::from([
+                "2026-05-10_local.md".to_string(),
+                "2026-05-10_dot_local.md".to_string(),
+                "2026-05-10_global_ref.md".to_string(),
+                "2026-05-10_cjk_adjacent.md".to_string(),
+            ])
+        );
     }
 }

@@ -362,12 +362,6 @@ export class MemoryApiBridge {
     const args: Record<string, unknown> = { action: params.action };
     if (params.ids !== undefined) args.ids = params.ids;
     if (params.force_pinned !== undefined) args.force_pinned = params.force_pinned;
-    if (params.title !== undefined) args.title = params.title;
-    if (params.content !== undefined) args.content = params.content;
-    if (params.mem_type !== undefined) args.mem_type = params.mem_type;
-    if (params.project !== undefined) args.project = params.project;
-    if (params.scope !== undefined) args.scope = params.scope;
-    if (params.topic_key !== undefined) args.topic_key = params.topic_key;
     return this.call<MutateMemoryResponse>('ui_mutate_memory', args);
   }
 

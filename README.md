@@ -94,14 +94,15 @@ After installation, `agy plugin list` should show `agy-memory` with `1 skill, 2 
 
 | Feature | What it does | How to use |
 |---|---|---|
-| **Auto Save & Recall** | Saves key bugfixes, architecture decisions, and preferences locally in Engram (supports Chinese & English search) and brings relevant context into new sessions. | Works automatically during normal Antigravity chats. |
-| **Dual-Layer Codex V2** | Pure Codex V2 dual-layer layout under `~/.agy-memory/` (`memory_summary.md` + `rollout_summaries/` only; no `MEMORY.md` or `raw_memories.md`): `<= 9,000` B per project rollout, `<= 2 KB` cross-project signals under `global/rollout_summaries/`, strict summary caps (`< 10,000` B; `global <= 1000t / 3500c`, `project <= 1500t / 5200c`), and summary-cited retention (`project`: 90d cited / 30d uncited; `global`: 365d cited / 180d uncited). | Loaded automatically at session start; browse or revert in the sidebar panel. |
-| **Manual Consolidation** | Distills recent sessions (default: last 7 days, up to 20 sessions) into updated summaries + rollouts and syncs back to Engram. | Run `/consolidate-memory` in chat. |
-| **Auto Background Consolidation** | Triggers automatically when a repo accumulates `>= 5` new sessions or hasn't been consolidated for `>= 24h` (with `>= 1` new session), respecting persisted `cooldown_minutes` (default `60`, range `1-10080`). In Gateway mode, `SessionStart` spawns headless `agy-memory consolidate auto` with zero subagents; in Native mode, it triggers a background `Memory Consolidator` subagent. | Enabled by default; adjust or turn off in **记忆 → 配置**. |
-| **Gateway Direct Mode** | Runs headless `consolidate auto` (`prepare -> run-phase1 -> apply-phase1 -> run-phase2 -> finalize`) directly against your HTTP LLM gateway (e.g., local `codex-mixin` at `http://127.0.0.1:8241`) with Codex V2 per-scope `memory_summary.md` consolidation, independent `phase2` config (`gateway_model` fallback, `disable_thinking`, `reasoning_effort`), graduated truncation retries, and automatic native fallback re-staging at `42 KB / 720 lines`. | Switch backend, fetch `/v1/models`, and configure Phase 1 / Phase 2 in **记忆 → 配置**. |
-| **Ad-Hoc Notes (`extensions/ad_hoc/`)** | Stores authoritative user notes treated as `[ad-hoc note]` directives during Phase 2 consolidation; prunes `extensions/*/resources/*.md` after 14 days while keeping `ad_hoc/notes/` permanent. | Run `agy-memory note add/list/rm` or manage notes in the dashboard. |
-| **Cross-Store Forget & Reset** | Removes matching memories across handbooks, `rollout_summaries/`, `state.db`, and Engram (supports `--dry-run`), or resets a full scope cleanly. | Run `agy-memory forget` or `agy-memory reset --scope <scope> --yes`. |
-| **Sidebar Dashboard (`记忆`)** | Full-page UI in Antigravity's left sidebar with zero extra daemon: FTS5 search, pin, soft/hard delete memories; in-UI editing & ops panel; inspect handbooks & Git history; edit settings and hot-restart the UI server. | Click **记忆** in Antigravity's left sidebar (**记忆总览** / **双层手册** / **配置**). |
+| **Auto Save & Recall** | Saves key bugfixes, architecture decisions, and preferences locally in Engram (supports Chinese & English search) and injects `<agy-memory-context>` into new sessions. | Works automatically during normal Antigravity chats. |
+| **Dual-Layer Codex V2** | Full Codex V2 alignment (`codex-rs/memories/` + `codex-rs/ext/memories/`) with a dual-layer layout under `~/.agy-memory/` (`memory_summary.md` + `rollout_summaries/` only; no `MEMORY.md`, `raw_memories.md`, or `skills/`): `<= 9,000` B per project rollout, `<= 2 KB` cross-project signals under `global/rollout_summaries/`, strict summary caps (`< 10,000` B; `global <= 1000t / 3500c`, `project <= 1500t / 5200c`), summary-cited retention (`project`: 90d cited / 30d uncited; `global`: 365d cited / 180d uncited), and decoupled Phase 1/2 persistence (Phase 1 commits per session; Phase 2 failure rolls back only summary snapshots). | Loaded automatically at session start; browse read-only handbooks or Git history in the sidebar panel. |
+| **Dedicated Memory MCP Tools** | Exposes 4 local memory tools on `memory-ui` (`memory_list`, `memory_read`, `memory_search`, `memory_add_note`), automatically recording recall heat on reads and routing explicit remember/forget/correct requests to `extensions/ad_hoc/notes/` while keeping generated handbooks read-only. | Invoked automatically by agents when rollout detail or ad-hoc notes are needed. |
+| **Manual Consolidation** | Distills recent eligible sessions (default: last 7 days, up to 20 sessions, idle `>= 10m`, max `3` failed retries) into multi-scope summaries + rollouts and syncs back to Engram. | Run `/consolidate-memory` in chat. |
+| **Auto Background Consolidation** | Triggers automatically when a repo accumulates `>= 5` new sessions or has gone `>= 24h` without consolidation (with `>= 1` eligible session idle `>= 10m`), respecting persisted `cooldown_minutes` (default `60`, range `1-10080`). Gateway mode spawns headless `agy-memory consolidate auto` with zero subagents; Native mode launches a background `Memory Consolidator` subagent. | Enabled by default; adjust or disable in **记忆 → 配置**. |
+| **Gateway Direct Mode** | Runs headless `consolidate auto` (`prepare -> run-phase1 -> apply-phase1 -> run-phase2 -> finalize`) directly against your HTTP LLM gateway (`openai_responses`, `anthropic_messages`, or `openai_chat`, e.g., local `codex-mixin` at `http://127.0.0.1:8241`): dynamic Phase 1 context budgets, workspace-wide multi-turn tool-calling Phase 2 (`memory_list`/`read`/`search` + `write_memory_summary` + `finish_consolidation`) across `global/` and all dirty/orphan project scopes, independent `phase2` config (`gateway_model`, `gateway_protocol`, `disable_thinking`, `reasoning_effort`), decoupled Phase 1/2 persistence, and automatic native fallback re-staging at `42 KB / 720 lines`. | Switch backend, fetch `/v1/models`, and configure Phase 1 / Phase 2 in **记忆 → 配置**. |
+| **Extensions & Ad-Hoc Notes (`extensions/`)** | Stores authoritative user directives in `extensions/ad_hoc/notes/` (`[ad-hoc note]`) alongside generic `extensions/<ext>/instructions.md` and `resources/*.md`; prunes `resources/*.md` after 14 days (treating deleted resources as a forgetting signal) while keeping `ad_hoc/notes/` permanent. | Call `memory_add_note`, run `agy-memory note add/list/rm`, or manage notes in the dashboard. |
+| **Cross-Store Forget & Reset** | `agy-memory forget` removes matching memories across handbooks, `rollout_summaries/`, `state.db`, and Engram (supports `--dry-run`) and writes permanent `forgotten` tombstones so purged sessions never resurrect; `agy-memory reset --scope <scope> --yes [--keep-extensions]` wipes a scope cleanly while optionally keeping `extensions/`. | Run `agy-memory forget` or `agy-memory reset --scope <scope> --yes [--keep-extensions]`. |
+| **Sidebar Dashboard (`记忆`)** | Full-page UI in Antigravity's left sidebar with zero extra daemon: FTS5 search, pin, soft/hard delete memories; read-only viewer for machine-generated handbooks + Git history, ad-hoc note controls, and one-click **Clear Project Memory** (with 2-step confirmation); edit settings and hot-restart the UI server. | Click **记忆** in Antigravity's left sidebar (**记忆总览** / **双层手册** / **配置**). |
 | **Auto Updates** | Checks for updates for both `agy-memory` and `engram` with checksum verification and automatic rollback on failure (`stable` / `beta` channels). | Manage in **记忆 → 配置**, or run `agy-memory update`. |
 
 ## Benchmark vs Codex v2
@@ -153,32 +154,34 @@ cargo build --release -p memory-bench
 
 ## Configuration
 
-Most settings can be changed directly in **记忆 → 配置** (saved to `~/.agy-memory/config.json`, no Antigravity restart needed), including `auto_consolidate.cooldown_minutes` (`1-10080`, default `60`) and independent `phase2` gateway model / thinking / `reasoning_effort` (`low` | `medium` | `high`) options.
+Most settings can be changed directly in **记忆 → 配置** (saved to `~/.agy-memory/config.json`, no Antigravity restart needed), including `auto_consolidate.cooldown_minutes` (`1-10080`, default `60`), `min_idle_minutes` (default `10`), `max_fail_count` (default `3`), and independent `phase2` gateway model / protocol / thinking / `reasoning_effort` (`low` | `medium` | `high`) options.
 
 For quick overrides via environment variables:
 
 ```bash
-export AGY_MEMORY_AUTO_CONSOLIDATE=0               # Disable automatic background consolidation
+export AGY_MEMORY_AUTO_CONSOLIDATE=0                   # Disable automatic background consolidation
 export AGY_MEMORY_AUTO_CONSOLIDATE_COOLDOWN_MINUTES=60 # Override per-repo cooldown window
-export AGY_MEMORY_PHASE2_GATEWAY_MODEL=<model-id>  # Override Phase 2 gateway model (empty uses phase1)
-export AGY_MEMORY_PHASE2_REASONING_EFFORT=medium   # low | medium | high
-export AGY_MEMORY_AUTO_UPDATE=0                    # Disable background update checks
-export ENGRAM_DATA_DIR=/custom/path                # Use a custom Engram database directory
+export AGY_MEMORY_MIN_IDLE_MINUTES=10                  # Wait before consolidating recently active sessions
+export AGY_MEMORY_MAX_FAIL_COUNT=3                     # Max retries for failed Phase 1 sessions
+export AGY_MEMORY_PHASE2_GATEWAY_MODEL=<model-id>      # Override Phase 2 gateway model (empty uses phase1)
+export AGY_MEMORY_PHASE2_REASONING_EFFORT=medium       # low | medium | high
+export AGY_MEMORY_AUTO_UPDATE=0                        # Disable background update checks
+export ENGRAM_DATA_DIR=/custom/path                    # Use a custom Engram database directory
 ```
 
 ## Common Commands
 
 ```bash
-agy-memory status --cwd .                                    # Check Repo ID, budgets, lease, notes & failed count
-agy-memory consolidate auto --cwd .                          # Run headless gateway consolidation end-to-end
-agy-memory note add --slug <slug> --content "<note>"         # Add authoritative ad-hoc note (also: list, rm)
-agy-memory forget --query "<kw>" --dry-run                   # Preview cross-store removal (--session / --topic)
-agy-memory reset --scope <global|<repo_id>|all> --yes        # Wipe a scope across handbooks, state.db & Engram
-agy-memory gateway models                                    # List models from the configured gateway
-agy-memory update --check --target all                       # Check updates for agy-memory and engram
-agy-memory update --target agy_memory                        # Update agy-memory (use --target engram or all)
+agy-memory status --cwd .                                         # Check Repo ID, budgets, lease, notes & failed count
+agy-memory consolidate auto --cwd .                               # Run headless gateway consolidation end-to-end
+agy-memory note add --slug <slug> --content "<note>"              # Add authoritative ad-hoc note (also: list, rm)
+agy-memory forget --query "<kw>" --dry-run                        # Preview cross-store removal & tombstones (--session / --topic)
+agy-memory reset --scope <global|<repo_id>|all> --yes --keep-extensions # Wipe a scope while keeping extensions/ (omit flag to wipe all)
+agy-memory gateway models                                         # List models from the configured gateway
+agy-memory update --check --target all                            # Check updates for agy-memory and engram
+agy-memory update --target agy_memory                             # Update agy-memory (use --target engram or all)
 ```
 
 ## Credits & License
 
-Licensed under [Apache License 2.0](LICENSE). Consolidation architecture is adapted from [`openai/codex`](https://github.com/openai/codex/tree/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/memories) (see [`upstream/UPSTREAM_SYNC.md`](upstream/UPSTREAM_SYNC.md)).
+Licensed under [Apache License 2.0](LICENSE). Consolidation and local memory tool architecture are adapted from `openai/codex` ([`codex-rs/memories`](https://github.com/openai/codex/tree/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/memories) and [`codex-rs/ext/memories`](https://github.com/openai/codex/tree/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/ext/memories); see [`upstream/UPSTREAM_SYNC.md`](upstream/UPSTREAM_SYNC.md)).

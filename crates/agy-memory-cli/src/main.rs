@@ -88,6 +88,9 @@ enum Command {
         /// Explicit confirmation required for destructive reset.
         #[arg(long)]
         yes: bool,
+        /// Preserve `extensions/` (including `ad_hoc/notes/` and custom extensions) when resetting `all`.
+        #[arg(long)]
+        keep_extensions: bool,
     },
     /// Check for or apply updates for agy-memory and optionally engram.
     Update {
@@ -170,7 +173,7 @@ enum ConsolidateStep {
         #[arg(long)]
         concurrency: Option<usize>,
     },
-    /// Run scoped Phase 2 patch consolidation directly via the configured gateway API.
+    /// Run workspace-wide multi-turn Phase 2 consolidation directly via the configured gateway API.
     #[command(name = "run-phase2")]
     RunPhase2 {
         #[arg(long)]
@@ -315,11 +318,11 @@ fn main() -> ExitCode {
             };
             ("forget", res.and_then(|r| Ok(serde_json::to_value(r)?)))
         }
-        Command::Reset { scope, yes } => {
+        Command::Reset { scope, yes, keep_extensions } => {
             let res = if !yes {
                 Err(anyhow::anyhow!("refusing to reset scope `{scope}` without --yes"))
             } else {
-                control::reset_scope(&ctx, &scope)
+                control::reset_scope_with_opts(&ctx, &scope, keep_extensions)
             };
             ("reset", res)
         }

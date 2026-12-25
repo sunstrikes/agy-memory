@@ -42,7 +42,7 @@ export interface OverviewTabCallbacks {
   onRestore: (ids: number[]) => void;
   onHardDelete: (items: MemoryListItem[]) => void;
   onBatchPin: (ids: number[], pin: boolean) => void;
-  onOpenCreateMemory: () => void;
+  onClearProjectMemory: (engramProject: string) => void;
   onTriggerConsolidate: () => void;
   onReleaseLease: (runId: string) => void;
 }
@@ -86,11 +86,13 @@ export class OverviewTabView {
   private searchInput: HTMLInputElement | null = null;
   private clearSearchBtn: HTMLButtonElement | null = null;
   private projectSelect: HTMLSelectElement | null = null;
+  private clearProjectBtn: HTMLButtonElement | null = null;
   private typeSelect: HTMLSelectElement | null = null;
   private sortSelect: HTMLSelectElement | null = null;
   private importantBtn: HTMLButtonElement | null = null;
   private trashBtn: HTMLButtonElement | null = null;
   private callbacks: OverviewTabCallbacks;
+  private currentProject = '';
   private currentItems: MemoryListItem[] = [];
   private currentItemById = new Map<number, MemoryListItem>();
   private currentPageIds: number[] = [];
@@ -139,6 +141,7 @@ export class OverviewTabView {
           <button type="button" class="search-clear" data-ov-search-clear aria-label="清空搜索" style="display:none;">×</button>
         </div>
         <select class="select-input" data-ov-project aria-label="按项目筛选"></select>
+        <button type="button" class="btn btn-danger" data-ov-clear-project style="display:none;" disabled>${ICONS.trash}清除该项目记忆</button>
         <select class="select-input" data-ov-type aria-label="按类型筛选"></select>
         <button type="button" class="pill-toggle" data-ov-important>${ICONS.star}<span>仅看重要</span></button>
         <button type="button" class="pill-toggle" data-ov-trash>${ICONS.trash}<span data-ov-trash-label>回收站 (0)</span></button>
@@ -148,7 +151,6 @@ export class OverviewTabView {
           <option value="created">最新存入</option>
           <option value="updated">最近更新</option>
         </select>
-        <button type="button" class="btn btn-primary" data-ov-create>+ 新建记忆</button>
       </div>
       <div data-ov-bulk></div>
       <div class="panel" data-ov-table></div>
@@ -162,6 +164,7 @@ export class OverviewTabView {
     this.searchInput = this.container.querySelector('[data-ov-search]');
     this.clearSearchBtn = this.container.querySelector('[data-ov-search-clear]');
     this.projectSelect = this.container.querySelector('[data-ov-project]');
+    this.clearProjectBtn = this.container.querySelector('[data-ov-clear-project]');
     this.typeSelect = this.container.querySelector('[data-ov-type]');
     this.sortSelect = this.container.querySelector('[data-ov-sort]');
     this.importantBtn = this.container.querySelector('[data-ov-important]');
@@ -188,6 +191,13 @@ export class OverviewTabView {
       this.callbacks.onFilterChange({ project: this.projectSelect?.value ?? '' }, true);
     });
 
+    this.clearProjectBtn?.addEventListener('click', () => {
+      const proj = this.currentProject.trim();
+      if (proj) {
+        this.callbacks.onClearProjectMemory(proj);
+      }
+    });
+
     this.typeSelect?.addEventListener('change', () => {
       this.callbacks.onFilterChange({ mem_type: this.typeSelect?.value ?? '' }, true);
     });
@@ -205,10 +215,6 @@ export class OverviewTabView {
     this.trashBtn?.addEventListener('click', () => {
       const active = this.trashBtn?.classList.contains('active-danger') ?? false;
       this.callbacks.onFilterChange({ deleted_only: !active }, true);
-    });
-
-    this.container.querySelector('[data-ov-create]')?.addEventListener('click', () => {
-      this.callbacks.onOpenCreateMemory();
     });
 
     this.opsEl?.addEventListener('click', (e) => {
@@ -594,8 +600,10 @@ export class OverviewTabView {
             summaryBars.length > 0
               ? summaryBars
                   .map((s) => {
+                    const bytesOver = s.exists && s.bytes !== undefined && s.bytes >= 10_000;
+                    const isOver = s.over_budget || bytesOver;
                     const ratio = pct(s.est_tokens, s.max_tokens);
-                    const tone = budgetTone(s.est_tokens, s.max_tokens, s.over_budget);
+                    const tone = budgetTone(s.est_tokens, s.max_tokens, isOver);
                     return `
                       <div class="budget-row" title="${escapeHtml(s.label)}: ${s.chars}/${s.max_chars} 字符 · ${
                         s.est_tokens
@@ -605,8 +613,12 @@ export class OverviewTabView {
                             s.exists
                               ? s.valid_v1
                                 ? '<span class="badge badge-success" style="padding:0 5px;font-size:10px;">v1</span>'
-                                : '<span class="badge badge-warning" style="padding:0 5px;font-size:10px;">待检</span>'
+                                : '<span class="badge badge-warning" style="padding:0 5px;font-size:10px;" title="v1 / 4 标题格式异常">格式异常</span>'
                               : '<span class="badge badge-neutral" style="padding:0 5px;font-size:10px;">未建</span>'
+                          }${
+                            isOver
+                              ? ' <span class="badge badge-danger" style="padding:0 5px;font-size:10px;">超限</span>'
+                              : ''
                           }</span>
                           <span class="mono">${formatNumber(s.est_tokens)}/${formatNumber(
                             s.max_tokens,
@@ -688,6 +700,21 @@ export class OverviewTabView {
         this.projectSelect.innerHTML = optionsHtml;
       }
       this.projectSelect.value = vm.filter.project;
+    }
+
+    const selectedProject = vm.filter.project.trim();
+    this.currentProject = selectedProject;
+    if (this.clearProjectBtn) {
+      const hasProject = selectedProject !== '';
+      this.clearProjectBtn.style.display = hasProject ? 'inline-flex' : 'none';
+      this.clearProjectBtn.disabled = !hasProject;
+      if (hasProject) {
+        const isGlobal = selectedProject === 'global';
+        this.clearProjectBtn.innerHTML = `${ICONS.trash}${isGlobal ? '重置全局记忆' : '清除该项目记忆'}`;
+        this.clearProjectBtn.title = isGlobal
+          ? '重置 global 全局记忆'
+          : `清除项目 ${selectedProject} 的全部记忆`;
+      }
     }
 
     if (this.typeSelect) {
