@@ -1276,37 +1276,42 @@ fn gateway_run_phase2_scoped_patch_retry_truncation_and_auto_e2e() {
             }
             if req.get("tools").is_some() {
                 let msgs = req["messages"].as_array().cloned().unwrap_or_default();
-                let mut n = p2_calls_srv.lock().unwrap();
-                *n += 1;
-                let turn = *n;
-                if turn == 1 {
-                    // Turn 1: intentionally write an invalid summary (missing headings) to verify validation self-correction!
-                    return (
-                        200,
-                        json!({
-                            "choices": [{
-                                "finish_reason": "tool_calls",
-                                "message": {
-                                    "content": null,
-                                    "tool_calls": [{
-                                        "id": "call_1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "write_memory_summary",
-                                            "arguments": json!({
-                                                "scope": "global",
-                                                "content": "v1\nmissing required headings"
-                                            }).to_string()
-                                        }
-                                    }]
-                                }
-                            }],
-                            "usage": {"prompt_tokens": 20, "completion_tokens": 10}
-                        })
-                        .to_string(),
-                    );
-                }
-                if turn == 2 {
+                let first_user = msgs
+                    .iter()
+                    .find(|m| m["role"] == "user")
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                if first_user.contains("# Phase 2 Scope Consolidation: `global`") {
+                    let mut n = p2_calls_srv.lock().unwrap();
+                    *n += 1;
+                    let turn = *n;
+                    if turn == 1 {
+                        // Turn 1: intentionally write an invalid summary (missing headings) to verify validation self-correction!
+                        return (
+                            200,
+                            json!({
+                                "choices": [{
+                                    "finish_reason": "tool_calls",
+                                    "message": {
+                                        "content": null,
+                                        "tool_calls": [{
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "write_memory_summary",
+                                                "arguments": json!({
+                                                    "scope": "global",
+                                                    "content": "v1\nmissing required headings"
+                                                }).to_string()
+                                            }
+                                        }]
+                                    }
+                                }],
+                                "usage": {"prompt_tokens": 20, "completion_tokens": 10}
+                            })
+                            .to_string(),
+                        );
+                    }
                     let tool_msg = msgs
                         .iter()
                         .rev()
@@ -1323,33 +1328,20 @@ fn gateway_run_phase2_scoped_patch_retry_truncation_and_auto_e2e() {
                                 "finish_reason": "tool_calls",
                                 "message": {
                                     "content": null,
-                                    "tool_calls": [
-                                        {
-                                            "id": "call_2a",
-                                            "type": "function",
-                                            "function": {
-                                                "name": "write_memory_summary",
-                                                "arguments": json!({
-                                                    "scope": "global",
-                                                    "content": "v1\n\n## User Profile\nDev\n\n## User preferences\n- Always offline cargo\n\n## General Tips\n- concise\n\n## What's in Memory\n- style\n"
-                                                }).to_string()
-                                            }
-                                        },
-                                        {
-                                            "id": "call_2b",
-                                            "type": "function",
-                                            "function": {
-                                                "name": "write_memory_summary",
-                                                "arguments": json!({
-                                                    "scope": repo_id_srv,
-                                                    "content": "v1\n\n## User Profile\nRepo\n\n## User preferences\n- Offline cargo\n\n## General Tips\n- Run tests offline (`cargo --offline`)\n\n## What's in Memory\n- build\n"
-                                                }).to_string()
-                                            }
+                                    "tool_calls": [{
+                                        "id": "call_2a",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_memory_summary",
+                                            "arguments": json!({
+                                                "scope": "global",
+                                                "content": "v1\n\n## User Profile\nDev\n\n## User preferences\n- Always offline cargo\n\n## General Tips\n- concise\n\n## What's in Memory\n- style\n"
+                                            }).to_string()
                                         }
-                                    ]
+                                    }]
                                 }
                             }],
-                            "usage": {"prompt_tokens": 50, "completion_tokens": 40}
+                            "usage": {"prompt_tokens": 50, "completion_tokens": 25}
                         })
                         .to_string(),
                     );
@@ -1362,18 +1354,19 @@ fn gateway_run_phase2_scoped_patch_retry_truncation_and_auto_e2e() {
                             "message": {
                                 "content": null,
                                 "tool_calls": [{
-                                    "id": "call_3",
+                                    "id": "call_2b",
                                     "type": "function",
                                     "function": {
-                                        "name": "finish_consolidation",
+                                        "name": "write_memory_summary",
                                         "arguments": json!({
-                                            "summary": "Updated global and project summaries."
+                                            "scope": repo_id_srv,
+                                            "content": "v1\n\n## User Profile\nRepo\n\n## User preferences\n- Offline cargo\n\n## General Tips\n- Run tests offline (`cargo --offline`)\n\n## What's in Memory\n- build\n"
                                         }).to_string()
                                     }
                                 }]
                             }
                         }],
-                        "usage": {"prompt_tokens": 30, "completion_tokens": 15}
+                        "usage": {"prompt_tokens": 30, "completion_tokens": 25}
                     })
                     .to_string(),
                 );
@@ -1613,36 +1606,33 @@ fn gateway_default_openai_responses_phase1_retry_and_phase2_auto_e2e() {
                 return (200, sse);
             }
             if req.get("tools").and_then(Value::as_array).is_some() {
+                let first_user = req["input"][0]["content"].as_str().unwrap_or("");
+                let (cid, scope, content) = if first_user.contains("# Phase 2 Scope Consolidation: `global`") {
+                    (
+                        "fc_g",
+                        "global".to_string(),
+                        "v1\n\n## User Profile\nDev\n\n## User preferences\n- concise\n\n## General Tips\n- test\n\n## What's in Memory\n- global\n",
+                    )
+                } else {
+                    (
+                        "fc_p",
+                        repo_id_srv.clone(),
+                        "v1\n\n## User Profile\nRepo\n\n## User preferences\n- tests\n\n## General Tips\n- check pyflux3\n\n## What's in Memory\n- feed-model (pyflux3): 9aeab62\n",
+                    )
+                };
                 return (
                     200,
                     json!({
                         "status": "completed",
-                        "output": [
-                            {
-                                "type": "function_call",
-                                "call_id": "fc_g",
-                                "name": "write_memory_summary",
-                                "arguments": json!({
-                                    "scope": "global",
-                                    "content": "v1\n\n## User Profile\nDev\n\n## User preferences\n- concise\n\n## General Tips\n- test\n\n## What's in Memory\n- global\n"
-                                }).to_string()
-                            },
-                            {
-                                "type": "function_call",
-                                "call_id": "fc_p",
-                                "name": "write_memory_summary",
-                                "arguments": json!({
-                                    "scope": repo_id_srv,
-                                    "content": "v1\n\n## User Profile\nRepo\n\n## User preferences\n- tests\n\n## General Tips\n- check pyflux3\n\n## What's in Memory\n- feed-model (pyflux3): 9aeab62\n"
-                                }).to_string()
-                            },
-                            {
-                                "type": "function_call",
-                                "call_id": "fc_fin",
-                                "name": "finish_consolidation",
-                                "arguments": json!({"summary": "Updated global and project summaries."}).to_string()
-                            }
-                        ],
+                        "output": [{
+                            "type": "function_call",
+                            "call_id": cid,
+                            "name": "write_memory_summary",
+                            "arguments": json!({
+                                "scope": scope,
+                                "content": content
+                            }).to_string()
+                        }],
                         "usage": {"input_tokens": 100, "output_tokens": 80}
                     })
                     .to_string(),
@@ -1732,9 +1722,28 @@ fn phase2_graduated_truncation_retry_and_dormant_v1_cleanup_e2e() {
             if req.get("tools").and_then(Value::as_array).is_some() {
                 let first_user = req["input"][0]["content"].as_str().unwrap_or("");
                 assert!(
-                    !first_user.contains("Dirty/invalid/orphan scopes") || !first_user.lines().any(|l| l.starts_with("- Dirty/invalid/orphan scopes") && l.contains("dormant__11112222")),
+                    !first_user.contains("# Phase 2 Scope Consolidation: `dormant__11112222`"),
                     "dormant V1 cleanup must not mark dormant repo dirty for Phase 2: {first_user}"
                 );
+                if first_user.contains("# Phase 2 Scope Consolidation: `global`") {
+                    return (
+                        200,
+                        json!({
+                            "status": "completed",
+                            "output": [{
+                                "type": "function_call",
+                                "call_id": "fc_g",
+                                "name": "write_memory_summary",
+                                "arguments": json!({
+                                    "scope": "global",
+                                    "content": "v1\n\n## User Profile\nDev\n\n## User preferences\n- Codex V2\n\n## General Tips\n- Concise summary\n\n## What's in Memory\n- global\n"
+                                }).to_string()
+                            }],
+                            "usage": {"input_tokens": 50, "output_tokens": 25}
+                        })
+                        .to_string(),
+                    );
+                }
                 let max_out = req["max_output_tokens"].as_u64();
                 let effort = req.pointer("/reasoning/effort").and_then(Value::as_str).map(str::to_string);
                 p2_attempts_srv.lock().unwrap().push((max_out, effort));
@@ -1759,32 +1768,15 @@ fn phase2_graduated_truncation_retry_and_dormant_v1_cleanup_e2e() {
                     200,
                     json!({
                         "status": "completed",
-                        "output": [
-                            {
-                                "type": "function_call",
-                                "call_id": "fc_g",
-                                "name": "write_memory_summary",
-                                "arguments": json!({
-                                    "scope": "global",
-                                    "content": "v1\n\n## User Profile\nDev\n\n## User preferences\n- Codex V2\n\n## General Tips\n- Concise summary\n\n## What's in Memory\n- global\n"
-                                }).to_string()
-                            },
-                            {
-                                "type": "function_call",
-                                "call_id": "fc_p",
-                                "name": "write_memory_summary",
-                                "arguments": json!({
-                                    "scope": repo_id_srv,
-                                    "content": "v1\n\n## User Profile\nDev\n\n## User preferences\n- Codex V2\n\n## General Tips\n- Concise summary\n\n## What's in Memory\n- codex-v2\n"
-                                }).to_string()
-                            },
-                            {
-                                "type": "function_call",
-                                "call_id": "fc_fin",
-                                "name": "finish_consolidation",
-                                "arguments": json!({"summary": "Updated summaries after graduated truncation retries."}).to_string()
-                            }
-                        ],
+                        "output": [{
+                            "type": "function_call",
+                            "call_id": "fc_p",
+                            "name": "write_memory_summary",
+                            "arguments": json!({
+                                "scope": repo_id_srv,
+                                "content": "v1\n\n## User Profile\nDev\n\n## User preferences\n- Codex V2\n\n## General Tips\n- Concise summary\n\n## What's in Memory\n- codex-v2\n"
+                            }).to_string()
+                        }],
                         "usage": {"input_tokens": 80, "output_tokens": 40}
                     })
                     .to_string(),
@@ -1979,6 +1971,30 @@ fn phase2_workspace_multiturn_self_correction_and_no_changes_scopes_e2e() {
             }
             if req.get("tools").and_then(Value::as_array).is_some() {
                 let input_items = req["input"].as_array().cloned().unwrap_or_default();
+                let first_user = input_items
+                    .first()
+                    .and_then(|it| it["content"].as_str())
+                    .unwrap_or("");
+                if first_user.contains("# Phase 2 Scope Consolidation: `global`") {
+                    // Global scope is valid and unchanged: mark via no_changes_scopes.
+                    return (
+                        200,
+                        json!({
+                            "status": "completed",
+                            "output": [{
+                                "type": "function_call",
+                                "call_id": "fc_g_noop",
+                                "name": "finish_consolidation",
+                                "arguments": json!({
+                                    "summary": "Global unchanged.",
+                                    "no_changes_scopes": ["global"]
+                                }).to_string()
+                            }],
+                            "usage": {"input_tokens": 40, "output_tokens": 15}
+                        })
+                        .to_string(),
+                    );
+                }
                 let mut t = p2_turn_srv.lock().unwrap();
                 *t += 1;
                 let turn = *t;
@@ -2037,31 +2053,20 @@ fn phase2_workspace_multiturn_self_correction_and_no_changes_scopes_e2e() {
                 if fb_out.contains("missing required heading") && fb_out.contains("bytes") {
                     *saw_validation_srv.lock().unwrap() = true;
                 }
-                // Turn 3: self-correct project summary and mark global unchanged via no_changes_scopes
+                // Turn 3: self-correct project summary (auto-completes this scope on valid write).
                 return (
                     200,
                     json!({
                         "status": "completed",
-                        "output": [
-                            {
-                                "type": "function_call",
-                                "call_id": "fc_good_write",
-                                "name": "write_memory_summary",
-                                "arguments": json!({
-                                    "scope": repo_id_srv,
-                                    "content": "v1\n\n## User Profile\nRepo\n\n## User preferences\n- Async workers\n\n## General Tips\n- Verify worker shutdown\n\n## What's in Memory\n- worker pool migration\n"
-                                }).to_string()
-                            },
-                            {
-                                "type": "function_call",
-                                "call_id": "fc_finish",
-                                "name": "finish_consolidation",
-                                "arguments": json!({
-                                    "summary": "Updated project summary; global unchanged.",
-                                    "no_changes_scopes": ["global"]
-                                }).to_string()
-                            }
-                        ],
+                        "output": [{
+                            "type": "function_call",
+                            "call_id": "fc_good_write",
+                            "name": "write_memory_summary",
+                            "arguments": json!({
+                                "scope": repo_id_srv,
+                                "content": "v1\n\n## User Profile\nRepo\n\n## User preferences\n- Async workers\n\n## General Tips\n- Verify worker shutdown\n\n## What's in Memory\n- worker pool migration\n"
+                            }).to_string()
+                        }],
                         "usage": {"input_tokens": 90, "output_tokens": 50}
                     })
                     .to_string(),
@@ -2079,7 +2084,7 @@ fn phase2_workspace_multiturn_self_correction_and_no_changes_scopes_e2e() {
     ];
     let auto = env.json_with_env(&["consolidate", "auto", "--cwd", repo], None, &gw_env);
     assert_eq!(auto["status"], json!("finished"), "{auto}");
-    assert_eq!(auto["phase2"]["turns"], json!(3), "{auto}");
+    assert_eq!(auto["phase2"]["turns"], json!(4), "{auto}");
     assert_eq!(auto["phase2"]["retries_used"], json!(1), "{auto}");
     assert_eq!(auto["phase2"]["scopes_updated"], json!([repo_id]), "{auto}");
     assert!(*saw_read_diff.lock().unwrap(), "Turn 2 must see memory_read output of phase2_workspace_diff.md");

@@ -1038,6 +1038,13 @@ export class ConfigTabView {
               : ''
           }
           ${
+            eng?.error
+              ? `<div class="meta-item" style="grid-column: 1 / -1;"><span class="meta-key">engram 错误</span><span class="meta-val" style="color:var(--danger,#dc2626);">${escapeHtml(
+                  eng.error,
+                )}</span></div>`
+              : ''
+          }
+          ${
             agy?.release_notes
               ? `<div class="meta-item" style="grid-column: 1 / -1;"><span class="meta-key">更新说明</span><span class="meta-val" style="white-space:pre-wrap;">${escapeHtml(
                   agy.release_notes,

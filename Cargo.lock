@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agy-memory-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -206,7 +206,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codex-memory-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "regex",
@@ -453,7 +453,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memory-bench"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "agy-memory-cli",
  "anyhow",

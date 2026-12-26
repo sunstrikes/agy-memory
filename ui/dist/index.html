@@ -452,6 +452,7 @@ ${c?.update_available?` → <strong>${i(c.latest_tag||c.latest_version||"")}</st
 <span class="meta-key">上次检查时间</span>
 <span class="meta-val">${i(k(e.checked_at,!0))}</span></div>
 ${r?.error?`<div class="meta-item" style="grid-column: 1 / -1;"><span class="meta-key">agy-memory 错误</span><span class="meta-val" style="color:var(--danger,#dc2626);">${i(r.error)}</span></div>`:""}
+${c?.error?`<div class="meta-item" style="grid-column: 1 / -1;"><span class="meta-key">engram 错误</span><span class="meta-val" style="color:var(--danger,#dc2626);">${i(c.error)}</span></div>`:""}
 ${r?.release_notes?`<div class="meta-item" style="grid-column: 1 / -1;"><span class="meta-key">更新说明</span><span class="meta-val" style="white-space:pre-wrap;">${i(r.release_notes)}</span></div>`:""}
 </div>
 `:'<div class="muted" style="font-size:12px; margin-top:10px;">点击「检查更新」查询 sunstrikes/agy-memory 与 engram 最新 GitHub Release。</div>';return`
