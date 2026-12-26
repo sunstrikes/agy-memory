@@ -167,6 +167,7 @@ fn rich_session() -> Vec<Value> {
         planner("Decision: use rusqlite bundled to avoid system sqlite. 决定使用 bundled SQLite。"),
         json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "exit_code": 0,
                "created_at": "2026-12-20T08:00:07Z",
+               "git_branch": "main",
                "content": "Created At: x\nCompleted At: y\nCommand output:\nOn branch main\nOK_TOOL_EVIDENCE_MARKER 42 tests passed\n"}),
         tool_error(),
         planner("Fixed by installing build-essential; tests pass."),
@@ -460,7 +461,8 @@ fn full_consolidation_pipeline() {
     assert!(staged.contains("以后所有回复用中文"));
     assert!(staged.contains("linker `cc` not found"));
     assert!(staged.contains("OK_TOOL_EVIDENCE_MARKER"), "successful tool outputs must be preserved in tiered transcript");
-    assert!(staged.contains("rollout_primary_git_branch_hint: main"), "git branch must be captured");
+    let rich_staged = fs::read_to_string(staging.join("sessions/rich.md")).unwrap();
+    assert!(rich_staged.contains("rollout_primary_git_branch_hint: main"), "git branch must be captured on session unit: {rich_staged}");
     assert!(env.memory_root().join(".git").is_dir());
 
     // ---- apply-phase1
