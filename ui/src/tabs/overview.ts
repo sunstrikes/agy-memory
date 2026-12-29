@@ -9,6 +9,7 @@ import type {
 import {
   budgetTone,
   escapeHtml,
+  formatBytes,
   formatLocalTime,
   formatNumber,
   formatRelativeTime,
@@ -76,10 +77,18 @@ function pickSummaryBars(summaries: SummaryHealth[]): SummaryHealth[] {
   return picked;
 }
 
+function formatDurationMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || ms < 0) return '—';
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+}
+
 export class OverviewTabView {
   private container: HTMLElement | null = null;
-  private kpiEl: HTMLElement | null = null;
-  private opsEl: HTMLElement | null = null;
+  private corpusEl: HTMLElement | null = null;
+  private budgetEl: HTMLElement | null = null;
+  private opsCellEl: HTMLElement | null = null;
+  private opsPanelsEl: HTMLElement | null = null;
+  private recalledEl: HTMLElement | null = null;
   private toolbarMetaEl: HTMLElement | null = null;
   private bulkEl: HTMLElement | null = null;
   private tableEl: HTMLElement | null = null;
@@ -101,19 +110,11 @@ export class OverviewTabView {
   private currentHasNext = false;
   private currentOffset = 0;
   private currentLimit = 25;
-  private lastKpiOverview: OverviewData | null | undefined = undefined;
-  private lastKpiProject = '';
-  private lastKpiModeKey = '';
+  private lastCorpusKey = '';
+  private lastOpsKey = '';
+  private lastVm: OverviewViewModel | null = null;
   private failedDrawerOpen = false;
   private lastRunErrorOpen = false;
-  private lastOpsVm: {
-    ops: OpsStatus | null;
-    trig: boolean;
-    awaiting: boolean;
-    rel: boolean;
-    open: boolean;
-    errOpen: boolean;
-  } | null = null;
 
   constructor(callbacks: OverviewTabCallbacks) {
     this.callbacks = callbacks;
@@ -121,13 +122,17 @@ export class OverviewTabView {
 
   mount(container: HTMLElement, vm: OverviewViewModel): void {
     this.container = container;
-    this.lastKpiOverview = undefined;
-    this.lastKpiProject = '';
-    this.lastKpiModeKey = '';
-    this.lastOpsVm = null;
+    this.lastCorpusKey = '';
+    this.lastOpsKey = '';
+    this.lastVm = null;
     this.container.innerHTML = `
-      <div data-ov-kpi></div>
-      <div data-ov-ops></div>
+      <section class="telemetry-deck" aria-label="记忆健康与整理控制台">
+        <div class="telemetry-cell" data-ov-corpus></div>
+        <div class="telemetry-cell" data-ov-budget></div>
+        <div class="telemetry-cell" data-ov-ops></div>
+      </section>
+      <div data-ov-ops-panels></div>
+      <div data-ov-recalled></div>
       <div class="toolbar" data-ov-toolbar>
         <div class="search-box">
           <span class="search-icon">${ICONS.search}</span>
@@ -135,7 +140,7 @@ export class OverviewTabView {
             type="text"
             class="search-input"
             data-ov-search
-            placeholder="搜索标题、正文、主题键…"
+            placeholder="搜索标题、正文或主题键…"
             autocomplete="off"
           />
           <button type="button" class="search-clear" data-ov-search-clear aria-label="清空搜索" style="display:none;">×</button>
@@ -143,21 +148,24 @@ export class OverviewTabView {
         <select class="select-input" data-ov-project aria-label="按项目筛选"></select>
         <button type="button" class="btn btn-danger" data-ov-clear-project style="display:none;" disabled>${ICONS.trash}清除该项目记忆</button>
         <select class="select-input" data-ov-type aria-label="按类型筛选"></select>
-        <button type="button" class="pill-toggle" data-ov-important>${ICONS.star}<span>仅看重要</span></button>
-        <button type="button" class="pill-toggle" data-ov-trash>${ICONS.trash}<span data-ov-trash-label>回收站 (0)</span></button>
+        <button type="button" class="filter-toggle" data-ov-important>${ICONS.star}<span>仅看重要</span></button>
+        <button type="button" class="filter-toggle" data-ov-trash>${ICONS.trash}<span data-ov-trash-label>回收站 (0)</span></button>
         <span class="toolbar-spacer"></span>
         <select class="select-input" data-ov-sort aria-label="排序方式">
-          <option value="usage">召回最多</option>
-          <option value="created">最新存入</option>
-          <option value="updated">最近更新</option>
+          <option value="usage">按召回次数</option>
+          <option value="created">按存入时间</option>
+          <option value="updated">按最近更新</option>
         </select>
       </div>
       <div data-ov-bulk></div>
-      <div class="panel" data-ov-table></div>
+      <div class="ledger-panel" data-ov-table></div>
     `;
 
-    this.kpiEl = this.container.querySelector('[data-ov-kpi]');
-    this.opsEl = this.container.querySelector('[data-ov-ops]');
+    this.corpusEl = this.container.querySelector('[data-ov-corpus]');
+    this.budgetEl = this.container.querySelector('[data-ov-budget]');
+    this.opsCellEl = this.container.querySelector('[data-ov-ops]');
+    this.opsPanelsEl = this.container.querySelector('[data-ov-ops-panels]');
+    this.recalledEl = this.container.querySelector('[data-ov-recalled]');
     this.toolbarMetaEl = this.container.querySelector('[data-ov-trash-label]');
     this.bulkEl = this.container.querySelector('[data-ov-bulk]');
     this.tableEl = this.container.querySelector('[data-ov-table]');
@@ -217,7 +225,26 @@ export class OverviewTabView {
       this.callbacks.onFilterChange({ deleted_only: !active }, true);
     });
 
-    this.opsEl?.addEventListener('click', (e) => {
+    this.corpusEl?.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      const projBtn = target?.closest<HTMLButtonElement>('[data-kpi-project]');
+      if (projBtn) {
+        const proj = projBtn.dataset.kpiProject || '';
+        const next = this.currentProject === proj ? '' : proj;
+        this.callbacks.onFilterChange({ project: next }, true);
+      }
+    });
+
+    this.recalledEl?.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      const memBtn = target?.closest<HTMLButtonElement>('[data-kpi-memory]');
+      if (memBtn) {
+        const id = Number(memBtn.dataset.kpiMemory);
+        if (Number.isFinite(id)) this.callbacks.onOpenMemoryDetail(id);
+      }
+    });
+
+    this.opsCellEl?.addEventListener('click', (e) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest('[data-ops-trigger]')) {
         this.callbacks.onTriggerConsolidate();
@@ -230,47 +257,12 @@ export class OverviewTabView {
       }
       if (target?.closest('[data-ops-failed-toggle]')) {
         this.failedDrawerOpen = !this.failedDrawerOpen;
-        this.renderOps(
-          this.lastOpsVm
-            ? ({
-                ops: this.lastOpsVm.ops,
-                triggeringConsolidate: this.lastOpsVm.trig,
-                awaitingLeaseStart: this.lastOpsVm.awaiting,
-                releasingLease: this.lastOpsVm.rel,
-              } as OverviewViewModel)
-            : null,
-        );
+        if (this.lastVm) this.renderOpsCell(this.lastVm, true);
         return;
       }
       if (target?.closest('[data-ops-lastrun-toggle]')) {
         this.lastRunErrorOpen = !this.lastRunErrorOpen;
-        this.renderOps(
-          this.lastOpsVm
-            ? ({
-                ops: this.lastOpsVm.ops,
-                triggeringConsolidate: this.lastOpsVm.trig,
-                awaitingLeaseStart: this.lastOpsVm.awaiting,
-                releasingLease: this.lastOpsVm.rel,
-              } as OverviewViewModel)
-            : null,
-        );
-      }
-    });
-
-    // Event delegation avoids allocating ~150 per-row listeners on every render.
-    this.kpiEl?.addEventListener('click', (e) => {
-      const target = e.target as HTMLElement | null;
-      const projBtn = target?.closest<HTMLButtonElement>('[data-kpi-project]');
-      if (projBtn) {
-        const proj = projBtn.dataset.kpiProject || '';
-        const next = this.lastKpiProject === proj ? '' : proj;
-        this.callbacks.onFilterChange({ project: next }, true);
-        return;
-      }
-      const memBtn = target?.closest<HTMLButtonElement>('[data-kpi-memory]');
-      if (memBtn) {
-        const id = Number(memBtn.dataset.kpiMemory);
-        if (Number.isFinite(id)) this.callbacks.onOpenMemoryDetail(id);
+        if (this.lastVm) this.renderOpsCell(this.lastVm, true);
       }
     });
 
@@ -382,298 +374,321 @@ export class OverviewTabView {
 
   update(vm: OverviewViewModel): void {
     if (!this.container) return;
+    this.lastVm = vm;
     this.currentItems = vm.list?.items ?? [];
     this.currentItemById = new Map(this.currentItems.map((it) => [it.id, it]));
     this.currentSelectedIds = vm.selectedIds;
-    this.renderKpis(vm);
-    this.renderOps(vm);
+    this.currentProject = vm.filter.project.trim();
+    this.renderCorpusAndBudget(vm);
+    this.renderOpsCell(vm, false);
     this.syncToolbar(vm);
     this.renderBulkBar(vm);
     this.renderTable(vm);
   }
 
-  private renderOps(vm: OverviewViewModel | null): void {
-    if (!this.opsEl || !vm) return;
-    const ops = vm.ops;
-    const trig = vm.triggeringConsolidate;
-    const awaiting = vm.awaitingLeaseStart;
-    const rel = vm.releasingLease;
-    if (
-      this.lastOpsVm &&
-      this.lastOpsVm.ops === ops &&
-      this.lastOpsVm.trig === trig &&
-      this.lastOpsVm.awaiting === awaiting &&
-      this.lastOpsVm.rel === rel &&
-      this.lastOpsVm.open === this.failedDrawerOpen &&
-      this.lastOpsVm.errOpen === this.lastRunErrorOpen
-    ) {
-      return;
-    }
-    this.lastOpsVm = {
-      ops,
-      trig,
-      awaiting,
-      rel,
-      open: this.failedDrawerOpen,
-      errOpen: this.lastRunErrorOpen,
-    };
-    if (!ops) {
-      this.opsEl.innerHTML = '';
-      return;
-    }
-    const isGateway = ops.phase1_backend === 'gateway';
-    const lease = ops.active_lease;
-    const failed = ops.failed_sessions;
-    const lastRun = ops.last_run ?? null;
-    const showLastRunFailure = !lease && !awaiting && lastRun?.status === 'failed';
-    const lastRunTs = lastRun?.finished_at || lastRun?.started_at || '';
-    const lastRunDuration =
-      lastRun?.duration_ms !== null && lastRun?.duration_ms !== undefined && lastRun.duration_ms >= 0
-        ? lastRun.duration_ms >= 1000
-          ? `${(lastRun.duration_ms / 1000).toFixed(1)}s`
-          : `${lastRun.duration_ms}ms`
-        : '—';
-    const triggerDisabled = !isGateway || Boolean(lease) || trig || awaiting;
-    const triggerTitle = !isGateway
-      ? 'native 模式请在聊天中使用 /consolidate-memory'
-      : lease || awaiting
-        ? '当前已有运行中的整理任务'
-        : '在后台启动 agy-memory consolidate auto';
-
-    this.opsEl.innerHTML = `
-      <div class="ops-bar">
-        <span class="badge ${ops.backlog_global > 0 ? 'badge-warning' : 'badge-neutral'}">全局积压 ${formatNumber(ops.backlog_global)}</span>
-        <span class="badge badge-neutral mono">${escapeHtml(ops.phase1_backend)} · P2: ${escapeHtml(ops.phase2_model || '—')}</span>
-        ${
-          lease
-            ? `<span class="badge badge-info mono" title="开始: ${escapeHtml(formatLocalTime(lease.started_at))} · 到期: ${escapeHtml(formatLocalTime(lease.lease_expires_at))}">整理中 · ${escapeHtml(lease.run_id)} (${escapeHtml(lease.status)})</span>
-               <button type="button" class="btn btn-sm btn-warning" data-ops-release="${escapeHtml(lease.run_id)}" ${rel ? 'disabled' : ''}>${rel ? '释放中…' : '释放租约'}</button>`
-            : awaiting
-              ? `<span class="badge badge-info">后台整理启动中…</span>`
-              : `<span class="badge badge-success">无活动租约</span>`
-        }
-        ${
-          showLastRunFailure
-            ? `<button type="button" class="btn btn-sm btn-danger" data-ops-lastrun-toggle title="${escapeHtml(lastRun?.error_message || '')}">最近整理失败 (${escapeHtml(formatRelativeTime(lastRunTs))}) ${this.lastRunErrorOpen ? '▴' : '▾'}</button>`
-            : ''
-        }
-        ${
-          failed.length > 0
-            ? `<button type="button" class="btn btn-sm btn-danger" data-ops-failed-toggle>失败会话 (${failed.length}) ${this.failedDrawerOpen ? '▴' : '▾'}</button>`
-            : ''
-        }
-        <span class="toolbar-spacer"></span>
-        <button type="button" class="btn btn-sm ${isGateway && !lease && !awaiting ? 'btn-primary' : ''}" data-ops-trigger ${triggerDisabled ? 'disabled' : ''} title="${escapeHtml(triggerTitle)}">
-          ${trig || awaiting ? '启动中…' : '立即整理'}
-        </button>
-      </div>
-      ${
-        showLastRunFailure && this.lastRunErrorOpen && lastRun
-          ? `<div class="ops-failed-panel">
-              <div class="ops-failed-row">
-                <span><strong>最近整理失败</strong> · <span class="mono">${escapeHtml(lastRun.run_id)}</span> · ${escapeHtml(lastRun.repo_id || 'global')}</span>
-                <span class="muted">${escapeHtml(formatLocalTime(lastRunTs))} · 耗时 ${escapeHtml(lastRunDuration)}</span>
-              </div>
-              <pre class="ops-error-pre">${escapeHtml(lastRun.error_message || '未知错误')}</pre>
-            </div>`
-          : ''
-      }
-      ${
-        failed.length > 0 && this.failedDrawerOpen
-          ? `<div class="ops-failed-panel">
-              ${failed
-                .map(
-                  (f) => `<div class="ops-failed-row">
-                    <span><span class="mono">${escapeHtml(f.conversation_id)}</span> · ${escapeHtml(f.repo_id || 'global')} · 失败 ${f.fail_count} 次</span>
-                    <span class="muted" title="${escapeHtml(f.last_error || '')}">${escapeHtml((f.last_error || '').slice(0, 120))}</span>
-                  </div>`,
-                )
-                .join('')}
-            </div>`
-          : ''
-      }
-    `;
-  }
-
-  private renderKpis(vm: OverviewViewModel): void {
-    if (!this.kpiEl) return;
-    const modeKey = `${vm.ops?.phase1_backend ?? ''}|${vm.ops?.phase2_model ?? ''}|${vm.ops?.active_lease?.run_id ?? ''}|${vm.ops?.active_lease?.status ?? ''}|${vm.awaitingLeaseStart ? '1' : '0'}|${vm.ops?.last_run?.run_id ?? ''}|${vm.ops?.last_run?.status ?? ''}`;
-    if (
-      this.lastKpiOverview === vm.overview &&
-      this.lastKpiProject === vm.filter.project &&
-      this.lastKpiModeKey === modeKey
-    ) {
-      return;
-    }
-    this.lastKpiOverview = vm.overview;
-    this.lastKpiProject = vm.filter.project;
-    this.lastKpiModeKey = modeKey;
+  private renderCorpusAndBudget(vm: OverviewViewModel): void {
+    if (!this.corpusEl || !this.budgetEl || !this.recalledEl) return;
     const ov = vm.overview;
+    const key = `${ov ? `${ov.active_memories}|${ov.deleted_memories}|${ov.important_memories}|${ov.total_exact_recalls}|${ov.total_search_hits}|${ov.projects.length}|${ov.summaries.length}|${ov.top_recalled.length}` : 'null'}|${vm.filter.project}`;
+    if (key === this.lastCorpusKey) return;
+    this.lastCorpusKey = key;
+
     if (!ov) {
-      this.kpiEl.innerHTML = `
-        <div class="kpi-grid">
-          <div class="kpi-card"><div class="kpi-header">有效记忆总量</div><div class="kpi-value">—</div><div class="kpi-sub">加载中…</div></div>
-          <div class="kpi-card"><div class="kpi-header">累计精确召回</div><div class="kpi-value">—</div><div class="kpi-sub">加载中…</div></div>
-          <div class="kpi-card"><div class="kpi-header">开场摘要预算</div><div class="kpi-value">—</div><div class="kpi-sub">加载中…</div></div>
-          <div class="kpi-card"><div class="kpi-header">后台整理状态</div><div class="kpi-value">—</div><div class="kpi-sub">加载中…</div></div>
-        </div>
+      this.corpusEl.innerHTML = `
+        <div class="telemetry-head"><span class="telemetry-title">有效记忆</span></div>
+        <div class="telemetry-figure">—</div>
+        <div class="muted">正在加载索引…</div>
       `;
+      this.budgetEl.innerHTML = `
+        <div class="telemetry-head"><span class="telemetry-title">开场摘要预算</span></div>
+        <div class="muted">正在读取 memory_summary.md…</div>
+      `;
+      this.recalledEl.innerHTML = '';
       return;
     }
 
     const topProjects = [...ov.projects]
       .sort((a, b) => b.active_count - a.active_count)
-      .slice(0, 4);
+      .slice(0, 5);
 
-    const topRecalled = ov.top_recalled.slice(0, 2);
-    const summaryBars = pickSummaryBars(ov.summaries);
-
-    const lastCons = ov.last_consolidation;
-    const lastConsText = lastCons?.finished_at
-      ? `${formatRelativeTime(lastCons.finished_at)} · 处理 ${formatNumber(lastCons.sessions_processed)} 条`
-      : '暂无整理记录';
-
-    this.kpiEl.innerHTML = `
-      <div class="kpi-grid">
-        <div class="kpi-card">
-          <div class="kpi-header">
-            <span>有效记忆总量</span>
-            <span class="badge badge-info">重要 ${formatNumber(ov.important_memories)}</span>
-          </div>
-          <div class="kpi-value-row">
-            <span class="kpi-value">${formatNumber(ov.active_memories)}</span>
-            <span class="kpi-sub">回收站 ${formatNumber(ov.deleted_memories)}</span>
-          </div>
-          <div class="kpi-chips">
-            ${
-              topProjects.length > 0
-                ? topProjects
-                    .map(
-                      (p) =>
-                        `<button type="button" class="chip-btn ${
-                          vm.filter.project === p.name ? 'active' : ''
-                        }" data-kpi-project="${escapeHtml(p.name)}" title="按项目 ${escapeHtml(
-                          p.name,
-                        )} 筛选 (${p.active_count} 条)">${escapeHtml(p.name)} · ${formatNumber(
-                          p.active_count,
-                        )}</button>`,
-                    )
-                    .join('')
-                : `<span class="kpi-sub">暂无项目分布</span>`
-            }
-          </div>
-        </div>
-
-        <div class="kpi-card">
-          <div class="kpi-header">
-            <span>累计精确召回</span>
-            <span class="badge badge-neutral">搜索热度 ${formatNumber(ov.total_search_hits)}</span>
-          </div>
-          <div class="kpi-value-row">
-            <span class="kpi-value">${formatNumber(ov.total_exact_recalls)}</span>
-            <span class="kpi-sub">单条 get / timeline 计次</span>
-          </div>
-          <div class="kpi-chips">
-            ${
-              topRecalled.length > 0
-                ? topRecalled
-                    .map(
-                      (r) =>
-                        `<button type="button" class="chip-btn" data-kpi-memory="${r.id}" title="${escapeHtml(
-                          r.title,
-                        )} (${r.usage_count} 次)">${r.pinned ? '★ ' : ''}${escapeHtml(r.title)} · ${formatNumber(
-                          r.usage_count,
-                        )}</button>`,
-                    )
-                    .join('')
-                : `<span class="kpi-sub">暂无高频召回条目</span>`
-            }
-          </div>
-        </div>
-
-        <div class="kpi-card">
-          <div class="kpi-header">
-            <span>开场摘要预算</span>
-            <span class="kpi-sub">memory_summary.md</span>
-          </div>
-          ${
-            summaryBars.length > 0
-              ? summaryBars
-                  .map((s) => {
-                    const bytesOver = s.exists && s.bytes !== undefined && s.bytes >= 10_000;
-                    const isOver = s.over_budget || bytesOver;
-                    const ratio = pct(s.est_tokens, s.max_tokens);
-                    const tone = budgetTone(s.est_tokens, s.max_tokens, isOver);
-                    return `
-                      <div class="budget-row" title="${escapeHtml(s.label)}: ${s.chars}/${s.max_chars} 字符 · ${
-                        s.est_tokens
-                      }/${s.max_tokens} tokens · 注入 ${s.injection_count} 次">
-                        <div class="budget-meta">
-                          <span class="budget-label">${escapeHtml(s.label)} ${
-                            s.exists
-                              ? s.valid_v1
-                                ? '<span class="badge badge-success" style="padding:0 5px;font-size:10px;">v1</span>'
-                                : '<span class="badge badge-warning" style="padding:0 5px;font-size:10px;" title="v1 / 4 标题格式异常">格式异常</span>'
-                              : '<span class="badge badge-neutral" style="padding:0 5px;font-size:10px;">未建</span>'
-                          }${
-                            isOver
-                              ? ' <span class="badge badge-danger" style="padding:0 5px;font-size:10px;">超限</span>'
-                              : ''
-                          }</span>
-                          <span class="mono">${formatNumber(s.est_tokens)}/${formatNumber(
-                            s.max_tokens,
-                          )}t · 注入 ${formatNumber(s.injection_count)}</span>
-                        </div>
-                        <div class="progress-track">
-                          <div class="progress-fill ${tone}" style="width: ${ratio}%"></div>
-                        </div>
-                      </div>
-                    `;
-                  })
-                  .join('')
-              : `<div class="kpi-sub">暂无已生成的开场摘要</div>`
-          }
-        </div>
-
-        <div class="kpi-card">
-          <div class="kpi-header">
-            <span>后台整理积压</span>
-            <span class="badge ${ov.auto_consolidate_enabled ? 'badge-success' : 'badge-neutral'}">${
-              ov.auto_consolidate_enabled ? '自动已开启' : '自动已暂停'
-            }</span>
-          </div>
-          <div class="kpi-value-row">
-            <span class="kpi-value">${formatNumber(ov.backlog_sessions)}</span>
-            <span class="kpi-sub">待整理会话</span>
-          </div>
-          ${
-            vm.ops?.phase1_backend === 'gateway'
-              ? `<div class="kpi-sub" title="无头网关直连模式（复用 Phase 1 / Phase 2 网关模型）&#10;Phase 2 模型: ${escapeHtml(
-                  vm.ops.phase2_model || '—',
-                )}&#10;手动降级模型: ${escapeHtml(ov.manual_model)}">网关无头 · P2: ${escapeHtml(
-                  vm.ops.phase2_model || '—',
-                )}</div>`
-              : `<div class="kpi-sub" title="自动整理模型: ${escapeHtml(ov.auto_model)}&#10;手动整理模型: ${escapeHtml(
-                  ov.manual_model,
-                )}">模型: ${escapeHtml(ov.auto_model)}</div>`
-          }
-          <div class="kpi-sub" title="${escapeHtml(lastCons?.finished_at || '')}">${escapeHtml(lastConsText)}${
-            lastCons?.commit_sha ? ` · <span class="mono">${escapeHtml(lastCons.commit_sha.slice(0, 7))}</span>` : ''
-          }</div>
-          ${
-            vm.ops?.active_lease
-              ? `<div class="kpi-sub kpi-sub-info">后台整理中 · ${escapeHtml(vm.ops.active_lease.status)}</div>`
-              : vm.awaitingLeaseStart
-                ? `<div class="kpi-sub kpi-sub-info">后台整理启动中…</div>`
-                : vm.ops?.last_run?.status === 'failed'
-                  ? `<div class="kpi-sub kpi-sub-danger" title="${escapeHtml(vm.ops.last_run.error_message || '')}">最近尝试失败 (${escapeHtml(
-                      formatRelativeTime(vm.ops.last_run.finished_at || vm.ops.last_run.started_at),
-                    )}) · 见下方详情</div>`
-                  : ''
-          }
+    this.corpusEl.innerHTML = `
+      <div class="telemetry-head">
+        <span class="telemetry-title">有效记忆</span>
+        <span class="tag tag-accent">精确召回 ${formatNumber(ov.total_exact_recalls)}</span>
+      </div>
+      <div class="telemetry-figure-row">
+        <span class="telemetry-figure">${formatNumber(ov.active_memories)}</span>
+        <div class="telemetry-meta-list">
+          <span class="telemetry-meta-item">重要 <strong>${formatNumber(ov.important_memories)}</strong></span>
+          <span class="telemetry-meta-item">回收站 <strong>${formatNumber(ov.deleted_memories)}</strong></span>
         </div>
       </div>
+      <div class="project-index">
+        ${
+          topProjects.length > 0
+            ? topProjects
+                .map(
+                  (p) =>
+                    `<button type="button" class="index-tab ${
+                      vm.filter.project === p.name ? 'active' : ''
+                    }" data-kpi-project="${escapeHtml(p.name)}" title="筛选项目 ${escapeHtml(
+                      p.name,
+                    )}（${p.active_count} 条）"><span class="index-tab-name">${escapeHtml(
+                      p.name,
+                    )}</span><span class="index-tab-count">${formatNumber(p.active_count)}</span></button>`,
+                )
+                .join('')
+            : `<span class="muted">暂无项目分布</span>`
+        }
+      </div>
     `;
+
+    const summaryBars = pickSummaryBars(ov.summaries);
+    this.budgetEl.innerHTML = `
+      <div class="telemetry-head">
+        <span class="telemetry-title">开场摘要预算</span>
+        <span class="mono muted">memory_summary.md</span>
+      </div>
+      ${
+        summaryBars.length > 0
+          ? `<div class="meter-stack">
+              ${summaryBars
+                .map((s) => {
+                  const bytesOver = s.exists && s.bytes !== undefined && s.bytes >= 10_000;
+                  const isOver = s.over_budget || bytesOver;
+                  const ratio = pct(s.est_tokens, s.max_tokens);
+                  const tone = budgetTone(s.est_tokens, s.max_tokens, isOver);
+                  const bytesText = s.bytes !== undefined ? formatBytes(s.bytes) : '';
+                  const healthTag = !s.exists
+                    ? '<span class="tag tag-neutral">未建</span>'
+                    : isOver
+                      ? '<span class="tag tag-crimson">超限</span>'
+                      : !s.valid_v1
+                        ? '<span class="tag tag-brass" title="不符合 v1 四标题结构">格式异常</span>'
+                        : '<span class="tag tag-jade">v1</span>';
+                  return `
+                    <div class="meter-item" title="${escapeHtml(s.label)}：${s.chars}/${s.max_chars} 字符，${
+                      s.est_tokens
+                    }/${s.max_tokens} tokens${bytesText ? `，${bytesText}` : ''}，开场注入 ${s.injection_count} 次">
+                      <div class="meter-row">
+                        <span class="meter-name">
+                          <span class="meter-name-text">${escapeHtml(s.label)}</span>
+                          ${healthTag}
+                        </span>
+                        <span class="meter-stats">
+                          <span>${formatNumber(s.est_tokens)} / ${formatNumber(s.max_tokens)} t</span>
+                          <span>注入 ${formatNumber(s.injection_count)}</span>
+                        </span>
+                      </div>
+                      <div class="meter-track">
+                        <div class="meter-fill ${tone}" style="width: ${ratio}%"></div>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>`
+          : `<div class="muted">尚未生成开场摘要，首次整理后自动建立。</div>`
+      }
+    `;
+
+    const topRecalled = ov.top_recalled.slice(0, 3);
+    if (topRecalled.length > 0) {
+      this.recalledEl.innerHTML = `
+        <div class="recalled-ribbon">
+          <span class="recalled-label">高频召回（搜索热度 ${formatNumber(ov.total_search_hits)}）</span>
+          <div class="recalled-list">
+            ${topRecalled
+              .map(
+                (r) =>
+                  `<button type="button" class="recalled-item" data-kpi-memory="${r.id}" title="${escapeHtml(
+                    r.title,
+                  )}（精确召回 ${r.usage_count} 次）">${
+                    r.pinned ? `<span class="text-brass inline-icon">${ICONS.pinFilled}</span>` : ''
+                  }<span class="recalled-item-title">${escapeHtml(
+                    r.title,
+                  )}</span><span class="recalled-item-hits">${formatNumber(r.usage_count)}</span></button>`,
+              )
+              .join('')}
+          </div>
+        </div>
+      `;
+    } else {
+      this.recalledEl.innerHTML = '';
+    }
+  }
+
+  private renderOpsCell(vm: OverviewViewModel, force: boolean): void {
+    if (!this.opsCellEl || !this.opsPanelsEl) return;
+    const ov = vm.overview;
+    const ops = vm.ops;
+    const key = [
+      ov?.backlog_sessions ?? '',
+      ov?.auto_consolidate_enabled ?? '',
+      ov?.auto_model ?? '',
+      ov?.last_consolidation?.finished_at ?? '',
+      ov?.last_consolidation?.sessions_processed ?? '',
+      ops?.backlog_global ?? '',
+      ops?.phase1_backend ?? '',
+      ops?.phase2_model ?? '',
+      ops?.active_lease?.run_id ?? '',
+      ops?.active_lease?.status ?? '',
+      ops?.last_run?.run_id ?? '',
+      ops?.last_run?.status ?? '',
+      ops?.failed_sessions.length ?? 0,
+      vm.triggeringConsolidate ? 1 : 0,
+      vm.awaitingLeaseStart ? 1 : 0,
+      vm.releasingLease ? 1 : 0,
+      this.failedDrawerOpen ? 1 : 0,
+      this.lastRunErrorOpen ? 1 : 0,
+    ].join('|');
+    if (!force && key === this.lastOpsKey) return;
+    this.lastOpsKey = key;
+
+    if (!ov && !ops) {
+      this.opsCellEl.innerHTML = `
+        <div class="telemetry-head"><span class="telemetry-title">后台整理</span></div>
+        <div class="telemetry-figure">—</div>
+        <div class="muted">正在检测状态…</div>
+      `;
+      this.opsPanelsEl.innerHTML = '';
+      return;
+    }
+
+    const isGateway = ops?.phase1_backend === 'gateway';
+    const lease = ops?.active_lease ?? null;
+    const failed = ops?.failed_sessions ?? [];
+    const lastRun = ops?.last_run ?? null;
+    const showLastRunFailure = !lease && !vm.awaitingLeaseStart && lastRun?.status === 'failed';
+    const lastRunTs = lastRun?.finished_at || lastRun?.started_at || '';
+    const backlogCount = ops ? ops.backlog_global : (ov?.backlog_sessions ?? 0);
+
+    const triggerDisabled = !ops || !isGateway || Boolean(lease) || vm.triggeringConsolidate || vm.awaitingLeaseStart;
+    const triggerTitle = !ops
+      ? '正在同步状态'
+      : !isGateway
+        ? 'native 模式请在聊天中输入 /consolidate-memory'
+        : lease || vm.awaitingLeaseStart
+          ? '已有运行中的整理任务'
+          : '在后台运行 agy-memory consolidate auto';
+
+    const statusBadge = lease
+      ? `<span class="tag tag-accent">整理中</span>`
+      : vm.awaitingLeaseStart
+        ? `<span class="tag tag-accent">启动中</span>`
+        : ov?.auto_consolidate_enabled
+          ? `<span class="tag tag-jade">自动已开</span>`
+          : `<span class="tag tag-neutral">自动已停</span>`;
+
+    const backendDisplay = ops
+      ? isGateway
+        ? `网关无头 / ${ops.phase2_model || '默认模型'}`
+        : `原生代理 / ${ov?.auto_model || '默认模型'}`
+      : ov?.auto_model || '—';
+
+    const lastCons = ov?.last_consolidation;
+    const lastConsSummary = lastCons?.finished_at
+      ? `${formatRelativeTime(lastCons.finished_at)}（处理 ${formatNumber(lastCons.sessions_processed)} 条）`
+      : '尚无完成记录';
+
+    this.opsCellEl.innerHTML = `
+      <div class="telemetry-head">
+        <span class="telemetry-title">后台整理</span>
+        ${statusBadge}
+      </div>
+      <div class="ops-primary-row">
+        <div class="telemetry-figure-row">
+          <span class="telemetry-figure">${formatNumber(backlogCount)}</span>
+          <span class="muted">待整理会话</span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm ${isGateway && !lease && !vm.awaitingLeaseStart ? 'btn-primary' : ''}"
+          data-ops-trigger
+          ${triggerDisabled ? 'disabled' : ''}
+          title="${escapeHtml(triggerTitle)}"
+        >
+          ${vm.triggeringConsolidate || vm.awaitingLeaseStart ? '启动中…' : '立即整理'}
+        </button>
+      </div>
+      <div class="ops-meta-grid">
+        <div class="ops-meta-line">
+          <span class="muted">引擎</span>
+          <span class="ops-meta-val mono" title="${escapeHtml(backendDisplay)}">${escapeHtml(backendDisplay)}</span>
+        </div>
+        <div class="ops-meta-line">
+          <span class="muted">上次完成</span>
+          <span class="ops-meta-val" title="${escapeHtml(lastCons?.finished_at || '')}">${escapeHtml(lastConsSummary)}</span>
+        </div>
+      </div>
+      ${
+        lease || showLastRunFailure || failed.length > 0
+          ? `<div class="ops-actions-strip">
+              ${
+                lease
+                  ? `<span class="tag tag-accent mono" title="开始：${escapeHtml(formatLocalTime(lease.started_at))}，到期：${escapeHtml(
+                      formatLocalTime(lease.lease_expires_at),
+                    )}">${escapeHtml(lease.run_id)}</span>
+                     <button type="button" class="btn btn-sm btn-warning" data-ops-release="${escapeHtml(
+                       lease.run_id,
+                     )}" ${vm.releasingLease ? 'disabled' : ''}>${vm.releasingLease ? '释放中…' : '释放租约'}</button>`
+                  : ''
+              }
+              ${
+                showLastRunFailure
+                  ? `<button type="button" class="btn btn-sm btn-danger" data-ops-lastrun-toggle title="${escapeHtml(
+                      lastRun?.error_message || '',
+                    )}">最近失败（${escapeHtml(formatRelativeTime(lastRunTs))}）${this.lastRunErrorOpen ? '▴' : '▾'}</button>`
+                  : ''
+              }
+              ${
+                failed.length > 0
+                  ? `<button type="button" class="btn btn-sm btn-danger" data-ops-failed-toggle>失败会话 ${failed.length} ${
+                      this.failedDrawerOpen ? '▴' : '▾'
+                    }</button>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+    `;
+
+    const diagBlocks: string[] = [];
+    if (showLastRunFailure && this.lastRunErrorOpen && lastRun) {
+      diagBlocks.push(`
+        <div class="ops-failed-panel">
+          <div class="ops-failed-row">
+            <span><strong>最近整理失败</strong> <span class="mono">${escapeHtml(lastRun.run_id)}</span> (${escapeHtml(
+              lastRun.repo_id || 'global',
+            )})</span>
+            <span class="muted num">${escapeHtml(formatLocalTime(lastRunTs))}，耗时 ${escapeHtml(
+              formatDurationMs(lastRun.duration_ms),
+            )}</span>
+          </div>
+          <pre class="ops-error-pre">${escapeHtml(lastRun.error_message || '未知错误')}</pre>
+        </div>
+      `);
+    }
+    if (failed.length > 0 && this.failedDrawerOpen) {
+      diagBlocks.push(`
+        <div class="ops-failed-panel">
+          ${failed
+            .map(
+              (f) => `<div class="ops-failed-row">
+                <span><span class="mono">${escapeHtml(f.conversation_id)}</span> (${escapeHtml(
+                  f.repo_id || 'global',
+                )})，失败 ${f.fail_count} 次</span>
+                <span class="muted" title="${escapeHtml(f.last_error || '')}">${escapeHtml(
+                  (f.last_error || '').slice(0, 120),
+                )}</span>
+              </div>`,
+            )
+            .join('')}
+        </div>
+      `);
+    }
+    this.opsPanelsEl.innerHTML =
+      diagBlocks.length > 0 ? `<div class="ops-diagnostics">${diagBlocks.join('')}</div>` : '';
   }
 
   private syncToolbar(vm: OverviewViewModel): void {
@@ -691,9 +706,7 @@ export class OverviewTabView {
         `<option value="">全部项目${ov ? ` (${projects.length})` : ''}</option>`,
         ...projects.map(
           (p) =>
-            `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)} (${formatNumber(
-              p.active_count,
-            )}${p.search_hits > 0 ? ` · 搜${formatNumber(p.search_hits)}` : ''})</option>`,
+            `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)} (${formatNumber(p.active_count)})</option>`,
         ),
       ].join('');
       if (this.projectSelect.innerHTML !== optionsHtml) {
@@ -765,13 +778,13 @@ export class OverviewTabView {
           ${
             vm.filter.deleted_only
               ? `
-                <button type="button" class="btn btn-sm btn-primary" data-bulk-restore>${ICONS.restore}批量恢复</button>
-                <button type="button" class="btn btn-sm btn-danger" data-bulk-hard-delete>${ICONS.trash}批量永久清空</button>
+                <button type="button" class="btn btn-sm btn-primary" data-bulk-restore>${ICONS.restore}恢复</button>
+                <button type="button" class="btn btn-sm btn-danger" data-bulk-hard-delete>${ICONS.trash}永久清空</button>
               `
               : `
-                <button type="button" class="btn btn-sm" data-bulk-pin>${ICONS.pinFilled}批量置顶</button>
+                <button type="button" class="btn btn-sm" data-bulk-pin>${ICONS.pinFilled}置顶</button>
                 <button type="button" class="btn btn-sm" data-bulk-unpin>${ICONS.pin}取消置顶</button>
-                <button type="button" class="btn btn-sm btn-danger" data-bulk-soft-delete>${ICONS.trash}批量移入回收站</button>
+                <button type="button" class="btn btn-sm btn-danger" data-bulk-soft-delete>${ICONS.trash}移入回收站</button>
               `
           }
         </div>
@@ -785,7 +798,7 @@ export class OverviewTabView {
     if (vm.listError) {
       this.tableEl.innerHTML = `
         <div class="empty-state">
-          <div class="banner banner-danger" style="margin:0;">${ICONS.warning}<span>${escapeHtml(vm.listError)}</span></div>
+          <div class="banner banner-danger">${ICONS.warning}<span>${escapeHtml(vm.listError)}</span></div>
         </div>
       `;
       return;
@@ -794,7 +807,7 @@ export class OverviewTabView {
     if (vm.listLoading && !vm.list) {
       this.tableEl.innerHTML = `
         <div class="empty-state">
-          <div class="empty-title">正在加载记忆列表…</div>
+          <div class="empty-title">正在读取记忆账本…</div>
         </div>
       `;
       return;
@@ -808,11 +821,11 @@ export class OverviewTabView {
     if (items.length === 0) {
       this.tableEl.innerHTML = `
         <div class="empty-state">
-          <div class="empty-title">${vm.filter.deleted_only ? '回收站为空' : '未找到匹配的记忆条目'}</div>
+          <div class="empty-title">${vm.filter.deleted_only ? '回收站中没有记忆' : '没有匹配的记忆条目'}</div>
           <div>${
             vm.filter.deleted_only
-              ? '软删除的记忆会暂存在此处，可随时恢复或永久清空。'
-              : '可尝试放宽搜索词、项目或筛选条件。'
+              ? '移入回收站的记忆会保留在这里，可随时恢复或永久清空。'
+              : '调整搜索关键词、项目或筛选条件后再试。'
           }</div>
         </div>
       `;
@@ -828,8 +841,8 @@ export class OverviewTabView {
       .map((item) => {
         const checked = vm.selectedIds.has(item.id);
         const subtitle = item.topic_key || item.preview || '';
-        const timeTooltip = `存入: ${item.created_at}\n更新: ${item.updated_at}${
-          item.deleted_at ? `\n删除: ${item.deleted_at}` : ''
+        const timeTooltip = `存入：${item.created_at}\n更新：${item.updated_at}${
+          item.deleted_at ? `\n删除：${item.deleted_at}` : ''
         }`;
         return `
           <tr class="clickable-row ${checked ? 'selected-row' : ''}" data-row-id="${item.id}">
@@ -853,7 +866,7 @@ export class OverviewTabView {
                   <span class="cell-title" title="${escapeHtml(item.title)}">${escapeHtml(
                     item.title || `记忆 #${item.id}`,
                   )}</span>
-                  ${item.is_important ? `<span class="badge badge-info" style="padding:0 5px;font-size:10px;">重要</span>` : ''}
+                  ${item.is_important ? `<span class="tag tag-brass">重要</span>` : ''}
                 </div>
                 ${
                   subtitle
@@ -865,27 +878,27 @@ export class OverviewTabView {
               </div>
             </td>
             <td>
-              <div class="cell-badges">
-                <span class="badge badge-neutral">${escapeHtml(item.project || 'global')}</span>
-                <span class="badge ${typeToneClass(item.mem_type)}">${escapeHtml(typeLabel(item.mem_type))}</span>
+              <div class="cell-tags">
+                <span class="tag tag-neutral">${escapeHtml(item.project || 'global')}</span>
+                <span class="tag ${typeToneClass(item.mem_type)}">${escapeHtml(typeLabel(item.mem_type))}</span>
               </div>
             </td>
-            <td class="cell-time" title="${escapeHtml(timeTooltip)}">
+            <td class="cell-time col-num" title="${escapeHtml(timeTooltip)}">
               ${escapeHtml(formatLocalTime(item.created_at))}
               ${
                 item.revision_count > 1
-                  ? `<span class="cell-time-sub">v${item.revision_count} · ${escapeHtml(
+                  ? `<span class="cell-time-sub">第 ${item.revision_count} 版（${escapeHtml(
                       formatRelativeTime(item.updated_at),
-                    )}</span>`
+                    )}）</span>`
                   : ''
               }
             </td>
-            <td>
+            <td class="col-num">
               <div class="usage-cell" title="${escapeHtml(
-                item.last_usage ? `最近召回: ${item.last_usage}` : '尚未精确召回',
+                item.last_usage ? `最近召回：${item.last_usage}` : '尚未精确召回',
               )}">
                 <span class="usage-count ${item.usage_count > 0 ? 'hot' : ''}">${formatNumber(item.usage_count)}</span>
-                <span class="muted" style="font-size:11.5px;">${escapeHtml(formatRelativeTime(item.last_usage))}</span>
+                <span class="usage-recency">${escapeHtml(formatRelativeTime(item.last_usage))}</span>
               </div>
             </td>
             <td class="col-actions">
@@ -919,7 +932,7 @@ export class OverviewTabView {
     this.currentLimit = limit;
 
     this.tableEl.innerHTML = `
-      <div class="table-scroll" style="${vm.listLoading ? 'opacity:0.65;' : ''}">
+      <div class="table-scroll ${vm.listLoading ? 'is-loading' : ''}">
         <table class="data-table">
           <thead>
             <tr>
@@ -927,10 +940,10 @@ export class OverviewTabView {
                 <input type="checkbox" data-check-all ${allChecked ? 'checked' : ''} aria-label="全选本页" />
               </th>
               <th class="col-pin" title="置顶">置顶</th>
-              <th>标题 / 主题</th>
-              <th>项目 / 类型</th>
-              <th>存入时间</th>
-              <th>召回次数</th>
+              <th>标题与主题</th>
+              <th>项目与类型</th>
+              <th class="col-num">存入时间</th>
+              <th class="col-num">精确召回</th>
               <th class="col-actions">操作</th>
             </tr>
           </thead>
@@ -938,10 +951,10 @@ export class OverviewTabView {
         </table>
       </div>
       <div class="pagination">
-        <span>第 ${formatNumber(start)}–${formatNumber(end)} 条 / 共 ${formatNumber(total)} 条</span>
+        <span>显示第 ${formatNumber(start)}–${formatNumber(end)} 条，共 ${formatNumber(total)} 条</span>
         <div class="pagination-controls">
           <button type="button" class="btn btn-sm" data-page-prev ${hasPrev ? '' : 'disabled'}>上一页</button>
-          <span class="muted">第 ${currentPage} / ${totalPages} 页</span>
+          <span class="muted">${currentPage} / ${totalPages}</span>
           <button type="button" class="btn btn-sm" data-page-next ${hasNext ? '' : 'disabled'}>下一页</button>
         </div>
       </div>

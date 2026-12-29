@@ -1,4 +1,4 @@
-import { escapeHtml } from '../utils';
+import { escapeHtml, ICONS } from '../utils';
 
 export type ToastKind = 'success' | 'error' | 'warning' | 'info';
 
@@ -49,7 +49,7 @@ export class ToastManager {
         (t) => `
       <div class="toast toast-${t.kind}" role="status">
         <div class="toast-msg">${escapeHtml(t.message)}</div>
-        <button class="btn-icon" type="button" data-toast-close="${t.id}" aria-label="关闭通知">×</button>
+        <button class="btn-icon" type="button" data-toast-close="${t.id}" aria-label="关闭通知">${ICONS.close}</button>
       </div>`,
       )
       .join('');

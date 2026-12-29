@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::config::{BACKEND_GATEWAY, Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
 use crate::engram::EngramReader;
+use crate::external_sessions::ExternalSourceKind;
 use crate::hooks::{
     BACKLOG_WINDOW_DAYS, evaluate_auto_consolidate_for_repo, is_valid_v2_summary_structure,
 };
@@ -205,6 +206,24 @@ pub fn status(ctx: &Ctx, cwd: &Path) -> Result<Value> {
             "manual": ctx.manual_model,
             "auto": ctx.auto_consolidate.model,
         },
+        "external_sources": {
+            "claude_code": {
+                "enabled": ctx.external_sources.claude_code.enabled,
+                "roots": ctx.external_source_roots(ExternalSourceKind::ClaudeCode, None),
+                "roots_exist": ctx.external_source_roots(ExternalSourceKind::ClaudeCode, None).iter().any(|p| p.is_dir()),
+            },
+            "dsh": {
+                "enabled": ctx.external_sources.dsh.enabled,
+                "roots": ctx.external_source_roots(ExternalSourceKind::Dsh, None),
+                "roots_exist": ctx.external_source_roots(ExternalSourceKind::Dsh, None).iter().any(|p| p.is_dir()),
+            },
+            "codex": {
+                "enabled": ctx.external_sources.codex.enabled,
+                "include_archived": ctx.external_sources.codex.include_archived,
+                "roots": ctx.external_source_roots(ExternalSourceKind::Codex, None),
+                "roots_exist": ctx.external_source_roots(ExternalSourceKind::Codex, None).iter().any(|p| p.is_dir()),
+            },
+        },
     }))
 }
 
@@ -321,6 +340,19 @@ pub fn render_human(v: &Value) -> String {
             "Models: manual={}, auto={}",
             models["manual"].as_str().unwrap_or("?"),
             models["auto"].as_str().unwrap_or("?"),
+        ));
+    }
+    if let Some(ext) = v.get("external_sources") {
+        let fmt_src = |key: &str| {
+            let on = ext[key]["enabled"].as_bool().unwrap_or(false);
+            let exists = ext[key]["roots_exist"].as_bool().unwrap_or(false);
+            format!("{key}={}({})", if on { "on" } else { "off" }, if exists { "found" } else { "missing" })
+        };
+        out.push(format!(
+            "External sources: {} | {} | {}",
+            fmt_src("claude_code"),
+            fmt_src("dsh"),
+            fmt_src("codex"),
         ));
     }
     out.join("\n")

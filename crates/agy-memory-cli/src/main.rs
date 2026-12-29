@@ -3,12 +3,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agy_memory_cli::config::Ctx;
-use agy_memory_cli::consolidate::{self, PrepareOpts};
+use agy_memory_cli::consolidate::{self, ImportRunOpts, PrepareOpts};
 use agy_memory_cli::control;
+use agy_memory_cli::external_sessions::parse_external_sources_arg;
 use agy_memory_cli::gateway;
 use agy_memory_cli::hooks::{HookKind, run_hook_stdio};
 use agy_memory_cli::mcp_ui;
 use agy_memory_cli::repo_id::resolve_repo;
+use agy_memory_cli::sessions::{
+    ExternalScanFilter, SourceSelection, render_external_scan_human, scan_external_sessions,
+};
 use agy_memory_cli::status;
 use agy_memory_cli::updater;
 use clap::{ArgGroup, Parser, Subcommand};
@@ -32,6 +36,11 @@ enum Command {
     Consolidate {
         #[command(subcommand)]
         step: ConsolidateStep,
+    },
+    /// Scan and import sessions from external agents (Claude Code, DSH, Codex).
+    Import {
+        #[command(subcommand)]
+        action: ImportAction,
     },
     /// Show Repo ID, Engram availability, summary budgets, backlog and last run.
     Status {
@@ -145,6 +154,88 @@ enum GatewayAction {
 }
 
 #[derive(Subcommand)]
+enum ImportAction {
+    /// Fast-scan external sessions (Claude Code, DSH, Codex) with zero LLM cost.
+    Scan {
+        /// External source(s): claude | dsh | codex | all (repeatable or comma-separated).
+        #[arg(long)]
+        source: Vec<String>,
+        /// Time window in days (`0` = all history).
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+        /// Filter to the repository matching this working directory (ignored when `--all-repos` or `--repo` is set).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Filter to an exact Repo ID or `"global"`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Scan sessions across all repositories and global scope.
+        #[arg(long)]
+        all_repos: bool,
+        /// Include sessions that have already been imported.
+        #[arg(long)]
+        include_imported: bool,
+        /// Also include `~/.codex/archived_sessions/`.
+        #[arg(long)]
+        include_archived: bool,
+        /// Include subagent sessions (skipped by default).
+        #[arg(long)]
+        include_subagents: bool,
+        /// Optional status filter: pending | ready | new | updated | imported | forgotten | active | failed | all.
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter by substring across title, conversation_id, repo_id, cwd, or branch.
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import selected external sessions through the Codex V2 consolidation pipeline.
+    Run {
+        /// External source(s): claude | dsh | codex | all (repeatable or comma-separated).
+        #[arg(long)]
+        source: Vec<String>,
+        /// Explicit external conversation ID(s) to import (e.g. `claude-<uuid>`, `dsh-<uuid>`, `codex-<uuid>`).
+        #[arg(long)]
+        session: Vec<String>,
+        /// Time window in days (`0` = all history; defaults to `30`, or `0` when `--session` is passed).
+        #[arg(long)]
+        days: Option<i64>,
+        /// Maximum sessions to process in this run (default `20`).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Target repository directory (ignored when `--all-repos`, `--repo`, or `--session` is set).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Filter to an exact Repo ID or `"global"`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Import sessions across every repository and global scope.
+        #[arg(long)]
+        all_repos: bool,
+        /// Also include `~/.codex/archived_sessions/`.
+        #[arg(long)]
+        include_archived: bool,
+        /// Include subagent sessions (skipped by default).
+        #[arg(long)]
+        include_subagents: bool,
+        /// Override minimum idle cooldown in minutes (e.g. `--min-idle 0` to bypass wait).
+        #[arg(long)]
+        min_idle: Option<u64>,
+        /// Preview matching sessions without acquiring locks or running extraction.
+        #[arg(long)]
+        dry_run: bool,
+        /// Stage Phase 1 inputs (`prepare`) without invoking the gateway even in gateway mode.
+        #[arg(long)]
+        prepare_only: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ConsolidateStep {
     /// Select eligible sessions + new Engram observations and stage Phase 1 inputs.
     Prepare {
@@ -163,6 +254,12 @@ enum ConsolidateStep {
         /// Consider sessions from every repository, not only the current one.
         #[arg(long)]
         all_repos: bool,
+        /// Optional external source(s) to include alongside Antigravity (claude | dsh | codex | all).
+        #[arg(long)]
+        source: Vec<String>,
+        /// Also include `~/.codex/archived_sessions/` when Codex is included.
+        #[arg(long)]
+        include_archived: bool,
     },
     /// Run Phase 1 extraction directly via the configured gateway API (or report native subagent fallback).
     #[command(name = "run-phase1")]
@@ -351,17 +448,135 @@ fn main() -> ExitCode {
             };
             ("update", res)
         }
+        Command::Import { action } => match action {
+            ImportAction::Scan {
+                source,
+                days,
+                cwd,
+                repo,
+                all_repos,
+                include_imported,
+                include_archived,
+                include_subagents,
+                status,
+                query,
+                limit,
+                offset,
+                json,
+            } => {
+                let res = parse_external_sources_arg(&source).map(|sources| {
+                    let target_repo = if let Some(r) = repo.filter(|s| !s.trim().is_empty()) {
+                        Some(r.trim().to_string())
+                    } else if all_repos {
+                        None
+                    } else {
+                        cwd.as_deref()
+                            .map(|dir| resolve_repo(&agy_memory_cli::repo_id::canonical_or_lexical(dir)).repo_id)
+                    };
+                    let filter = ExternalScanFilter {
+                        sources,
+                        days,
+                        target_repo,
+                        include_imported,
+                        include_archived: include_archived.then_some(true),
+                        include_subagents,
+                        status_filter: status,
+                        query,
+                        limit,
+                        offset,
+                    };
+                    scan_external_sessions(&ctx, &filter, true)
+                });
+                match res {
+                    Ok(report) if json => {
+                        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+                        return ExitCode::SUCCESS;
+                    }
+                    Ok(report) => {
+                        println!("{}", render_external_scan_human(&report));
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => ("import scan", Err(e)),
+                }
+            }
+            ImportAction::Run {
+                source,
+                session,
+                days,
+                limit,
+                cwd,
+                repo,
+                all_repos,
+                include_archived,
+                include_subagents,
+                min_idle,
+                dry_run,
+                prepare_only,
+            } => {
+                let res = parse_external_sources_arg(&source).and_then(|sources| {
+                    let explicit_sessions = (!session.is_empty()).then_some(session);
+                    let target_repo = repo
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let effective_days = days.unwrap_or(if explicit_sessions.is_some() { 0 } else { 30 });
+                    let effective_all_repos = all_repos
+                        || explicit_sessions.is_some()
+                        || (cwd.is_none() && target_repo.is_none());
+                    let opts = ImportRunOpts {
+                        cwd: agy_memory_cli::repo_id::canonical_or_lexical(&cwd_or_current(cwd)),
+                        sources,
+                        session_ids: explicit_sessions,
+                        target_repo,
+                        days: effective_days,
+                        limit,
+                        all_repos: effective_all_repos,
+                        include_archived: include_archived.then_some(true),
+                        include_subagents,
+                        min_idle_override: min_idle,
+                        dry_run,
+                        prepare_only,
+                    };
+                    consolidate::import_run(&ctx, &opts)
+                });
+                ("import run", res)
+            }
+        },
         Command::Consolidate { step } => match step {
-            ConsolidateStep::Prepare { cwd, days, limit, current_conversation, include_subagents, all_repos } => {
-                let opts = PrepareOpts {
-                    cwd: agy_memory_cli::repo_id::canonical_or_lexical(&cwd_or_current(cwd)),
-                    days,
-                    limit,
-                    current_conversation,
-                    include_subagents,
-                    all_repos,
-                };
-                ("consolidate prepare", consolidate::prepare(&ctx, &opts))
+            ConsolidateStep::Prepare {
+                cwd,
+                days,
+                limit,
+                current_conversation,
+                include_subagents,
+                all_repos,
+                source,
+                include_archived,
+            } => {
+                let res = if source.is_empty() {
+                    Ok(SourceSelection::Configured)
+                } else {
+                    parse_external_sources_arg(&source).map(|external| SourceSelection::Explicit {
+                        include_antigravity: true,
+                        external,
+                    })
+                }
+                .and_then(|sources| {
+                    let opts = PrepareOpts {
+                        cwd: agy_memory_cli::repo_id::canonical_or_lexical(&cwd_or_current(cwd)),
+                        days,
+                        limit,
+                        current_conversation,
+                        include_subagents,
+                        all_repos,
+                        sources,
+                        session_ids: None,
+                        target_repo_override: None,
+                        min_idle_override: None,
+                        include_archived: include_archived.then_some(true),
+                    };
+                    consolidate::prepare(&ctx, &opts)
+                });
+                ("consolidate prepare", res)
             }
             ConsolidateStep::RunPhase1 { run_id, concurrency } => {
                 ("consolidate run-phase1", consolidate::run_phase1(&ctx, &run_id, concurrency))

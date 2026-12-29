@@ -24,7 +24,9 @@ use serde_json::{Value, json};
 use crate::config::{BACKEND_GATEWAY, Ctx, IN_FLIGHT_RUN_WINDOW_MINUTES};
 use crate::engram::{CONSOLIDATED_TOPIC_PREFIX, EngramReader, EngramWatermark};
 use crate::repo_id::{normalize_engram_project, resolve_repo};
-use crate::sessions::{count_backlog, count_backlog_global};
+use crate::sessions::{
+    count_backlog_with_index, load_index_with_timeout, load_session_rows_with_timeout,
+};
 use crate::state_db::{StateDb, now_rfc3339, parse_utc_timestamp};
 use crate::transcript::uri_to_path;
 
@@ -33,6 +35,7 @@ pub const BACKLOG_HINT_THRESHOLD: usize = 5;
 pub const BACKLOG_WINDOW_DAYS: i64 = 7;
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
 const HOOK_DB_TIMEOUT_MS: u64 = 500;
+const HOOK_SUMMARY_RETRY_DELAYS_MS: &[u64] = &[50];
 
 /// Read-only Engram MCP tools that PreToolUse auto-approves.
 pub const ENGRAM_READ_TOOLS: &[&str] = &[
@@ -269,7 +272,7 @@ fn check_pending_engram(
     if !db_path.is_file() {
         return None;
     }
-    let Ok(Some(reader)) = EngramReader::open(&db_path) else {
+    let Ok(Some(reader)) = EngramReader::open_with_timeout(&db_path, HOOK_DB_TIMEOUT_MS) else {
         return None;
     };
 
@@ -510,10 +513,13 @@ pub fn session_start(input: &Value, ctx: &Ctx) -> Result<Value> {
     let eval_scope = (!is_gateway).then_some(repo_id.as_deref()).flatten();
     let backlog = if !ctx.auto_consolidate.enabled {
         0
-    } else if is_gateway {
-        count_backlog_global(ctx, current, BACKLOG_WINDOW_DAYS)
     } else {
-        count_backlog(ctx, repo_id.as_deref(), current, BACKLOG_WINDOW_DAYS)
+        let rows = load_session_rows_with_timeout(
+            ctx,
+            std::time::Duration::from_millis(HOOK_DB_TIMEOUT_MS),
+        );
+        let index = load_index_with_timeout(ctx, HOOK_DB_TIMEOUT_MS, HOOK_SUMMARY_RETRY_DELAYS_MS);
+        count_backlog_with_index(ctx, &rows, &index, eval_scope, current, BACKLOG_WINDOW_DAYS)
     };
     let current_repo_ref = repo_id
         .as_deref()

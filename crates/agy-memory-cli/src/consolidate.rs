@@ -79,12 +79,14 @@ use crate::gateway::{
     PHASE2_RETRY_MAX_OUTPUT_TOKENS, call_gateway_tool_turn, extract_phase1_unit,
     phase1_char_budget_from_context_window, probe_gateway, resolve_model_context_window,
 };
+use crate::external_sessions::{ExternalSourceKind, SessionSource};
 use crate::repo_id::{hash8, normalize_engram_project, read_git_branch, resolve_repo};
-use crate::sessions::{eligible_sessions, eligible_sessions_all_repos, load_index};
-use crate::state_db::{SessionRow, Stage1Row, StateDb, now_rfc3339, parse_utc_timestamp, status};
-use crate::transcript::{
-    DEFAULT_PHASE1_MAX_LINES, EligibilityOpts, parse_transcript, render_transcript_bounded,
+use crate::sessions::{
+    SourceSelection, eligible_sessions_with_selection, load_index, load_session_rows,
+    parse_unit_transcript,
 };
+use crate::state_db::{SessionRow, Stage1Row, StateDb, now_rfc3339, parse_utc_timestamp, status};
+use crate::transcript::{DEFAULT_PHASE1_MAX_LINES, EligibilityOpts, render_transcript_bounded};
 
 /// Max rendered transcript UTF-8 bytes per Phase 1 unit in native mode.
 pub const MAX_SESSION_CHARS: usize = crate::config::DEFAULT_PHASE1_MAX_CHARS;
@@ -135,6 +137,8 @@ pub enum UnitKind {
 pub struct ManifestUnit {
     pub conversation_id: String,
     pub kind: UnitKind,
+    #[serde(default)]
+    pub source_kind: SessionSource,
     pub title: Option<String>,
     /// Repo the unit belongs to; `None` = global-only.
     pub repo_id: Option<String>,
@@ -247,6 +251,48 @@ pub struct PrepareOpts {
     pub current_conversation: Option<String>,
     pub include_subagents: bool,
     pub all_repos: bool,
+    pub sources: SourceSelection,
+    pub session_ids: Option<Vec<String>>,
+    pub target_repo_override: Option<String>,
+    pub min_idle_override: Option<u64>,
+    pub include_archived: Option<bool>,
+}
+
+impl Default for PrepareOpts {
+    fn default() -> Self {
+        Self {
+            cwd: PathBuf::from("/"),
+            days: 7,
+            limit: 20,
+            current_conversation: None,
+            include_subagents: false,
+            all_repos: false,
+            sources: SourceSelection::Configured,
+            session_ids: None,
+            target_repo_override: None,
+            min_idle_override: None,
+            include_archived: None,
+        }
+    }
+}
+
+/// Options for explicit `agy-memory import run` (CLI & MCP UI).
+#[derive(Debug, Clone)]
+pub struct ImportRunOpts {
+    pub cwd: PathBuf,
+    pub sources: Vec<ExternalSourceKind>,
+    pub session_ids: Option<Vec<String>>,
+    /// Exact repo_id filter (or `"global"`), taking precedence over `cwd` / `all_repos`.
+    pub target_repo: Option<String>,
+    /// `0` = no age cutoff.
+    pub days: i64,
+    pub limit: usize,
+    pub all_repos: bool,
+    pub include_archived: Option<bool>,
+    pub include_subagents: bool,
+    pub min_idle_override: Option<u64>,
+    pub dry_run: bool,
+    pub prepare_only: bool,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -605,12 +651,29 @@ fn build_known_repo_mappings(
         let Some(rid) = u.repo_id.as_deref().filter(|s| !s.is_empty() && *s != GLOBAL_SCOPE_ID) else {
             continue;
         };
-        if let Some(ws) = u.workspace.as_deref() {
+        if let Some(ws) = u.workspace.as_deref().filter(|w| w.is_dir()) {
             let info = resolve_repo(ws);
+            if info.repo_id == rid {
+                map.entry(rid.to_string()).or_insert_with(|| KnownRepoMapping {
+                    engram_project: info.engram_project.clone(),
+                    aliases: info.engram_aliases(),
+                    workspace: Some(ws.to_path_buf()),
+                    git_branch: u.git_branch.clone(),
+                });
+                continue;
+            }
+        }
+        if let Some(proj) = u.engram_project.as_deref().filter(|s| !s.is_empty()) {
+            let mut aliases = vec![proj.to_string()];
+            for alias in [rid.to_lowercase(), normalize_engram_project(rid)] {
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
+            }
             map.entry(rid.to_string()).or_insert_with(|| KnownRepoMapping {
-                engram_project: info.engram_project.clone(),
-                aliases: info.engram_aliases(),
-                workspace: Some(ws.to_path_buf()),
+                engram_project: proj.to_string(),
+                aliases,
+                workspace: u.workspace.clone().filter(|w| w.is_dir()),
                 git_branch: u.git_branch.clone(),
             });
         }
@@ -726,36 +789,53 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
         );
     }
 
-    let orphan_scopes = detect_orphan_scopes(&paths, &db, opts.all_repos, &repo_id);
+    let orphan_scopes = if opts.sources.is_external_only() {
+        Vec::new()
+    } else {
+        detect_orphan_scopes(&paths, &db, opts.all_repos, &repo_id)
+    };
 
     let run_id = new_run_id(now, &repo_id);
     let staging = staging_dir(ctx, &run_id)?;
     let sessions_dir = staging.join("sessions");
 
-    let candidates = if opts.all_repos {
-        eligible_sessions_all_repos(
-            ctx,
-            opts.days,
-            opts.limit,
-            opts.current_conversation.as_deref(),
-            opts.include_subagents,
-        )
+    let rows = db.all_sessions()?;
+    let index = if opts.sources.includes_antigravity() {
+        load_index(ctx)
     } else {
-        let rows = db.all_sessions()?;
-        let index = load_index(ctx);
-        let mut elig = EligibilityOpts::for_ctx(ctx, opts.days);
-        elig.current_conversation = opts.current_conversation.clone();
-        elig.include_subagents = opts.include_subagents;
-        eligible_sessions(
-            ctx,
-            &rows,
-            &index,
-            Some(repo_id.as_str()),
-            &elig,
-            opts.limit,
-            true,
-        )
+        crate::transcript::ConversationIndex::default()
     };
+    let mut elig = EligibilityOpts::for_ctx(ctx, opts.days);
+    elig.current_conversation = opts.current_conversation.clone();
+    elig.include_subagents = opts.include_subagents;
+    if let Some(mins) = opts.min_idle_override {
+        elig.min_idle_secs = (mins as f64) * 60.0;
+    } else if opts.session_ids.is_some() {
+        // Explicitly selected sessions exempt the idle cooldown (DSH `session.lock` still blocks).
+        elig.min_idle_secs = 0.0;
+    }
+    let session_id_set: Option<HashSet<String>> = opts
+        .session_ids
+        .as_ref()
+        .map(|ids| ids.iter().cloned().collect());
+    let target_repo = if let Some(explicit_repo) = opts.target_repo_override.as_deref() {
+        Some(explicit_repo)
+    } else {
+        (!opts.all_repos).then_some(repo_id.as_str())
+    };
+    let candidates = eligible_sessions_with_selection(
+        ctx,
+        &rows,
+        &index,
+        target_repo,
+        &elig,
+        opts.limit,
+        true,
+        &opts.sources,
+        session_id_set.as_ref(),
+        opts.include_archived,
+        true,
+    );
 
     // Dynamic Phase 1 per-unit budget from model context window in gateway mode (no hardcoded 100KB / 2000-line cap).
     let (phase1_max_bytes, phase1_max_lines, engram_max_bytes) =
@@ -788,7 +868,7 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
     let mut staged_files: Vec<(PathBuf, String)> = Vec::new();
     let mut units = Vec::new();
     for cand in candidates {
-        let parsed = match parse_transcript(&cand.file.transcript_path) {
+        let parsed_unit = match parse_unit_transcript(cand.source_kind, &cand.file.transcript_path) {
             Ok(p) => p,
             Err(err) => {
                 eprintln!(
@@ -798,16 +878,26 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
                 continue;
             }
         };
-        let unit_branch = parsed.git_branch.clone();
+        if parsed_unit.is_migrated_copy
+            || parsed_unit.is_consolidation
+            || (!opts.include_subagents && parsed_unit.is_subagent)
+        {
+            continue;
+        }
+        let parsed = parsed_unit.transcript;
+        let unit_branch = parsed.git_branch.clone().or_else(|| cand.git_branch.clone());
         let mut unit = ManifestUnit {
             conversation_id: cand.file.conversation_id.clone(),
             kind: UnitKind::Session,
+            source_kind: cand.source_kind,
             title: cand.title.clone(),
             repo_id: cand.repo_id.clone(),
-            engram_project: cand
-                .workspace
-                .as_deref()
-                .map(|ws| resolve_repo(ws).engram_project),
+            engram_project: cand.engram_project.clone().or_else(|| {
+                cand.workspace
+                    .as_deref()
+                    .filter(|w| w.is_dir())
+                    .map(|ws| resolve_repo(ws).engram_project)
+            }),
             workspace: cand.workspace.clone(),
             git_branch: unit_branch.clone(),
             transcript_path: Some(cand.file.transcript_path.clone()),
@@ -822,7 +912,16 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
         if parsed.user_turns == 0 || parsed.entries.is_empty() {
             unit.auto_noop = true;
         } else {
-            let contents = render_transcript_bounded(&parsed, phase1_max_bytes, phase1_max_lines);
+            let rendered_body =
+                render_transcript_bounded(&parsed, phase1_max_bytes, phase1_max_lines);
+            let contents = if cand.source_kind.is_external() {
+                format!(
+                    "Source agent: {}\n\n{rendered_body}",
+                    cand.source_kind.display_label()
+                )
+            } else {
+                rendered_body
+            };
             let cwd = cand
                 .workspace
                 .clone()
@@ -857,7 +956,13 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
     let mut engram_unit_watermarks: Vec<EngramUnitWatermark> = Vec::new();
     let mut engram_rendered_files: Vec<(String, String)> = Vec::new();
 
-    match EngramReader::open(&ctx.engram_db_path()) {
+    // Explicit external-only imports skip Engram batch ingestion so only requested external sessions run.
+    let engram_reader = if opts.sources.is_external_only() {
+        Ok(None)
+    } else {
+        EngramReader::open(&ctx.engram_db_path())
+    };
+    match engram_reader {
         Ok(Some(reader)) => {
             let repo_mappings = build_known_repo_mappings(
                 &paths,
@@ -937,6 +1042,7 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
                         units.push(ManifestUnit {
                             conversation_id: unit_id.clone(),
                             kind: UnitKind::Engram,
+                            source_kind: SessionSource::Antigravity,
                             title: Some(format!(
                                 "{} new Engram observations ({target_rid})",
                                 included.len()
@@ -995,6 +1101,7 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
                     units.push(ManifestUnit {
                         conversation_id: unit_id.clone(),
                         kind: UnitKind::Engram,
+                        source_kind: SessionSource::Antigravity,
                         title: Some(format!(
                             "{} new global Engram observations",
                             included.len()
@@ -1030,9 +1137,14 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
     }
 
     let work_units_empty = !units.iter().any(|u| !u.auto_noop);
-    let dirty_on_disk = has_actionable_workspace_changes(paths.root());
+    let dirty_on_disk = if opts.sources.is_external_only() {
+        false
+    } else {
+        has_actionable_workspace_changes(paths.root())
+    };
+    let effective_orphans_empty = opts.sources.is_external_only() || orphan_scopes.is_empty();
     // Fix nothing_to_do lease leak: check before calling start_run_with_lease or writing staging files.
-    if work_units_empty && orphan_scopes.is_empty() && !dirty_on_disk {
+    if work_units_empty && effective_orphans_empty && !dirty_on_disk {
         let now_done = ctx.current_time();
         let now_s = now_rfc3339(now_done);
         let mut auto_noop_marked = 0usize;
@@ -1068,6 +1180,7 @@ fn prepare_locked(ctx: &Ctx, opts: &PrepareOpts) -> Result<Value> {
             "staging_dir": Value::Null,
             "sessions": units.iter().filter(|u| u.kind == UnitKind::Session).map(|u| json!({
                 "conversation_id": u.conversation_id,
+                "source_kind": u.source_kind.as_str(),
                 "title": u.title,
                 "repo_id": u.repo_id,
                 "input_path": u.input_path,
@@ -1238,14 +1351,23 @@ fn restage_for_native_limits(ctx: &Ctx, manifest: &mut Manifest) -> Result<usize
                 let Some(tpath) = unit.transcript_path.as_deref() else {
                     continue;
                 };
-                let Ok(parsed) = parse_transcript(tpath) else {
+                let Ok(parsed_unit) = parse_unit_transcript(unit.source_kind, tpath) else {
                     continue;
                 };
-                let contents = render_transcript_bounded(
+                let parsed = parsed_unit.transcript;
+                let rendered_body = render_transcript_bounded(
                     &parsed,
                     DEFAULT_PHASE1_MAX_CHARS,
                     NATIVE_FALLBACK_MAX_LINES,
                 );
+                let contents = if unit.source_kind.is_external() {
+                    format!(
+                        "Source agent: {}\n\n{rendered_body}",
+                        unit.source_kind.display_label()
+                    )
+                } else {
+                    rendered_body
+                };
                 let cwd = unit
                     .workspace
                     .clone()
@@ -4359,6 +4481,20 @@ pub fn consolidate_auto(
     days: i64,
     limit: usize,
 ) -> Result<Value> {
+    let prep_opts = PrepareOpts {
+        cwd: cwd.to_path_buf(),
+        days,
+        limit,
+        current_conversation: current_conversation.map(str::to_string),
+        include_subagents: false,
+        all_repos: true,
+        ..PrepareOpts::default()
+    };
+    run_headless_consolidation(ctx, &prep_opts)
+}
+
+/// Shared headless gateway runner for both `consolidate auto` and `import run`.
+fn run_headless_consolidation(ctx: &Ctx, prep_opts: &PrepareOpts) -> Result<Value> {
     if ctx.phase1.backend != BACKEND_GATEWAY {
         return Ok(json!({
             "status": "skipped",
@@ -4426,17 +4562,7 @@ pub fn consolidate_auto(
         }));
     }
 
-    let prep = prepare_locked(
-        ctx,
-        &PrepareOpts {
-            cwd: cwd.to_path_buf(),
-            days,
-            limit,
-            current_conversation: current_conversation.map(str::to_string),
-            include_subagents: false,
-            all_repos: true,
-        },
-    )?;
+    let prep = prepare_locked(ctx, prep_opts)?;
     if prep["nothing_to_do"].as_bool() == Some(true) {
         return Ok(json!({
             "status": "noop",
@@ -4509,11 +4635,109 @@ pub fn consolidate_auto(
     match pipeline {
         Ok(val) => Ok(val),
         Err(err) => {
-            let reason = format!("consolidate auto failed: {err:#}");
+            let reason = format!("headless consolidation failed: {err:#}");
             let _ = fail_locked(ctx, &run_id, &reason);
             Err(err)
         }
     }
+}
+
+/// Explicit on-demand external session import (`agy-memory import run`).
+///
+/// - `dry_run`: previews matching candidates without acquiring locks, mutating DB, or calling LLMs.
+/// - `gateway` mode (and `!prepare_only`): runs the full headless Phase 1 -> Phase 2 -> Finalize pipeline.
+/// - `native` mode (or `prepare_only`): stages inputs and returns `run_id` + `phase1_batches` for `/consolidate-memory`.
+pub fn import_run(ctx: &Ctx, opts: &ImportRunOpts) -> Result<Value> {
+    let sources = if opts.sources.is_empty() {
+        ExternalSourceKind::ALL.to_vec()
+    } else {
+        opts.sources.clone()
+    };
+    let selection = SourceSelection::ExternalOnly(sources.clone());
+    let repo_id = resolve_repo(&opts.cwd).repo_id;
+
+    if opts.dry_run {
+        let rows = load_session_rows(ctx);
+        let index = crate::transcript::ConversationIndex::default();
+        let mut elig = EligibilityOpts::for_ctx(ctx, opts.days);
+        elig.include_subagents = opts.include_subagents;
+        if let Some(mins) = opts.min_idle_override {
+            elig.min_idle_secs = (mins as f64) * 60.0;
+        } else if opts.session_ids.is_some() {
+            elig.min_idle_secs = 0.0;
+        }
+        let wanted: Option<HashSet<String>> = opts
+            .session_ids
+            .as_ref()
+            .map(|ids| ids.iter().cloned().collect());
+        let target_repo = if let Some(explicit_repo) = opts.target_repo.as_deref() {
+            Some(explicit_repo)
+        } else {
+            (!opts.all_repos).then_some(repo_id.as_str())
+        };
+        let candidates = eligible_sessions_with_selection(
+            ctx,
+            &rows,
+            &index,
+            target_repo,
+            &elig,
+            opts.limit,
+            true,
+            &selection,
+            wanted.as_ref(),
+            opts.include_archived,
+            false,
+        );
+        return Ok(json!({
+            "dry_run": true,
+            "sources": sources.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            "days": opts.days,
+            "limit": opts.limit,
+            "all_repos": opts.all_repos,
+            "count": candidates.len(),
+            "candidates": candidates.iter().map(|c| json!({
+                "conversation_id": c.file.conversation_id,
+                "source_kind": c.source_kind.as_str(),
+                "source_path": c.file.transcript_path,
+                "title": c.title,
+                "repo_id": c.repo_id,
+                "workspace": c.workspace,
+                "git_branch": c.git_branch,
+                "mtime": c.file.mtime,
+                "size": c.file.size,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+
+    let prep_opts = PrepareOpts {
+        cwd: opts.cwd.clone(),
+        days: opts.days,
+        limit: opts.limit,
+        current_conversation: None,
+        include_subagents: opts.include_subagents,
+        all_repos: opts.all_repos,
+        sources: selection,
+        session_ids: opts.session_ids.clone(),
+        target_repo_override: opts.target_repo.clone(),
+        min_idle_override: opts.min_idle_override,
+        include_archived: opts.include_archived,
+    };
+
+    if opts.prepare_only || ctx.phase1.backend != BACKEND_GATEWAY {
+        let mut prep = prepare(ctx, &prep_opts)?;
+        if let Some(obj) = prep.as_object_mut() {
+            obj.insert("mode".to_string(), json!("native_staged"));
+            if obj.get("nothing_to_do").and_then(Value::as_bool) != Some(true) {
+                obj.insert(
+                    "hint".to_string(),
+                    json!("Staged external sessions for native extraction. Run /consolidate-memory or switch phase1.backend to `gateway` for headless execution."),
+                );
+            }
+        }
+        return Ok(prep);
+    }
+
+    run_headless_consolidation(ctx, &prep_opts)
 }
 
 /// Close the run audit record and ensure session/Engram watermarks are up to date.
@@ -5116,6 +5340,7 @@ mod tests {
             ManifestUnit {
                 conversation_id: id.into(),
                 kind,
+                source_kind: SessionSource::Antigravity,
                 title: None,
                 repo_id: Some("demo__12345678".into()),
                 engram_project: Some("demo".into()),
@@ -5298,6 +5523,7 @@ mod tests {
                 current_conversation: None,
                 include_subagents: false,
                 all_repos: true,
+                ..PrepareOpts::default()
             },
         )
         .unwrap();
@@ -5418,6 +5644,7 @@ mod tests {
                 current_conversation: None,
                 include_subagents: false,
                 all_repos: true,
+                ..PrepareOpts::default()
             },
         )
         .unwrap();
@@ -5732,6 +5959,7 @@ mod tests {
                 current_conversation: None,
                 include_subagents: false,
                 all_repos: true,
+                ..PrepareOpts::default()
             },
         )
         .unwrap();

@@ -18,7 +18,7 @@ use codex_memory_core::storage::rollout_summary_file_stem;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Session status values.
 pub mod status {
@@ -91,6 +91,25 @@ const TABLES: &[(&str, &str)] = &[
             value TEXT
         )",
     ),
+    (
+        "external_session_cache",
+        "CREATE TABLE IF NOT EXISTS external_session_cache (
+            source_path TEXT PRIMARY KEY,
+            source_kind TEXT NOT NULL,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL,
+            source_id TEXT,
+            conversation_id TEXT,
+            cwd TEXT,
+            repo_id TEXT,
+            git_branch TEXT,
+            git_remote_url TEXT,
+            title TEXT,
+            created_at TEXT,
+            skip_reason TEXT,
+            updated_at TEXT
+        )",
+    ),
 ];
 
 /// Columns added after the initial schema: `(table, column, decl)`. Also
@@ -107,6 +126,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("sessions", "fail_count", "INTEGER DEFAULT 0"),
     ("sessions", "retry_after", "TEXT"),
     ("sessions", "last_error", "TEXT"),
+    ("sessions", "source_kind", "TEXT"),
     ("memory_usage", "kind", "TEXT"),
     ("memory_usage", "repo_id", "TEXT"),
     ("memory_usage", "usage_count", "INTEGER DEFAULT 0"),
@@ -152,6 +172,46 @@ pub struct SessionRow {
     pub fail_count: i64,
     pub retry_after: Option<String>,
     pub last_error: Option<String>,
+}
+
+/// Infer the persisted `sessions.source_kind` value from a conversation ID's namespace prefix.
+pub fn infer_source_kind_from_id(conversation_id: &str) -> &'static str {
+    if conversation_id.starts_with("claude-") {
+        "claude_code"
+    } else if conversation_id.starts_with("dsh-") {
+        "dsh"
+    } else if conversation_id.starts_with("codex-") {
+        "codex"
+    } else {
+        "antigravity"
+    }
+}
+
+impl SessionRow {
+    pub fn source_kind(&self) -> crate::external_sessions::SessionSource {
+        crate::external_sessions::SessionSource::from_str_opt(infer_source_kind_from_id(
+            &self.conversation_id,
+        ))
+        .unwrap_or(crate::external_sessions::SessionSource::Antigravity)
+    }
+}
+
+/// Cached fast-scan metadata for an external session file keyed by `(source_path, mtime, size)`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExternalSessionCacheRow {
+    pub source_path: String,
+    pub source_kind: String,
+    pub mtime: f64,
+    pub size: u64,
+    pub source_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub cwd: Option<String>,
+    pub repo_id: Option<String>,
+    pub git_branch: Option<String>,
+    pub git_remote_url: Option<String>,
+    pub title: Option<String>,
+    pub created_at: Option<String>,
+    pub skip_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -316,7 +376,8 @@ impl StateDb {
             "CREATE INDEX IF NOT EXISTS idx_sessions_repo ON sessions(repo_id);
              CREATE INDEX IF NOT EXISTS idx_usage_repo ON memory_usage(repo_id);
              CREATE INDEX IF NOT EXISTS idx_stage1_scope ON stage1_outputs(scope);
-             CREATE INDEX IF NOT EXISTS idx_runs_repo_started ON consolidation_runs(repo_id, started_at);",
+             CREATE INDEX IF NOT EXISTS idx_runs_repo_started ON consolidation_runs(repo_id, started_at);
+             CREATE INDEX IF NOT EXISTS idx_external_cache_kind ON external_session_cache(source_kind);",
         )?;
         let version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < SCHEMA_VERSION {
@@ -407,10 +468,11 @@ impl StateDb {
     }
 
     pub fn upsert_session(&self, row: &SessionRow, now: DateTime<Utc>) -> Result<()> {
+        let source_kind = infer_source_kind_from_id(&row.conversation_id);
         self.conn.execute(
             "INSERT INTO sessions (conversation_id, source_path, repo_id, last_mtime, last_line_count,
-                                   consolidated_at, status, run_id, updated_at, fail_count, retry_after, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                                   consolidated_at, status, run_id, updated_at, fail_count, retry_after, last_error, source_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(conversation_id) DO UPDATE SET
                 source_path = excluded.source_path,
                 repo_id = excluded.repo_id,
@@ -422,7 +484,8 @@ impl StateDb {
                 updated_at = excluded.updated_at,
                 fail_count = excluded.fail_count,
                 retry_after = excluded.retry_after,
-                last_error = excluded.last_error",
+                last_error = excluded.last_error,
+                source_kind = excluded.source_kind",
             params![
                 row.conversation_id,
                 row.source_path,
@@ -435,7 +498,8 @@ impl StateDb {
                 now_rfc3339(now),
                 row.fail_count,
                 row.retry_after,
-                row.last_error
+                row.last_error,
+                source_kind
             ],
         )?;
         Ok(())
@@ -459,10 +523,11 @@ impl StateDb {
         now: DateTime<Utc>,
     ) -> Result<()> {
         let retry_after = now_rfc3339(now + chrono::Duration::seconds(backoff_secs.max(0)));
+        let source_kind = infer_source_kind_from_id(conversation_id);
         self.conn.execute(
             "INSERT INTO sessions (conversation_id, source_path, repo_id, last_mtime, status, run_id,
-                                   updated_at, fail_count, retry_after, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)
+                                   updated_at, fail_count, retry_after, last_error, source_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10)
              ON CONFLICT(conversation_id) DO UPDATE SET
                 source_path = excluded.source_path,
                 repo_id = COALESCE(excluded.repo_id, sessions.repo_id),
@@ -476,7 +541,8 @@ impl StateDb {
                 updated_at = excluded.updated_at,
                 fail_count = COALESCE(sessions.fail_count, 0) + 1,
                 retry_after = excluded.retry_after,
-                last_error = excluded.last_error",
+                last_error = excluded.last_error,
+                source_kind = COALESCE(sessions.source_kind, excluded.source_kind)",
             params![
                 conversation_id,
                 source_path,
@@ -486,7 +552,8 @@ impl StateDb {
                 run_id,
                 now_rfc3339(now),
                 retry_after,
-                error
+                error,
+                source_kind
             ],
         )?;
         Ok(())
@@ -556,17 +623,113 @@ impl StateDb {
         run_id: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
+        let source_kind = infer_source_kind_from_id(conversation_id);
         self.conn.execute(
-            "INSERT INTO sessions (conversation_id, source_path, repo_id, status, run_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO sessions (conversation_id, source_path, repo_id, status, run_id, updated_at, source_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(conversation_id) DO UPDATE SET
                 source_path = excluded.source_path,
                 repo_id = COALESCE(excluded.repo_id, sessions.repo_id),
                 status = excluded.status,
                 run_id = excluded.run_id,
-                updated_at = excluded.updated_at",
-            params![conversation_id, source_path, repo_id, status, run_id, now_rfc3339(now)],
+                updated_at = excluded.updated_at,
+                source_kind = COALESCE(sessions.source_kind, excluded.source_kind)",
+            params![conversation_id, source_path, repo_id, status, run_id, now_rfc3339(now), source_kind],
         )?;
+        Ok(())
+    }
+
+    // --------------------------------------------------- external_session_cache
+
+    /// Load cached fast-scan metadata for external sessions. Returns an empty map gracefully
+    /// if reading an older `state.db` that does not yet have `external_session_cache`.
+    pub fn load_external_cache(&self) -> Result<HashMap<String, ExternalSessionCacheRow>> {
+        let cols = self.table_columns("external_session_cache").unwrap_or_default();
+        if cols.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT source_path, source_kind, mtime, size, source_id, conversation_id,
+                    cwd, repo_id, git_branch, git_remote_url, title, created_at, skip_reason
+             FROM external_session_cache",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ExternalSessionCacheRow {
+                source_path: r.get(0)?,
+                source_kind: r.get(1)?,
+                mtime: r.get(2)?,
+                size: r.get::<_, i64>(3)?.max(0) as u64,
+                source_id: r.get(4)?,
+                conversation_id: r.get(5)?,
+                cwd: r.get(6)?,
+                repo_id: r.get(7)?,
+                git_branch: r.get(8)?,
+                git_remote_url: r.get(9)?,
+                title: r.get(10)?,
+                created_at: r.get(11)?,
+                skip_reason: r.get(12)?,
+            })
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let row = row?;
+            out.insert(row.source_path.clone(), row);
+        }
+        Ok(out)
+    }
+
+    /// Upsert a batch of fast-scan metadata entries in one transaction.
+    pub fn upsert_external_cache_batch(
+        &self,
+        rows: &[ExternalSessionCacheRow],
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let ts = now_rfc3339(now);
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO external_session_cache (
+                    source_path, source_kind, mtime, size, source_id, conversation_id,
+                    cwd, repo_id, git_branch, git_remote_url, title, created_at, skip_reason, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(source_path) DO UPDATE SET
+                    source_kind = excluded.source_kind,
+                    mtime = excluded.mtime,
+                    size = excluded.size,
+                    source_id = excluded.source_id,
+                    conversation_id = excluded.conversation_id,
+                    cwd = excluded.cwd,
+                    repo_id = excluded.repo_id,
+                    git_branch = excluded.git_branch,
+                    git_remote_url = excluded.git_remote_url,
+                    title = excluded.title,
+                    created_at = excluded.created_at,
+                    skip_reason = excluded.skip_reason,
+                    updated_at = excluded.updated_at",
+            )?;
+            for row in rows {
+                stmt.execute(params![
+                    row.source_path,
+                    row.source_kind,
+                    row.mtime,
+                    row.size as i64,
+                    row.source_id,
+                    row.conversation_id,
+                    row.cwd,
+                    row.repo_id,
+                    row.git_branch,
+                    row.git_remote_url,
+                    row.title,
+                    row.created_at,
+                    row.skip_reason,
+                    ts
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

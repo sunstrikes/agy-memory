@@ -69,6 +69,7 @@ export type OverviewResponse = OverviewData;
 export interface OpenDashboardPayload {
   overview: OverviewData;
   initial_memories?: ListMemoriesResponse;
+  ops?: OpsStatus;
 }
 
 export type MemorySortBy = 'usage' | 'created' | 'updated';
@@ -414,6 +415,118 @@ export interface AutoConsolidateConfig {
   max_fail_count?: number;
 }
 
+export type ExternalSourceKind = 'claude_code' | 'dsh' | 'codex';
+
+export interface ExternalSourceToggle {
+  enabled: boolean;
+  roots: string[];
+}
+
+export interface CodexExternalSourceToggle {
+  enabled: boolean;
+  roots: string[];
+  include_archived: boolean;
+}
+
+export interface ExternalSourcesConfigData {
+  claude_code: ExternalSourceToggle;
+  dsh: ExternalSourceToggle;
+  codex: CodexExternalSourceToggle;
+}
+
+export interface ExternalSessionItem {
+  conversation_id: string;
+  source_kind: ExternalSourceKind;
+  source_label: string;
+  source_id: string;
+  source_path: string;
+  title: string;
+  cwd: string | null;
+  repo_id: string | null;
+  git_branch: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  mtime: number;
+  size_bytes: number;
+  import_status: string;
+  fail_count: number;
+  last_error: string | null;
+  active_lock: boolean;
+}
+
+export interface ExternalSourceStats {
+  source_kind: ExternalSourceKind;
+  label: string;
+  enabled_for_auto: boolean;
+  roots: string[];
+  roots_exist: boolean;
+  total_files: number;
+  pending_count: number;
+  new_count: number;
+  updated_count: number;
+  imported_count: number;
+  forgotten_count: number;
+  active_count: number;
+  failed_count: number;
+  skipped_count: number;
+}
+
+export interface ScanExternalSessionsParams {
+  sources?: ExternalSourceKind[];
+  days?: number;
+  target_repo?: string;
+  status_filter?: string;
+  query?: string;
+  include_archived?: boolean;
+  include_subagents?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ExternalScanReport {
+  sources: ExternalSourceStats[];
+  repos: string[];
+  total_matched: number;
+  limit: number;
+  offset: number;
+  items: ExternalSessionItem[];
+}
+
+export interface ExternalPreviewTurn {
+  role: string;
+  tier: string;
+  created_at: string | null;
+  text: string;
+}
+
+export interface ExternalSessionPreview {
+  conversation_id: string;
+  source_kind: ExternalSourceKind;
+  source_label: string;
+  source_path: string;
+  title: string | null;
+  cwd: string | null;
+  repo_id: string | null;
+  git_branch: string | null;
+  first_ts: string | null;
+  last_ts: string | null;
+  user_turns: number;
+  total_entries: number;
+  size_bytes: number;
+  turns: ExternalPreviewTurn[];
+}
+
+export interface TriggerExternalImportParams {
+  sources?: ExternalSourceKind[];
+  session_ids?: string[];
+  target_repo?: string;
+  days?: number;
+  limit?: number;
+  all_repos?: boolean;
+  include_archived?: boolean;
+  min_idle_minutes?: number;
+}
+
 export interface ConfigData {
   auto_consolidate: AutoConsolidateConfig;
   manual_consolidate: {
@@ -422,6 +535,7 @@ export interface ConfigData {
   phase1: Phase1ConfigData;
   phase2: Phase2ConfigData;
   update: UpdateConfigData;
+  external_sources?: ExternalSourcesConfigData;
 }
 
 export interface EnvOverrideInfo {
@@ -454,7 +568,23 @@ export interface ConfigResponse {
   saved?: boolean;
 }
 
-export type ActiveTab = 'overview' | 'handbooks' | 'config';
+export type ActiveTab = 'overview' | 'handbooks' | 'import' | 'config';
+
+export const DEFAULT_EXTERNAL_SOURCES: ExternalSourcesConfigData = {
+  claude_code: {
+    enabled: false,
+    roots: [],
+  },
+  dsh: {
+    enabled: false,
+    roots: [],
+  },
+  codex: {
+    enabled: false,
+    roots: [],
+    include_archived: false,
+  },
+};
 
 export const DEFAULT_CONFIG: ConfigData = {
   auto_consolidate: {
@@ -490,5 +620,10 @@ export const DEFAULT_CONFIG: ConfigData = {
     auto_enabled: true,
     channel: 'stable',
     check_interval_hours: 24,
+  },
+  external_sources: {
+    claude_code: { enabled: false, roots: [] },
+    dsh: { enabled: false, roots: [] },
+    codex: { enabled: false, roots: [], include_archived: false },
   },
 };

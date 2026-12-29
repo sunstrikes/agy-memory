@@ -102,7 +102,8 @@ After installation, `agy plugin list` should show `agy-memory` with `1 skill, 2 
 | **Gateway Direct Mode** | Runs headless `consolidate auto` (`prepare -> run-phase1 -> apply-phase1 -> run-phase2 -> finalize`) directly against your HTTP LLM gateway (`openai_responses`, `anthropic_messages`, or `openai_chat`, e.g., local `codex-mixin` at `http://127.0.0.1:8241`): dynamic Phase 1 context budgets, workspace-wide multi-turn tool-calling Phase 2 (`memory_list`/`read`/`search` + `write_memory_summary` + `finish_consolidation`) across `global/` and all dirty/orphan project scopes, independent `phase2` config (`gateway_model`, `gateway_protocol`, `disable_thinking`, `reasoning_effort`), decoupled Phase 1/2 persistence, and automatic native fallback re-staging at `42 KB / 720 lines`. | Switch backend, fetch `/v1/models`, and configure Phase 1 / Phase 2 in **记忆 → 配置**. |
 | **Extensions & Ad-Hoc Notes (`extensions/`)** | Stores authoritative user directives in `extensions/ad_hoc/notes/` (`[ad-hoc note]`) alongside generic `extensions/<ext>/instructions.md` and `resources/*.md`; prunes `resources/*.md` after 14 days (treating deleted resources as a forgetting signal) while keeping `ad_hoc/notes/` permanent. | Call `memory_add_note`, run `agy-memory note add/list/rm`, or manage notes in the dashboard. |
 | **Cross-Store Forget & Reset** | `agy-memory forget` removes matching memories across handbooks, `rollout_summaries/`, `state.db`, and Engram (supports `--dry-run`) and writes permanent `forgotten` tombstones so purged sessions never resurrect; `agy-memory reset --scope <scope> --yes [--keep-extensions]` wipes a scope cleanly while optionally keeping `extensions/`. | Run `agy-memory forget` or `agy-memory reset --scope <scope> --yes [--keep-extensions]`. |
-| **Sidebar Dashboard (`记忆`)** | Full-page UI in Antigravity's left sidebar with zero extra daemon: FTS5 search, pin, soft/hard delete memories; read-only viewer for machine-generated handbooks + Git history, ad-hoc note controls, and one-click **Clear Project Memory** (with 2-step confirmation); edit settings and hot-restart the UI server. | Click **记忆** in Antigravity's left sidebar (**记忆总览** / **双层手册** / **配置**). |
+| **External Session Import** | Strictly read-only adapters for **Claude Code** (`~/.claude/projects/*.jsonl`), **DSH / dsh-tui** (`~/.dsh/sessions/**/session.{v4.,}jsonl{.zstd,}`, multi-frame Zstd, auto-skips subagents & `dsh-tui migrate` copies, probes `session.lock`), and **Codex** (`~/.codex/sessions/**/rollout-*.jsonl[.zst]` + optional `archived_sessions/`, recovers `repo_id` from `git.repository_url`). Supports fast head/tail scan caching (`external_session_cache`), on-demand CLI/UI backfill, and optional per-source continuous auto-consolidation (off by default). | Browse, preview, and import in **记忆 → 会话导入** (or toggle continuous sync in **记忆 → 设置**), or run `agy-memory import scan` / `agy-memory import run`. |
+| **Sidebar Dashboard (`记忆`)** | Full-page UI in Antigravity's left sidebar with zero extra daemon: FTS5 search, pin, soft/hard delete memories; read-only viewer for machine-generated handbooks + Git history, ad-hoc note controls, and one-click **Clear Project Memory** (with 2-step confirmation); external session browser & importer; edit settings and hot-restart the UI server. | Click **记忆** in Antigravity's left sidebar (**总览** / **双层手册** / **会话导入** / **设置**). |
 | **Auto Updates** | Checks for updates for both `agy-memory` and `engram` with checksum verification and automatic rollback on failure (`stable` / `beta` channels). | Manage in **记忆 → 配置**, or run `agy-memory update`. |
 
 ## Benchmark vs Codex v2
@@ -166,6 +167,10 @@ export AGY_MEMORY_MAX_FAIL_COUNT=3                     # Max retries for failed 
 export AGY_MEMORY_PHASE2_GATEWAY_MODEL=<model-id>      # Override Phase 2 gateway model (empty uses phase1)
 export AGY_MEMORY_PHASE2_REASONING_EFFORT=medium       # low | medium | high
 export AGY_MEMORY_AUTO_UPDATE=0                        # Disable background update checks
+export AGY_MEMORY_EXTERNAL_CLAUDE_ENABLED=1            # Enable ongoing Claude Code session consolidation
+export AGY_MEMORY_EXTERNAL_DSH_ENABLED=1               # Enable ongoing DSH session consolidation
+export AGY_MEMORY_EXTERNAL_CODEX_ENABLED=1             # Enable ongoing Codex session consolidation
+export AGY_MEMORY_EXTERNAL_CODEX_INCLUDE_ARCHIVED=1    # Also scan ~/.codex/archived_sessions/
 export ENGRAM_DATA_DIR=/custom/path                    # Use a custom Engram database directory
 ```
 
@@ -173,6 +178,8 @@ export ENGRAM_DATA_DIR=/custom/path                    # Use a custom Engram dat
 
 ```bash
 agy-memory status --cwd .                                         # Check Repo ID, budgets, lease, notes & failed count
+agy-memory import scan --all-repos --days 30                      # Fast-scan Claude Code / DSH / Codex sessions (zero LLM cost)
+agy-memory import run --source claude --days 30 --limit 20 --dry-run # Preview an external session import batch (omit --dry-run to execute)
 agy-memory consolidate auto --cwd .                               # Run headless gateway consolidation end-to-end
 agy-memory note add --slug <slug> --content "<note>"              # Add authoritative ad-hoc note (also: list, rm)
 agy-memory forget --query "<kw>" --dry-run                        # Preview cross-store removal & tombstones (--session / --topic)

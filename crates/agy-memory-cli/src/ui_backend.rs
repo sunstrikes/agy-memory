@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -37,11 +38,14 @@ use crate::control::ForgetReport;
 use crate::engram::{CONSOLIDATED_TOPIC_PREFIX, EngramReader, engram_delete, topic_key};
 use crate::hooks::{BACKLOG_WINDOW_DAYS, is_valid_v2_summary_structure};
 use crate::repo_id::{RepoInfo, resolve_repo};
-use crate::sessions::{count_backlog_global, count_backlog_with_rows, load_index};
+use crate::sessions::{count_backlog_with_index, load_index_with_timeout};
 use crate::state_db::{RunRow, SessionRow, StateDb, UsageRow, now_rfc3339};
+use crate::transcript::ConversationIndex;
 
-const ENGRAM_READ_TIMEOUT_MS: u64 = 2000;
+const ENGRAM_READ_TIMEOUT_MS: u64 = 500;
 const ENGRAM_WRITE_TIMEOUT_MS: u64 = 5000;
+const UI_DB_BUSY_TIMEOUT_MS: u64 = 400;
+const UI_SUMMARY_RETRY_DELAYS_MS: &[u64] = &[50];
 const PREVIEW_MAX_CHARS: usize = 220;
 const DEFAULT_LIST_LIMIT: usize = 50;
 pub const DEFAULT_DASHBOARD_INIT_LIMIT: usize = 25;
@@ -403,16 +407,123 @@ struct RawObservation {
     duplicate_count: i64,
 }
 
+type FileFingerprint = Option<(Option<SystemTime>, u64)>;
+
+fn file_fingerprint(path: &Path) -> FileFingerprint {
+    fs::metadata(path)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()))
+}
+
+fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+type IndexCacheKey = Vec<(PathBuf, FileFingerprint, FileFingerprint)>;
+type IndexCacheEntry = (IndexCacheKey, Arc<ConversationIndex>);
+static CONVERSATION_INDEX_CACHE: OnceLock<Mutex<Option<IndexCacheEntry>>> = OnceLock::new();
+
+fn load_index_cached(ctx: &Ctx) -> Arc<ConversationIndex> {
+    let mut key: IndexCacheKey = Vec::with_capacity(ctx.brain_dirs.len());
+    let mut seen = HashSet::new();
+    for brain in &ctx.brain_dirs {
+        let Some(app_dir) = brain.parent() else { continue };
+        let app_dir_buf = app_dir.to_path_buf();
+        if !seen.insert(app_dir_buf.clone()) {
+            continue;
+        }
+        let db = app_dir_buf.join("conversation_summaries.db");
+        let wal = wal_path_for(&db);
+        key.push((db.clone(), file_fingerprint(&db), file_fingerprint(&wal)));
+    }
+    let cache = CONVERSATION_INDEX_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_key, cached_idx)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return Arc::clone(cached_idx);
+    }
+    let loaded = Arc::new(load_index_with_timeout(
+        ctx,
+        UI_DB_BUSY_TIMEOUT_MS,
+        UI_SUMMARY_RETRY_DELAYS_MS,
+    ));
+    if !loaded.load_failed()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = Some((key, Arc::clone(&loaded)));
+    }
+    loaded
+}
+
+type EngramColsKey = (PathBuf, FileFingerprint, FileFingerprint);
+type EngramColsEntry = (EngramColsKey, HashSet<String>);
+static ENGRAM_COLS_CACHE: OnceLock<Mutex<Option<EngramColsEntry>>> = OnceLock::new();
+
+fn cached_engram_observation_columns(conn: &Connection, db_path: &Path) -> Result<HashSet<String>> {
+    let key = (
+        db_path.to_path_buf(),
+        file_fingerprint(db_path),
+        file_fingerprint(&wal_path_for(db_path)),
+    );
+    let cache = ENGRAM_COLS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_key, cols)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return Ok(cols.clone());
+    }
+    let cols = table_columns(conn, "observations")?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, cols.clone()));
+    }
+    Ok(cols)
+}
+
+/// Best-effort background cache warm-up triggered right after MCP `initialize`
+/// so the first dashboard open after plugin startup/update hits warm metadata caches.
+pub fn prewarm_startup_caches(ctx: &Ctx) {
+    let (fresh, _) = fresh_ctx_and_config(ctx);
+    let _ = load_index_cached(&fresh);
+    let _ = open_engram_readonly(&fresh.engram_db_path());
+}
+
 #[derive(Default)]
 struct StateSnapshot {
     usage: UsageIndex,
     sessions: HashMap<String, SessionRow>,
     known_repo_ids: Vec<String>,
     last_run: Option<RunRow>,
+    active_lease: Option<ActiveLeaseInfo>,
+    latest_run: Option<ConsolidationRunItem>,
+    failed_sessions: Vec<FailedSessionItem>,
 }
 
-fn load_state_snapshot(ctx: &Ctx) -> StateSnapshot {
-    let Ok(Some(db)) = StateDb::open_readonly(&ctx.state_db_path()) else {
+fn run_row_to_item(r: RunRow) -> ConsolidationRunItem {
+    ConsolidationRunItem {
+        run_id: r.run_id,
+        started_at: r.started_at,
+        finished_at: r.finished_at,
+        repo_id: r.repo_id,
+        status: r.status.unwrap_or_else(|| "finished".to_string()),
+        duration_ms: r.duration_ms,
+        sessions_processed: r.sessions_processed.unwrap_or(0),
+        extracted_count: r.extracted_count,
+        noop_count: r.noop_count,
+        failed_count: r.failed_count,
+        engram_synced: r.engram_synced.unwrap_or(0),
+        commit_sha: r.commit_sha,
+        error_message: r.error_message,
+    }
+}
+
+fn load_state_snapshot(ctx: &Ctx, include_ops: bool) -> StateSnapshot {
+    let Ok(Some(db)) = StateDb::open_readonly_with_timeout(
+        &ctx.state_db_path(),
+        Duration::from_millis(UI_DB_BUSY_TIMEOUT_MS),
+    ) else {
         return StateSnapshot::default();
     };
     let usage = match db.all_usage() {
@@ -431,7 +542,44 @@ fn load_state_snapshot(ctx: &Ctx) -> StateSnapshot {
     };
     let known_repo_ids = db.list_known_repo_ids().unwrap_or_default();
     let last_run = db.last_finished_run(None).ok().flatten();
-    StateSnapshot { usage, sessions, known_repo_ids, last_run }
+    let (active_lease, latest_run, failed_sessions) = if include_ops {
+        let fallback_window = chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES);
+        let now = ctx.current_time();
+        let lease = db
+            .active_workspace_lease(now, fallback_window)
+            .ok()
+            .flatten()
+            .map(active_lease_from_row);
+        let latest = db
+            .recent_runs(1)
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .map(run_row_to_item);
+        let failed = db
+            .list_failed_sessions(20)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| FailedSessionItem {
+                conversation_id: s.conversation_id,
+                repo_id: s.repo_id,
+                fail_count: s.fail_count,
+                retry_after: s.retry_after,
+                last_error: s.last_error,
+            })
+            .collect();
+        (lease, latest, failed)
+    } else {
+        (None, None, Vec::new())
+    };
+    StateSnapshot {
+        usage,
+        sessions,
+        known_repo_ids,
+        last_run,
+        active_lease,
+        latest_run,
+        failed_sessions,
+    }
 }
 
 #[derive(Default)]
@@ -554,7 +702,7 @@ fn open_engram_readonly(db_path: &Path) -> Result<Option<(Connection, HashSet<St
     .with_context(|| format!("open read-only {}", db_path.display()))?;
     conn.busy_timeout(Duration::from_millis(ENGRAM_READ_TIMEOUT_MS))?;
     let _ = conn.execute_batch("PRAGMA query_only = ON;");
-    let cols = table_columns(&conn, "observations")?;
+    let cols = cached_engram_observation_columns(&conn, db_path)?;
     if !cols.contains("id") || !cols.contains("content") {
         return Ok(None);
     }
@@ -1026,12 +1174,14 @@ fn record_project_scope_cwd(
 fn build_project_scopes(
     ctx: &Ctx,
     state: &StateSnapshot,
+    disk_project_scopes: &[String],
+    index: &ConversationIndex,
     engram_conn: Option<&Connection>,
 ) -> Vec<ProjectScopeMapping> {
     let mut all_repo_ids: BTreeSet<String> = BTreeSet::new();
-    for rid in discover_project_scopes(&ctx.memory_root) {
+    for rid in disk_project_scopes {
         if !rid.is_empty() && rid != "global" {
-            all_repo_ids.insert(rid);
+            all_repo_ids.insert(rid.clone());
         }
     }
     for rid in &state.known_repo_ids {
@@ -1048,8 +1198,10 @@ fn build_project_scopes(
     let mut resolved_engram: HashMap<String, String> = HashMap::new();
 
     // 1. Session cwds from Antigravity's conversation_summaries.db.
-    let index = load_index(ctx);
     for conv_id in state.sessions.keys() {
+        if resolved_engram.len() >= all_repo_ids.len() {
+            break;
+        }
         if let Some(ws) = index.workspace_for(conv_id) {
             record_project_scope_cwd(ws, &all_repo_ids, &mut repo_cache, &mut resolved_engram);
         }
@@ -1071,6 +1223,9 @@ fn build_project_scopes(
         && let Some(conn) = engram_conn
     {
         for dir in load_engram_session_directories(conn) {
+            if resolved_engram.len() >= all_repo_ids.len() {
+                break;
+            }
             record_project_scope_cwd(dir, &all_repo_ids, &mut repo_cache, &mut resolved_engram);
         }
     }
@@ -1334,11 +1489,12 @@ fn load_recent_runs(ctx: &Ctx, limit: usize) -> Vec<ConsolidationRunItem> {
 
 fn build_overview_from_meta(
     ctx: &Ctx,
+    cfg_state: &ConfigState,
     state: &StateSnapshot,
+    index: &ConversationIndex,
     engram_conn: Option<&Connection>,
     observations: &[RawObservationMeta],
-) -> OverviewData {
-    let cfg_state = load_config_state(&ctx.config_path());
+) -> (OverviewData, usize) {
     let usage = &state.usage;
 
     let mut active_memories = 0usize;
@@ -1400,36 +1556,42 @@ fn build_overview_from_meta(
     });
     recalled_candidates.truncate(5);
 
+    let disk_project_scopes = discover_project_scopes(&ctx.memory_root);
     let mut summaries = vec![read_summary_budget(&ctx.memory_root, "global", usage)];
-    for repo_id in discover_project_scopes(&ctx.memory_root) {
-        summaries.push(read_summary_budget(&ctx.memory_root, &repo_id, usage));
+    for repo_id in &disk_project_scopes {
+        summaries.push(read_summary_budget(&ctx.memory_root, repo_id, usage));
     }
 
-    let backlog_sessions = count_backlog_with_rows(ctx, &state.sessions, None, None, BACKLOG_WINDOW_DAYS);
-    let project_scopes = build_project_scopes(ctx, state, engram_conn);
+    let backlog_sessions =
+        count_backlog_with_index(ctx, &state.sessions, index, None, None, BACKLOG_WINDOW_DAYS);
+    let project_scopes =
+        build_project_scopes(ctx, state, &disk_project_scopes, index, engram_conn);
     let last_consolidation = state.last_run.as_ref().map(|r| LastConsolidationInfo {
         finished_at: r.finished_at.clone(),
         commit_sha: r.commit_sha.clone(),
         sessions_processed: r.sessions_processed.unwrap_or(0),
     });
 
-    OverviewData {
-        active_memories,
-        deleted_memories,
-        important_memories,
-        total_exact_recalls: usage.total_exact_recalls,
-        total_search_hits: usage.total_search_hits,
-        projects,
-        project_scopes,
-        types,
-        top_recalled: recalled_candidates,
-        summaries,
+    (
+        OverviewData {
+            active_memories,
+            deleted_memories,
+            important_memories,
+            total_exact_recalls: usage.total_exact_recalls,
+            total_search_hits: usage.total_search_hits,
+            projects,
+            project_scopes,
+            types,
+            top_recalled: recalled_candidates,
+            summaries,
+            backlog_sessions,
+            auto_consolidate_enabled: cfg_state.effective.auto_consolidate.enabled,
+            auto_model: cfg_state.effective.auto_consolidate.model.clone(),
+            manual_model: cfg_state.effective.manual_consolidate.model.clone(),
+            last_consolidation,
+        },
         backlog_sessions,
-        auto_consolidate_enabled: cfg_state.effective.auto_consolidate.enabled,
-        auto_model: cfg_state.effective.auto_consolidate.model,
-        manual_model: cfg_state.effective.manual_consolidate.model,
-        last_consolidation,
-    }
+    )
 }
 
 fn list_memories_from_meta(
@@ -1526,18 +1688,23 @@ fn list_memories_from_meta(
 }
 
 /// Single-pass startup loader for `open_memory_dashboard`:
-/// opens `state.db` and `engram.db` once each, computes overview KPIs from
-/// metadata only, and fetches `content` only for the first page of rows.
-pub fn get_dashboard_init(ctx: &Ctx) -> Result<(OverviewData, ListMemoriesResponse)> {
-    let state = load_state_snapshot(ctx);
-    let engram_conn = open_engram_readonly(&ctx.engram_db_path())?;
+/// loads config, `state.db`, `conversation_summaries.db` (mtime-cached), and
+/// `engram.db` once each, returning overview KPIs, first-page memories, and ops
+/// status in one round-trip.
+pub fn get_dashboard_init(ctx: &Ctx) -> Result<(OverviewData, ListMemoriesResponse, OpsStatus)> {
+    let (fresh, cfg_state) = fresh_ctx_and_config(ctx);
+    let state = load_state_snapshot(&fresh, true);
+    let index = load_index_cached(&fresh);
+    let engram_conn = open_engram_readonly(&fresh.engram_db_path())?;
     let observations = match engram_conn.as_ref() {
         Some((conn, cols)) => load_observations_meta_from_conn(conn, cols)?,
         None => Vec::new(),
     };
-    let overview = build_overview_from_meta(
-        ctx,
+    let (overview, backlog_global) = build_overview_from_meta(
+        &fresh,
+        &cfg_state,
         &state,
+        &index,
         engram_conn.as_ref().map(|(c, _)| c),
         &observations,
     );
@@ -1553,22 +1720,38 @@ pub fn get_dashboard_init(ctx: &Ctx) -> Result<(OverviewData, ListMemoriesRespon
         &observations,
         &init_params,
     )?;
-    Ok((overview, initial_memories))
+    let ad_hoc_notes_count = list_ad_hoc_notes(&fresh.memory_root).map(|v| v.len()).unwrap_or(0);
+    let ops = OpsStatus {
+        active_lease: state.active_lease,
+        last_run: state.latest_run,
+        failed_sessions: state.failed_sessions,
+        backlog_global,
+        phase1_backend: cfg_state.effective.phase1.backend.clone(),
+        phase2_model: effective_phase2_model_label(&cfg_state.effective),
+        gateway_url: cfg_state.effective.phase1.gateway_url.clone(),
+        ad_hoc_notes_count,
+    };
+    Ok((overview, initial_memories, ops))
 }
 
 pub fn get_overview(ctx: &Ctx) -> Result<OverviewData> {
-    let state = load_state_snapshot(ctx);
-    let engram_conn = open_engram_readonly(&ctx.engram_db_path())?;
+    let (fresh, cfg_state) = fresh_ctx_and_config(ctx);
+    let state = load_state_snapshot(&fresh, false);
+    let index = load_index_cached(&fresh);
+    let engram_conn = open_engram_readonly(&fresh.engram_db_path())?;
     let observations = match engram_conn.as_ref() {
         Some((conn, cols)) => load_observations_meta_from_conn(conn, cols)?,
         None => Vec::new(),
     };
-    Ok(build_overview_from_meta(
-        ctx,
+    let (overview, _) = build_overview_from_meta(
+        &fresh,
+        &cfg_state,
         &state,
+        &index,
         engram_conn.as_ref().map(|(c, _)| c),
         &observations,
-    ))
+    );
+    Ok(overview)
 }
 
 const FTS_IMPORTANT_SCAN_LIMIT: usize = 10_000;
@@ -2477,50 +2660,49 @@ pub fn mutate_handbook(ctx: &Ctx, req: &MutateHandbookParams) -> Result<MutateHa
 }
 
 pub fn get_ops_status(ctx: &Ctx) -> Result<OpsStatus> {
-    let cfg_state = load_config_state(&ctx.config_path());
+    let (fresh, cfg_state) = fresh_ctx_and_config(ctx);
     let fallback_window = chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES);
-    let now = ctx.current_time();
-    let (active_lease, last_run, failed_sessions) = match StateDb::open_readonly(&ctx.state_db_path())? {
-        Some(db) => {
-            let lease = db
-                .active_workspace_lease(now, fallback_window)?
-                .map(active_lease_from_row);
-            let latest = db
-                .recent_runs(1)
-                .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .map(|r| ConsolidationRunItem {
-                    run_id: r.run_id,
-                    started_at: r.started_at,
-                    finished_at: r.finished_at,
-                    repo_id: r.repo_id,
-                    status: r.status.unwrap_or_else(|| "finished".to_string()),
-                    duration_ms: r.duration_ms,
-                    sessions_processed: r.sessions_processed.unwrap_or(0),
-                    extracted_count: r.extracted_count,
-                    noop_count: r.noop_count,
-                    failed_count: r.failed_count,
-                    engram_synced: r.engram_synced.unwrap_or(0),
-                    commit_sha: r.commit_sha,
-                    error_message: r.error_message,
-                });
-            let failed = db
-                .list_failed_sessions(20)?
-                .into_iter()
-                .map(|s| FailedSessionItem {
-                    conversation_id: s.conversation_id,
-                    repo_id: s.repo_id,
-                    fail_count: s.fail_count,
-                    retry_after: s.retry_after,
-                    last_error: s.last_error,
-                })
-                .collect();
-            (lease, latest, failed)
-        }
-        None => (None, None, Vec::new()),
-    };
-    let backlog_global = count_backlog_global(ctx, None, BACKLOG_WINDOW_DAYS);
-    let ad_hoc_notes_count = list_ad_hoc_notes(&ctx.memory_root).map(|v| v.len()).unwrap_or(0);
+    let now = fresh.current_time();
+    let (active_lease, last_run, failed_sessions, session_rows) =
+        match StateDb::open_readonly_with_timeout(
+            &fresh.state_db_path(),
+            Duration::from_millis(UI_DB_BUSY_TIMEOUT_MS),
+        )? {
+            Some(db) => {
+                let lease = db
+                    .active_workspace_lease(now, fallback_window)?
+                    .map(active_lease_from_row);
+                let latest = db
+                    .recent_runs(1)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
+                    .map(run_row_to_item);
+                let failed = db
+                    .list_failed_sessions(20)?
+                    .into_iter()
+                    .map(|s| FailedSessionItem {
+                        conversation_id: s.conversation_id,
+                        repo_id: s.repo_id,
+                        fail_count: s.fail_count,
+                        retry_after: s.retry_after,
+                        last_error: s.last_error,
+                    })
+                    .collect();
+                let sessions = db.all_sessions().unwrap_or_default();
+                (lease, latest, failed, sessions)
+            }
+            None => (None, None, Vec::new(), HashMap::new()),
+        };
+    let index = load_index_cached(&fresh);
+    let backlog_global = count_backlog_with_index(
+        &fresh,
+        &session_rows,
+        &index,
+        None,
+        None,
+        BACKLOG_WINDOW_DAYS,
+    );
+    let ad_hoc_notes_count = list_ad_hoc_notes(&fresh.memory_root).map(|v| v.len()).unwrap_or(0);
     let phase1_backend = cfg_state.effective.phase1.backend.clone();
     let phase2_model = effective_phase2_model_label(&cfg_state.effective);
     let gateway_url = cfg_state.effective.phase1.gateway_url.clone();
@@ -2555,7 +2737,7 @@ fn resolve_trigger_cwd(ctx: &Ctx, requested_cwd: Option<&Path>) -> PathBuf {
         return cur;
     }
     // Look up a valid recent workspace directory from state.db sessions / ConversationIndex.
-    let index = load_index(ctx);
+    let index = load_index_cached(ctx);
     if let Ok(Some(db)) = StateDb::open_readonly(&ctx.state_db_path())
         && let Ok(sessions) = db.all_sessions()
     {
@@ -2684,6 +2866,245 @@ pub fn fetch_gateway_models(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     crate::gateway::probe_gateway(url, key_env)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanExternalSessionsParams {
+    pub sources: Vec<String>,
+    pub days: Option<i64>,
+    pub target_repo: Option<String>,
+    pub status_filter: Option<String>,
+    pub query: Option<String>,
+    pub include_archived: Option<bool>,
+    pub include_subagents: bool,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TriggerExternalImportParams {
+    pub sources: Vec<String>,
+    pub session_ids: Vec<String>,
+    pub target_repo: Option<String>,
+    pub days: Option<i64>,
+    pub limit: Option<usize>,
+    pub all_repos: bool,
+    pub cwd: Option<String>,
+    pub include_archived: Option<bool>,
+    pub min_idle_minutes: Option<u64>,
+}
+
+fn fresh_ctx_and_config(ctx: &Ctx) -> (Ctx, ConfigState) {
+    let cfg_path = ctx.config_path();
+    let cfg_state = if ctx.use_external_env {
+        load_config_state(&cfg_path)
+    } else {
+        crate::config::load_config_state_with_env(&cfg_path, |_| None)
+    };
+    if !ctx.use_external_env && !cfg_path.is_file() {
+        let mut synthetic = cfg_state;
+        synthetic.effective.auto_consolidate.enabled = ctx.auto_consolidate.enabled;
+        synthetic.effective.auto_consolidate.model = ctx.auto_consolidate.model.clone();
+        synthetic.effective.manual_consolidate.model = ctx.manual_model.clone();
+        synthetic.effective.phase1 = ctx.phase1.clone();
+        synthetic.effective.phase2 = ctx.phase2.clone();
+        synthetic.effective.external_sources = ctx.external_sources.clone();
+        return (ctx.clone(), synthetic);
+    }
+    let mut fresh = ctx.clone();
+    fresh.external_sources = cfg_state.effective.external_sources.clone();
+    fresh.phase1 = cfg_state.effective.phase1.clone();
+    fresh.phase2 = cfg_state.effective.phase2.clone();
+    fresh.manual_model = cfg_state.effective.manual_consolidate.model.clone();
+    fresh.auto_consolidate.enabled = cfg_state.effective.auto_consolidate.enabled;
+    fresh.auto_consolidate.model = cfg_state.effective.auto_consolidate.model.clone();
+    fresh.auto_consolidate.min_sessions = cfg_state.effective.auto_consolidate.min_sessions;
+    fresh.auto_consolidate.max_hours = cfg_state.effective.auto_consolidate.max_hours;
+    fresh.auto_consolidate.cooldown_minutes = cfg_state.effective.auto_consolidate.cooldown_minutes;
+    fresh.auto_consolidate.min_idle_minutes = cfg_state.effective.auto_consolidate.min_idle_minutes;
+    fresh.auto_consolidate.max_fail_count = cfg_state.effective.auto_consolidate.max_fail_count;
+    (fresh, cfg_state)
+}
+
+/// Reload disk/env configuration onto a cloned `Ctx` so a long-running `mcp-ui`
+/// server observes `ui_save_config` changes immediately without restarting.
+pub fn ctx_with_fresh_config(ctx: &Ctx) -> Ctx {
+    fresh_ctx_and_config(ctx).0
+}
+
+pub fn scan_external_sessions_ui(
+    ctx: &Ctx,
+    params: &ScanExternalSessionsParams,
+) -> Result<crate::sessions::ExternalScanReport> {
+    let fresh = ctx_with_fresh_config(ctx);
+    let sources = crate::external_sessions::parse_external_sources_arg(&params.sources)?;
+    let filter = crate::sessions::ExternalScanFilter {
+        sources,
+        days: params.days.unwrap_or(30),
+        target_repo: params
+            .target_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        include_imported: params
+            .status_filter
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("imported")),
+        include_archived: params.include_archived,
+        include_subagents: params.include_subagents,
+        status_filter: params.status_filter.clone(),
+        query: params.query.clone(),
+        limit: params.limit.unwrap_or(50).clamp(1, 200),
+        offset: params.offset.unwrap_or(0),
+    };
+    Ok(crate::sessions::scan_external_sessions(&fresh, &filter, true))
+}
+
+/// Preview an external session strictly inside the configured/default roots for `source_kind`.
+pub fn preview_external_session_ui(
+    ctx: &Ctx,
+    source_kind: &str,
+    source_path: &str,
+    max_turns: usize,
+) -> Result<crate::external_sessions::ExternalSessionPreview> {
+    let fresh = ctx_with_fresh_config(ctx);
+    let Some(kind) = crate::external_sessions::ExternalSourceKind::parse_cli(source_kind) else {
+        bail!("unsupported external source_kind: {source_kind:?}");
+    };
+    let raw_path = PathBuf::from(source_path.trim());
+    if !raw_path.is_file() {
+        bail!("session file does not exist: {}", raw_path.display());
+    }
+    let canon_target = fs::canonicalize(&raw_path)
+        .with_context(|| format!("canonicalize {}", raw_path.display()))?;
+    let allowed_roots = fresh.external_source_roots(kind, Some(true));
+    let within_allowed = allowed_roots.iter().any(|root| {
+        fs::canonicalize(root)
+            .map(|canon_root| canon_target.starts_with(&canon_root))
+            .unwrap_or(false)
+    });
+    if !within_allowed {
+        bail!(
+            "refusing to read session outside allowed {} roots",
+            kind.display_label()
+        );
+    }
+    crate::external_sessions::preview_external_session(
+        kind,
+        &canon_target,
+        &fresh.home,
+        &fresh.memory_root,
+        max_turns,
+    )
+}
+
+pub fn trigger_external_import(
+    ctx: &Ctx,
+    params: &TriggerExternalImportParams,
+) -> Result<TriggerConsolidateResult> {
+    let fresh = ctx_with_fresh_config(ctx);
+    let sources = crate::external_sessions::parse_external_sources_arg(&params.sources)?;
+    for sid in &params.session_ids {
+        let trimmed = sid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+            bail!("invalid session_id: {trimmed:?}");
+        }
+    }
+    if let Some(repo) = params.target_repo.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && (repo.starts_with('-') || repo.chars().any(char::is_control))
+    {
+        bail!("invalid target_repo: {repo:?}");
+    }
+    if let Some(cwd) = params.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && (cwd.starts_with('-') || cwd.chars().any(char::is_control))
+    {
+        bail!("invalid cwd: {cwd:?}");
+    }
+    if fresh.phase1.backend != BACKEND_GATEWAY {
+        return Ok(TriggerConsolidateResult {
+            ok: false,
+            started: false,
+            pid: None,
+            active_lease: None,
+            message: "当前处于 native 模式，请在终端运行 `agy-memory import run --prepare-only` 后在聊天中执行 /consolidate-memory，或在配置页切换 Phase 1 为 gateway 模式后再一键导入。".to_string(),
+        });
+    }
+    let fallback_window = chrono::Duration::minutes(IN_FLIGHT_RUN_WINDOW_MINUTES);
+    if let Some(db) = StateDb::open_readonly(&fresh.state_db_path())?
+        && let Some(lease) = db.active_workspace_lease(fresh.current_time(), fallback_window)?
+    {
+        let info = active_lease_from_row(lease);
+        return Ok(TriggerConsolidateResult {
+            ok: false,
+            started: false,
+            pid: None,
+            active_lease: Some(info.clone()),
+            message: format!("已有整理/导入任务正在运行 ({})，请等待完成或先释放租约。", info.run_id),
+        });
+    }
+
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["import", "run"]);
+    for s in &sources {
+        cmd.arg("--source").arg(s.as_str());
+    }
+    for sid in &params.session_ids {
+        let trimmed = sid.trim();
+        if !trimmed.is_empty() {
+            cmd.arg(format!("--session={trimmed}"));
+        }
+    }
+    if let Some(days) = params.days {
+        cmd.arg(format!("--days={}", days.max(0)));
+    }
+    let limit = params.limit.unwrap_or(20).clamp(1, 200);
+    cmd.arg(format!("--limit={limit}"));
+    if let Some(repo) = params.target_repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg(format!("--repo={repo}"));
+    } else if params.all_repos
+        || !params.session_ids.is_empty()
+        || params.cwd.as_deref().is_none_or(|s| s.trim().is_empty())
+    {
+        cmd.arg("--all-repos");
+    } else if let Some(cwd) = params.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+        cmd.arg(format!("--cwd={}", cwd.trim()));
+    }
+    if params.include_archived == Some(true) {
+        cmd.arg("--include-archived");
+    }
+    if let Some(min_idle) = params.min_idle_minutes {
+        cmd.arg(format!("--min-idle={min_idle}"));
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn detached agy-memory import run")?;
+    let pid = child.id();
+    let _ = std::thread::Builder::new()
+        .name(format!("reap-import-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    let label = if !params.session_ids.is_empty() {
+        format!("已在后台启动外部会话导入（已选 {} 条，pid={pid}）", params.session_ids.len())
+    } else {
+        format!("已在后台启动外部会话批量导入（最多 {limit} 条，pid={pid}）")
+    };
+    Ok(TriggerConsolidateResult {
+        ok: true,
+        started: true,
+        pid: Some(pid),
+        active_lease: None,
+        message: label,
+    })
 }
 
 pub fn save_config(ctx: &Ctx, data: &ConfigData) -> Result<Value> {
@@ -2919,10 +3340,11 @@ else:
         assert_eq!(fallback_res.total, 1, "2-char trigram query must fall back to linear scan (matches Chinese)");
         assert_eq!(fallback_res.items[0].id, 3);
 
-        // Single-pass dashboard init matches get_overview + default list_memories.
-        let (init_ov, init_list) = get_dashboard_init(&ctx).unwrap();
+        // Single-pass dashboard init matches get_overview + default list_memories + ops.
+        let (init_ov, init_list, init_ops) = get_dashboard_init(&ctx).unwrap();
         assert_eq!(init_ov.active_memories, ov.active_memories);
         assert_eq!(init_ov.total_exact_recalls, ov.total_exact_recalls);
+        assert_eq!(init_ops.backlog_global, init_ov.backlog_sessions);
         assert_eq!(init_list.total, 3);
         assert_eq!(init_list.limit, DEFAULT_DASHBOARD_INIT_LIMIT);
         assert_eq!(init_list.items[0].id, 2);

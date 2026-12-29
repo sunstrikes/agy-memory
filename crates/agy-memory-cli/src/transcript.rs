@@ -56,10 +56,10 @@ pub const MAX_ROLLOUT_BYTES: usize = 8 * 1024 * 1024;
 pub const THREAD_SCAN_LIMIT: usize = 5_000;
 /// Skip pathological JSONL lines exceeding 1 MiB.
 const MAX_LINE_BYTES: usize = 1024 * 1024;
-const USER_MAX_CHARS: usize = 6_000;
-const ASSISTANT_MAX_CHARS: usize = 4_000;
-const TOOL_ERROR_MAX_CHARS: usize = 3_000;
-const CHECKPOINT_MAX_CHARS: usize = 4_000;
+pub(crate) const USER_MAX_CHARS: usize = 6_000;
+pub(crate) const ASSISTANT_MAX_CHARS: usize = 4_000;
+pub(crate) const TOOL_ERROR_MAX_CHARS: usize = 3_000;
+pub(crate) const CHECKPOINT_MAX_CHARS: usize = 4_000;
 const TOOL_ARG_MAX_CHARS: usize = 200;
 const TOOL_ARG_RICH_MAX_CHARS: usize = 600;
 const TOOL_CALL_MAX_CHARS: usize = 1_500;
@@ -163,7 +163,7 @@ pub struct ConversationMeta {
 }
 
 /// Read-only view over Antigravity's `conversation_summaries.db` files.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ConversationIndex {
     map: HashMap<String, ConversationMeta>,
     by_dir: HashMap<PathBuf, HashMap<String, ConversationMeta>>,
@@ -203,6 +203,16 @@ impl ConversationIndex {
     /// so [`is_eligible`] fails closed rather than letting active/excluded/subagent
     /// sessions slip through.
     pub fn load(app_data_dirs: &[PathBuf]) -> ConversationIndex {
+        Self::load_with_busy_timeout(app_data_dirs, SUMMARY_DB_BUSY_TIMEOUT_MS, SUMMARY_DB_RETRY_DELAYS_MS)
+    }
+
+    /// Like [`ConversationIndex::load`], with caller-bounded SQLite busy timeout and retry delays
+    /// (used by UI and SessionStart hooks so DB contention cannot stall interactive paths for seconds).
+    pub fn load_with_busy_timeout(
+        app_data_dirs: &[PathBuf],
+        busy_timeout_ms: u64,
+        retry_delays_ms: &[u64],
+    ) -> ConversationIndex {
         let mut index = ConversationIndex::default();
         let mut seen = HashSet::new();
         for dir in app_data_dirs {
@@ -211,7 +221,7 @@ impl ConversationIndex {
             }
             let db = dir.join("conversation_summaries.db");
             if db.is_file()
-                && let Err(err) = index.load_db_with_retry(&db, dir)
+                && let Err(err) = index.load_db_with_retry(&db, dir, busy_timeout_ms, retry_delays_ms)
             {
                 index.load_failed = true;
                 index.failed_dirs.insert(dir.clone());
@@ -224,15 +234,21 @@ impl ConversationIndex {
         index
     }
 
-    fn load_db_with_retry(&mut self, db: &Path, source_app_dir: &Path) -> Result<()> {
+    fn load_db_with_retry(
+        &mut self,
+        db: &Path,
+        source_app_dir: &Path,
+        busy_timeout_ms: u64,
+        retry_delays_ms: &[u64],
+    ) -> Result<()> {
         let mut last_err = None;
-        for attempt in 0..=SUMMARY_DB_RETRY_DELAYS_MS.len() {
-            match self.load_db(db, source_app_dir) {
+        for attempt in 0..=retry_delays_ms.len() {
+            match self.load_db(db, source_app_dir, busy_timeout_ms) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     let retryable = is_sqlite_busy_or_locked(&err);
                     last_err = Some(err);
-                    if retryable && let Some(&delay_ms) = SUMMARY_DB_RETRY_DELAYS_MS.get(attempt) {
+                    if retryable && let Some(&delay_ms) = retry_delays_ms.get(attempt) {
                         std::thread::sleep(Duration::from_millis(delay_ms));
                         continue;
                     }
@@ -243,9 +259,9 @@ impl ConversationIndex {
         Err(last_err.expect("load_db_with_retry loop executed at least once"))
     }
 
-    fn load_db(&mut self, db: &Path, source_app_dir: &Path) -> Result<()> {
+    fn load_db(&mut self, db: &Path, source_app_dir: &Path, busy_timeout_ms: u64) -> Result<()> {
         let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-        conn.busy_timeout(Duration::from_millis(SUMMARY_DB_BUSY_TIMEOUT_MS))?;
+        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
         let mut cols = HashSet::new();
         {
             let mut stmt = conn.prepare("PRAGMA table_info(conversation_summaries)")?;
@@ -525,12 +541,12 @@ fn starts_with_consolidate_command(trimmed_lower: &str) -> bool {
     trimmed_lower.starts_with("# consolidate persistent memory (`/consolidate-memory`)")
 }
 
-fn is_consolidation_title(title: &str) -> bool {
+pub(crate) fn is_consolidation_title(title: &str) -> bool {
     let low = title.trim().to_ascii_lowercase();
     starts_with_consolidate_command(&low) || low == "consolidate-memory"
 }
 
-fn is_consolidation_user_prompt(cleaned_prompt: &str) -> bool {
+pub(crate) fn is_consolidation_user_prompt(cleaned_prompt: &str) -> bool {
     let low = cleaned_prompt.trim().to_ascii_lowercase();
     starts_with_consolidate_command(&low)
         || low.contains("<command-name>/consolidate-memory</command-name>")
@@ -704,7 +720,7 @@ pub fn infer_workspace_from_paths(paths: &[PathBuf], ignore: &[PathBuf], home: &
 // ---------------------------------------------------------------- parsing
 
 /// Codex V2-style evidence provenance tiers, ordered highest to lowest priority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceTier {
     Human,
@@ -1003,7 +1019,7 @@ fn backfill_from_full(
     }
 }
 
-fn is_valid_branch_name(raw: &str) -> bool {
+pub(crate) fn is_valid_branch_name(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > 128 {
         return false;
     }
@@ -1051,7 +1067,7 @@ fn take_branch_token(rest: &str, allow_semicolon: bool) -> Option<String> {
     is_valid_branch_name(token).then(|| token.to_string())
 }
 
-fn extract_checkout_branch(text: &str) -> Option<String> {
+pub(crate) fn extract_checkout_branch(text: &str) -> Option<String> {
     let mut found = None;
     for needle in ["git checkout -b ", "git switch -c "] {
         let mut rest = text;
@@ -1066,7 +1082,7 @@ fn extract_checkout_branch(text: &str) -> Option<String> {
     found
 }
 
-fn extract_git_branch(text: &str) -> Option<String> {
+pub(crate) fn extract_git_branch(text: &str) -> Option<String> {
     let mut found = None;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -1266,14 +1282,14 @@ fn extract_step_content(step: &Value) -> String {
 }
 
 /// ALWAYS strip media and redact secrets/private blocks BEFORE clipping.
-fn sanitize_and_clip(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_and_clip(raw: &str, max_chars: usize) -> String {
     let media_clean = omit_inline_media(raw);
     let redacted = redact_text(media_clean.trim());
     clip(redacted.trim(), max_chars)
 }
 
 /// ALWAYS strip media and redact secrets/private blocks BEFORE line/char clipping.
-fn sanitize_and_clip_tool(raw: &str, max_lines: usize, max_chars: usize) -> String {
+pub(crate) fn sanitize_and_clip_tool(raw: &str, max_lines: usize, max_chars: usize) -> String {
     let media_clean = omit_inline_media(raw);
     let redacted = redact_text(media_clean.trim());
     let line_capped = clip_lines(redacted.trim(), max_lines);
@@ -1281,7 +1297,7 @@ fn sanitize_and_clip_tool(raw: &str, max_lines: usize, max_chars: usize) -> Stri
 }
 
 /// Final per-row bound on already-redacted text (enforcing lines, chars, and UTF-8 bytes).
-fn bound_sanitized_row(redacted_text: &str) -> String {
+pub(crate) fn bound_sanitized_row(redacted_text: &str) -> String {
     let trimmed = redacted_text.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -1704,7 +1720,7 @@ fn sanitize_single_line_arg(raw: &str, max_chars: usize) -> String {
     clip(&flat, max_chars)
 }
 
-fn summarize_tool_args(args: &serde_json::Map<String, Value>) -> Option<String> {
+pub(crate) fn summarize_tool_args(args: &serde_json::Map<String, Value>) -> Option<String> {
     const PRIMARY_KEYS: &[&str] = &[
         "CommandLine",
         "command",

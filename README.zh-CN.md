@@ -102,7 +102,8 @@ agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 | **网关直连模式** | 直接对你的 HTTP LLM 网关（支持 `openai_responses`、`anthropic_messages`、`openai_chat`，如本地 `codex-mixin` `http://127.0.0.1:8241`）执行无头 `consolidate auto`（`prepare -> run-phase1 -> apply-phase1 -> run-phase2 -> finalize`）：动态 Phase 1 上下文预算、工作区级多轮工具调用 Phase 2（`memory_list`/`read`/`search` + `write_memory_summary` + `finish_consolidation`）覆盖 `global/` 与所有脏/孤立项目域、独立 `phase2` 配置（`gateway_model`、`gateway_protocol`、`disable_thinking`、`reasoning_effort`）、Phase 1/2 持久化解耦，以及网关不可用时按 `42 KB / 720 lines` 重分片回退到原生子代理。 | 在 **记忆 → 配置** 切换为网关模式，拉取 `/v1/models` 并分别配置 Phase 1 / Phase 2。 |
 | **扩展与权威临时笔记（`extensions/`）** | 在 `extensions/ad_hoc/notes/` 中持久化记录用户指令（整理时标记 `[ad-hoc note]`），同时支持通用 `extensions/<ext>/instructions.md` 与 `resources/*.md`；`resources/*.md` 按 14 天 TTL 自动清理（删除文件作为遗忘信号），绝不清理 `ad_hoc/notes/`。 | 调用 `memory_add_note`、运行 `agy-memory note add/list/rm` 或在面板中管理。 |
 | **跨库遗忘与重置** | `agy-memory forget` 联动清理手册、`rollout_summaries/`、`state.db` 与 Engram（支持 `--dry-run`），并在 `state.db` 写入永久 `forgotten` 墓碑防止已遗忘会话复活；`agy-memory reset --scope <scope> --yes [--keep-extensions]` 彻底重置指定范围，可选保留 `extensions/`。 | 运行 `agy-memory forget` 或 `agy-memory reset --scope <scope> --yes [--keep-extensions]`。 |
-| **侧边栏面板（「记忆」）** | 内置于 Antigravity 左侧边栏的管理界面（无需额外常驻服务）：FTS5 搜索、置顶、软/硬删改记忆；机器生成手册只读预览与 Git 历史、临时笔记管理、一键「清空项目记忆」（带两步确认）；修改配置并支持热重启。 | 点击 Antigravity 左侧边栏 **记忆**（**记忆总览** / **双层手册** / **配置**）。 |
+| **外部会话导入（Claude Code / DSH / Codex）** | 严格只读解析 **Claude Code**（`~/.claude/projects/*.jsonl`）、**DSH / dsh-tui**（`~/.dsh/sessions/**/session.{v4.,}jsonl{.zstd,}` 多帧 Zstd，自动跳过 subagent 与 `dsh-tui migrate` 迁移副本并探测 `session.lock`）和 **Codex**（`~/.codex/sessions/**/rollout-*.jsonl[.zst]` 及可选 `archived_sessions/`，支持从 `git.repository_url` 恢复旧 worktree 仓库归属），统一走 Codex V2 Phase 1/2 蒸馏并支持指纹快扫缓存与按源持续纳管（默认关闭）。 | 在 **记忆 → 会话导入** 快扫浏览、预览并勾选/批量导入（或在 **记忆 → 设置** 开启按源自动纳管），或运行 `agy-memory import scan` / `agy-memory import run`。 |
+| **侧边栏面板（「记忆」）** | 内置于 Antigravity 左侧边栏的管理界面（无需额外常驻服务）：FTS5 搜索、置顶、软/硬删改记忆；机器生成手册只读预览与 Git 历史、临时笔记管理、一键「清空项目记忆」（带两步确认）；外部会话快扫浏览与导入；修改配置并支持热重启。 | 点击 Antigravity 左侧边栏 **记忆**（**总览** / **双层手册** / **会话导入** / **设置**）。 |
 | **自动更新** | 支持同时检查和更新 `agy-memory` 与 `engram`（支持 `stable` / `beta` 通道），校验失败或异常时自动回滚。 | 在 **记忆 → 配置** 一键操作，或运行 `agy-memory update`。 |
 
 ## 性能对比（vs Codex v2）
@@ -166,6 +167,10 @@ export AGY_MEMORY_MAX_FAIL_COUNT=3                     # Phase 1 失败会话最
 export AGY_MEMORY_PHASE2_GATEWAY_MODEL=<model-id>      # 覆盖 Phase 2 网关模型（为空时回退 phase1）
 export AGY_MEMORY_PHASE2_REASONING_EFFORT=medium       # low | medium | high
 export AGY_MEMORY_AUTO_UPDATE=0                        # 关闭后台自动更新检查
+export AGY_MEMORY_EXTERNAL_CLAUDE_ENABLED=1            # 开启 Claude Code 会话持续自动纳管
+export AGY_MEMORY_EXTERNAL_DSH_ENABLED=1               # 开启 DSH 会话持续自动纳管
+export AGY_MEMORY_EXTERNAL_CODEX_ENABLED=1             # 开启 Codex 会话持续自动纳管
+export AGY_MEMORY_EXTERNAL_CODEX_INCLUDE_ARCHIVED=1    # 同步扫描 ~/.codex/archived_sessions/
 export ENGRAM_DATA_DIR=/custom/path                    # 自定义 Engram 数据库目录
 ```
 
@@ -173,6 +178,8 @@ export ENGRAM_DATA_DIR=/custom/path                    # 自定义 Engram 数据
 
 ```bash
 agy-memory status --cwd .                                               # 查看 Repo ID、预算、租约、笔记和失败会话数
+agy-memory import scan --all-repos --days 30                            # 零费用快扫 Claude Code / DSH / Codex 待导入会话
+agy-memory import run --source claude --days 30 --limit 20 --dry-run    # 预演外部会话导入批次（去掉 --dry-run 执行）
 agy-memory consolidate auto --cwd .                                     # 端到端执行无头网关整理
 agy-memory note add --slug <slug> --content "<note>"                    # 添加权威临时笔记（另有 list、rm）
 agy-memory forget --query "<kw>" --dry-run                              # 预览跨库遗忘与永久墓碑（可选 --session / --topic）

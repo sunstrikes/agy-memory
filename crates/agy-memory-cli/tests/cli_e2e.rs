@@ -949,7 +949,7 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
     assert!(!resps[2]["result"]["contents"][0]["text"].as_str().unwrap().is_empty());
 
     let tools = resps[3]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 24);
     for mem_tool in ["memory_list", "memory_read", "memory_search", "memory_add_note"] {
         let t = tools
             .iter()
@@ -961,6 +961,9 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
     assert!(tools.iter().any(|t| t["name"] == "ui_get_ops_status"));
     assert!(tools.iter().any(|t| t["name"] == "ui_trigger_consolidate"));
     assert!(tools.iter().any(|t| t["name"] == "ui_release_lease"));
+    assert!(tools.iter().any(|t| t["name"] == "ui_scan_external_sessions"));
+    assert!(tools.iter().any(|t| t["name"] == "ui_preview_external_session"));
+    assert!(tools.iter().any(|t| t["name"] == "ui_trigger_external_import"));
     let open_tool = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
     assert_eq!(open_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"], json!([{"type":"global","title":"记忆"}]));
 
@@ -981,6 +984,8 @@ fn mcp_ui_stdio_jsonrpc_full_e2e() {
     let init_list = &resps[4]["result"]["structuredContent"]["initial_memories"];
     assert_eq!(init_list["total"], 3);
     assert_eq!(init_list["items"].as_array().unwrap().len(), 3);
+    let init_ops = &resps[4]["result"]["structuredContent"]["ops"];
+    assert_eq!(init_ops["backlog_global"], ov["backlog_sessions"], "dashboard init must include ops: {}", resps[4]);
     assert!(serde_json::to_string(&resps[4]).unwrap().len() < 50_000);
 
     let list_sc = &resps[5]["result"]["structuredContent"];
@@ -2454,4 +2459,423 @@ fn engram_lowercase_topic_key_mixed_case_hash4_regression_e2e() {
             "forget --session must delete both project & global engram rollouts (use_mock={use_mock}): {fgt}"
         );
     }
+}
+
+fn zstd_frame(line: &str) -> Vec<u8> {
+    let mut s = line.to_string();
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    zstd::stream::encode_all(s.as_bytes(), 1).expect("encode zstd frame")
+}
+
+fn set_age(path: &Path, age: Duration) {
+    let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_modified(SystemTime::now() - age).unwrap();
+}
+
+#[test]
+fn external_sessions_scan_import_consolidate_forget_and_auto_toggle_e2e() {
+    let env = Env::new();
+    let repo_str = env.repo.to_str().unwrap();
+    let repo_id = env.repo_id();
+
+    // 1. Seed Claude Code: 1 real session (with sidechain + secret) + 1 subagent file.
+    let claude_dir = env.home.join(".claude/projects/-work-demo-repo");
+    let claude_sub = claude_dir.join("subagents");
+    fs::create_dir_all(&claude_sub).unwrap();
+    let claude_id = "11111111-aaaa-4bbb-8ccc-000000000001";
+    let claude_path = claude_dir.join(format!("{claude_id}.jsonl"));
+    fs::write(
+        &claude_path,
+        format!(
+            concat!(
+                r#"{{"type":"user","sessionId":"{id}","cwd":"{cwd}","gitBranch":"feat/cc","timestamp":"2026-12-20T10:00:00Z","message":{{"role":"user","content":"<system-reminder>drop</system-reminder>Investigate dataloader stall with key {secret}"}}}}"#, "\n",
+                r#"{{"type":"user","sessionId":"{id}","isSidechain":true,"timestamp":"2026-12-20T10:00:01Z","message":{{"role":"user","content":"sidechain noise"}}}}"#, "\n",
+                r#"{{"type":"assistant","sessionId":"{id}","timestamp":"2026-12-20T10:00:05Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Fixed dataloader worker queue backpressure."}}]}}}}"#, "\n",
+                r#"{{"type":"custom-title","customTitle":"Fix dataloader backpressure"}}"#, "\n"
+            ),
+            id = claude_id,
+            cwd = repo_str,
+            secret = SECRET_OPENAI
+        ),
+    )
+    .unwrap();
+    set_age(&claude_path, Duration::from_secs(7200));
+    fs::write(
+        claude_sub.join("sub-1.jsonl"),
+        r#"{"type":"user","sessionId":"sub-1","message":{"role":"user","content":"subagent"}}"#,
+    )
+    .unwrap();
+
+    // 2. Seed DSH: 1 normal multi-frame v4 zstd + 1 recent (5s old) + 1 dsh-tui migrated copy + 1 subagent.
+    let dsh_ws = env.home.join(".dsh/sessions/--demo-repo--");
+    let dsh_s1_dir = dsh_ws.join("dsh-main-1");
+    let dsh_recent_dir = dsh_ws.join("dsh-recent-2");
+    let dsh_mig_dir = dsh_ws.join("dsh-migrated-3");
+    let dsh_sub_dir = dsh_ws.join("dsh-sub-4");
+    for d in [&dsh_s1_dir, &dsh_recent_dir, &dsh_mig_dir, &dsh_sub_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let dsh_s1_path = dsh_s1_dir.join("session.v4.jsonl.zstd");
+    let mut dsh_bytes = Vec::new();
+    dsh_bytes.extend_from_slice(&zstd_frame(&format!(
+        r#"{{"type":"session","version":4,"id":"dsh-main-1","cwd":"{repo_str}","createdAt":1798100000000}}"#
+    )));
+    dsh_bytes.extend_from_slice(&zstd_frame(
+        r#"{"type":"user/message","time":1798100010000,"data":{"content":[{"type":"text","text":"Profile GPU kernel occupancy"}],"source":{"kind":"user"}}}"#,
+    ));
+    dsh_bytes.extend_from_slice(&zstd_frame(
+        r#"{"type":"assistant/message","time":1798100020000,"data":{"message":{"content":[{"type":"text","text":"Raised SM occupancy to 75% by reducing shared mem."}]}}}"#,
+    ));
+    dsh_bytes.extend_from_slice(&zstd_frame(
+        r#"{"type":"session/title","time":1798100025000,"data":{"title":"GPU occupancy tuning"}}"#,
+    ));
+    fs::write(&dsh_s1_path, &dsh_bytes).unwrap();
+    set_age(&dsh_s1_path, Duration::from_secs(7200));
+
+    let dsh_recent_path = dsh_recent_dir.join("session.v4.jsonl.zstd");
+    let mut rec_bytes = Vec::new();
+    rec_bytes.extend_from_slice(&zstd_frame(&format!(
+        r#"{{"type":"session","version":4,"id":"dsh-recent-2","cwd":"{repo_str}","createdAt":1798200000000}}"#
+    )));
+    rec_bytes.extend_from_slice(&zstd_frame(
+        r#"{"type":"user/message","time":1798200010000,"data":{"content":[{"type":"text","text":"Just finished quick check"}],"source":{"kind":"user"}}}"#,
+    ));
+    fs::write(&dsh_recent_path, &rec_bytes).unwrap();
+    set_age(&dsh_recent_path, Duration::from_secs(5));
+
+    let mut mig_bytes = Vec::new();
+    mig_bytes.extend_from_slice(&zstd_frame(&format!(
+        r#"{{"type":"session","version":4,"id":"dsh-migrated-3","cwd":"{repo_str}","createdAt":1798100000000}}"#
+    )));
+    mig_bytes.extend_from_slice(&zstd_frame(
+        r#"{"type":"system/message","data":{"message":{"source":"dsh-tui-migrate"}}}"#,
+    ));
+    mig_bytes.extend_from_slice(&zstd_frame(
+        r#"{"type":"user/message","data":{"content":[{"type":"text","text":"Migrated duplicate"}],"source":{"kind":"user"}}}"#,
+    ));
+    let dsh_mig_path = dsh_mig_dir.join("session.v4.jsonl.zstd");
+    fs::write(&dsh_mig_path, &mig_bytes).unwrap();
+    set_age(&dsh_mig_path, Duration::from_secs(7200));
+
+    let mut sub_bytes = Vec::new();
+    sub_bytes.extend_from_slice(&zstd_frame(&format!(
+        r#"{{"type":"session","version":4,"id":"dsh-sub-4","cwd":"{repo_str}","origin":"subagent","createdAt":1798100000000}}"#
+    )));
+    sub_bytes.extend_from_slice(&zstd_frame(
+        r#"{"type":"user/message","data":{"content":[{"type":"text","text":"Subagent noise"}],"source":{"kind":"user"}}}"#,
+    ));
+    let dsh_sub_path = dsh_sub_dir.join("session.v4.jsonl.zstd");
+    fs::write(&dsh_sub_path, &sub_bytes).unwrap();
+    set_age(&dsh_sub_path, Duration::from_secs(7200));
+
+    // 3. Seed Codex: 1 plain jsonl (deleted worktree + git.repository_url -> recovers repo_id),
+    //    1 .jsonl.zst in /tmp (-> global), 1 archived rollout (hidden unless --include-archived).
+    let codex_day = env.home.join(".codex/sessions/2026/12/20");
+    let codex_arch = env.home.join(".codex/archived_sessions");
+    fs::create_dir_all(&codex_day).unwrap();
+    fs::create_dir_all(&codex_arch).unwrap();
+
+    let cdx_id1 = "22222222-bbbb-4ccc-8ddd-000000000001";
+    let cdx_path1 = codex_day.join(format!("rollout-2026-12-20T12-00-00-{cdx_id1}.jsonl"));
+    fs::write(
+        &cdx_path1,
+        concat!(
+            r#"{"timestamp":"2026-12-20T12:00:00Z","type":"session_meta","payload":{"cwd":"/nonexistent/deleted-worktree","timestamp":"2026-12-20T12:00:00Z","git":{"branch":"feat/cdx","repository_url":"https://github.com/Acme/Demo-Repo.git"}}}"#, "\n",
+            r#"{"timestamp":"2026-12-20T12:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Audit FSDP checkpoint merge latency"}]}}"#, "\n",
+            r#"{"timestamp":"2026-12-20T12:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reduced merge latency by overlapping shard reads."}]}}"#, "\n"
+        ),
+    )
+    .unwrap();
+    set_age(&cdx_path1, Duration::from_secs(7200));
+
+    let cdx_id2 = "22222222-bbbb-4ccc-8ddd-000000000002";
+    let cdx_path2 = codex_day.join(format!("rollout-2026-12-20T12-10-00-{cdx_id2}.jsonl.zst"));
+    let cdx_zst_body = concat!(
+        r#"{"timestamp":"2026-12-20T12:10:00Z","type":"session_meta","payload":{"cwd":"/tmp","timestamp":"2026-12-20T12:10:00Z"}}"#, "\n",
+        r#"{"timestamp":"2026-12-20T12:10:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Configure tmux SSH clipboard"}]}}"#, "\n",
+        r#"{"timestamp":"2026-12-20T12:10:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Enabled OSC52 clipboard passthrough."}]}}"#, "\n"
+    );
+    fs::write(&cdx_path2, zstd::stream::encode_all(cdx_zst_body.as_bytes(), 1).unwrap()).unwrap();
+    set_age(&cdx_path2, Duration::from_secs(7200));
+
+    let cdx_arch_id = "22222222-bbbb-4ccc-8ddd-000000000003";
+    let cdx_arch_path = codex_arch.join(format!("rollout-2026-12-19T10-00-00-{cdx_arch_id}.jsonl"));
+    fs::write(
+        &cdx_arch_path,
+        concat!(
+            r#"{"timestamp":"2026-12-19T10:00:00Z","type":"session_meta","payload":{"cwd":"/tmp","timestamp":"2026-12-19T10:00:00Z"}}"#, "\n",
+            r#"{"timestamp":"2026-12-19T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Archived session check"}]}}"#, "\n"
+        ),
+    )
+    .unwrap();
+    set_age(&cdx_arch_path, Duration::from_secs(7200));
+
+    // A. `import scan --all-repos --days 0 --json`
+    let scan = env.json(&["import", "scan", "--all-repos", "--days", "0", "--json"], None);
+    let items = scan["items"].as_array().unwrap();
+    let ids: Vec<&str> = items
+        .iter()
+        .filter_map(|i| i["conversation_id"].as_str())
+        .collect();
+    assert!(ids.contains(&format!("claude-{claude_id}").as_str()), "missing claude: {scan}");
+    assert!(ids.contains(&"dsh-dsh-main-1"), "missing dsh main: {scan}");
+    assert!(ids.contains(&"dsh-dsh-recent-2"), "missing dsh recent: {scan}");
+    assert!(!ids.contains(&"dsh-dsh-migrated-3"), "migrated copy must be skipped: {scan}");
+    assert!(!ids.contains(&"dsh-dsh-sub-4"), "subagent must be skipped: {scan}");
+    assert!(ids.contains(&format!("codex-{cdx_id1}").as_str()), "missing codex plain: {scan}");
+    assert!(ids.contains(&format!("codex-{cdx_id2}").as_str()), "missing codex zst: {scan}");
+    assert!(!ids.contains(&format!("codex-{cdx_arch_id}").as_str()), "archived must be hidden by default: {scan}");
+
+    // Verify repo attribution: deleted worktree recovered exact repo_id, /tmp fell back to global (null).
+    let cdx1_item = items.iter().find(|i| i["conversation_id"] == format!("codex-{cdx_id1}")).unwrap();
+    assert_eq!(cdx1_item["repo_id"], json!(repo_id));
+    let cdx2_item = items.iter().find(|i| i["conversation_id"] == format!("codex-{cdx_id2}")).unwrap();
+    assert!(cdx2_item["repo_id"].is_null(), "/tmp session must fall back to global: {cdx2_item}");
+
+    // Verify `--include-archived` exposes archived Codex rollout.
+    let scan_arch = env.json(
+        &["import", "scan", "--source", "codex", "--include-archived", "--all-repos", "--days", "0", "--json"],
+        None,
+    );
+    assert!(
+        scan_arch["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["conversation_id"] == format!("codex-{cdx_arch_id}")),
+        "archived rollout should appear with --include-archived: {scan_arch}"
+    );
+
+    // B. Batch dry-run enforces 10-min idle cooldown (skips dsh-recent-2), while explicit `--session` exempts it!
+    let dry_batch = env.json(&["import", "run", "--source", "dsh", "--all-repos", "--days", "0", "--dry-run"], None);
+    assert_eq!(dry_batch["count"], json!(1), "batch dry-run must skip 5s-old session: {dry_batch}");
+    assert_eq!(dry_batch["candidates"][0]["conversation_id"], json!("dsh-dsh-main-1"));
+
+    let dry_explicit = env.json(
+        &["import", "run", "--source", "dsh", "--session", "dsh-dsh-recent-2", "--dry-run"],
+        None,
+    );
+    assert_eq!(
+        dry_explicit["count"],
+        json!(1),
+        "explicit --session must exempt min_idle_minutes: {dry_explicit}"
+    );
+
+    // C. Stage + apply + finalize Claude, DSH, and Codex sessions through the full Codex V2 pipeline.
+    let prep = env.json(
+        &["import", "run", "--source", "claude,dsh,codex", "--all-repos", "--days", "0", "--prepare-only"],
+        None,
+    );
+    assert_eq!(prep["mode"], json!("native_staged"), "{prep}");
+    assert_eq!(prep["nothing_to_do"], json!(false), "{prep}");
+    let run_id = prep["run_id"].as_str().unwrap().to_string();
+    let staging_dir = PathBuf::from(prep["staging_dir"].as_str().unwrap());
+
+    // Staged Claude file must carry `Source agent: Claude Code` and redact SECRET_OPENAI.
+    let staged_claude = fs::read_to_string(staging_dir.join(format!("sessions/claude-{claude_id}.md"))).unwrap();
+    assert!(staged_claude.contains("Source agent: Claude Code"), "{staged_claude}");
+    assert!(!staged_claude.contains(SECRET_OPENAI), "secret leaked into staged file!");
+
+    let res_path = staging_dir.join("phase1_results.json");
+    fs::write(
+        &res_path,
+        json!([
+            {
+                "conversation_id": format!("claude-{claude_id}"),
+                "status": "ok",
+                "rollout_slug": "claude-dataloader-fix",
+                "rollout_summary": "# Claude Dataloader Fix\nFixed worker queue backpressure.",
+                "raw_memory": "- Dataloader backpressure fix",
+                "global_raw_memory": ""
+            },
+            {
+                "conversation_id": "dsh-dsh-main-1",
+                "status": "ok",
+                "rollout_slug": "dsh-gpu-occupancy",
+                "rollout_summary": "# DSH GPU Occupancy\nRaised SM occupancy to 75%.",
+                "raw_memory": "- Shared mem reduction improved occupancy",
+                "global_raw_memory": ""
+            },
+            {
+                "conversation_id": format!("codex-{cdx_id1}"),
+                "status": "ok",
+                "rollout_slug": "codex-fsdp-merge",
+                "rollout_summary": "# Codex FSDP Merge\nOverlapped shard reads.",
+                "raw_memory": "- FSDP merge overlap",
+                "global_raw_memory": ""
+            },
+            {
+                "conversation_id": format!("codex-{cdx_id2}"),
+                "status": "ok",
+                "rollout_slug": "codex-osc52-clipboard",
+                "rollout_summary": "# Codex OSC52 Clipboard\nEnabled OSC52 passthrough.",
+                "raw_memory": "- OSC52 clipboard tip",
+                "global_raw_memory": "- Enable OSC52 clipboard passthrough in tmux"
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    env.json(&["consolidate", "apply-phase1", "--run-id", &run_id, "--input", res_path.to_str().unwrap()], None);
+
+    let proj_dir = env.memory_root().join("projects").join(&repo_id);
+    fs::write(
+        env.memory_root().join("global/memory_summary.md"),
+        "v1\n\n## User Profile\nEngineer\n\n## User preferences\n- p\n\n## General Tips\n- OSC52 clipboard passthrough in tmux\n\n## What's in Memory\n- global\n",
+    )
+    .unwrap();
+    fs::write(
+        proj_dir.join("memory_summary.md"),
+        format!(
+            "v1\n\n## User Profile\nDemo Repo\n\n## User preferences\n- p\n\n## General Tips\n- Check occupancy\n\n## What's in Memory\n- Dataloader fix; thread_id=claude-{claude_id}\n- GPU occupancy; thread_id=dsh-dsh-main-1\n- FSDP merge; thread_id=codex-{cdx_id1}\n"
+        ),
+    )
+    .unwrap();
+    let fin = env.json(&["consolidate", "finalize", "--run-id", &run_id, "--no-engram-sync"], None);
+    assert_eq!(fin["sessions_consolidated"], json!(4), "{fin}");
+
+    // Verify `sessions.source_kind` recorded accurately in state.db.
+    let conn = Connection::open(env.memory_root().join("state.db")).unwrap();
+    let kind_cc: String = conn
+        .query_row(
+            "SELECT source_kind FROM sessions WHERE conversation_id = ?1",
+            [format!("claude-{claude_id}")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let kind_dsh: String = conn
+        .query_row(
+            "SELECT source_kind FROM sessions WHERE conversation_id = 'dsh-dsh-main-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let kind_cdx: String = conn
+        .query_row(
+            "SELECT source_kind FROM sessions WHERE conversation_id = ?1",
+            [format!("codex-{cdx_id1}")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kind_cc, "claude_code");
+    assert_eq!(kind_dsh, "dsh");
+    assert_eq!(kind_cdx, "codex");
+    drop(conn);
+
+    // Re-running import run on the same sources is a clean idempotent no-op!
+    let noop = env.json(
+        &["import", "run", "--source", "claude,codex", "--all-repos", "--days", "0", "--prepare-only"],
+        None,
+    );
+    assert_eq!(noop["nothing_to_do"], json!(true), "already-imported sessions must be idempotent: {noop}");
+
+    // D. `forget --session claude-...` tombstones in state.db without ever touching source file.
+    let fgt = env.json(&["forget", "--session", &format!("claude-{claude_id}")], None);
+    assert_eq!(fgt["deleted_sessions"], json!(1), "{fgt}");
+    assert!(claude_path.is_file(), "source transcript must remain strictly read-only/untouched");
+
+    // E. Enabling `external_sources.claude_code.enabled = true` pulls a new Claude session into normal status & prepare.
+    let claude_id2 = "11111111-aaaa-4bbb-8ccc-000000000002";
+    let claude_path2 = claude_dir.join(format!("{claude_id2}.jsonl"));
+    fs::write(
+        &claude_path2,
+        format!(
+            r#"{{"type":"user","sessionId":"{claude_id2}","cwd":"{repo_str}","timestamp":"2026-12-21T10:00:00Z","message":{{"role":"user","content":"Add benchmark guardrails"}}}}"#
+        ),
+    )
+    .unwrap();
+    set_age(&claude_path2, Duration::from_secs(7200));
+
+    // Off by default -> regular backlog is 0.
+    let st_off = env.json(&["status", "--cwd", repo_str, "--json"], None);
+    assert_eq!(st_off["backlog"]["unconsolidated_sessions"], json!(0), "{st_off}");
+    assert_eq!(st_off["external_sources"]["claude_code"]["enabled"], json!(false));
+
+    // Enable via env override -> status backlog immediately counts the new Claude session!
+    let st_on = env.json_with_env(
+        &["status", "--cwd", repo_str, "--json"],
+        None,
+        &[("AGY_MEMORY_EXTERNAL_CLAUDE_ENABLED", "1")],
+    );
+    assert_eq!(st_on["backlog"]["unconsolidated_sessions"], json!(1), "{st_on}");
+    assert_eq!(st_on["external_sources"]["claude_code"]["enabled"], json!(true));
+}
+
+#[test]
+fn mcp_ui_external_import_tools_and_preview_boundary_e2e() {
+    let env = Env::new();
+    let repo_str = env.repo.to_str().unwrap();
+
+    let claude_dir = env.home.join(".claude/projects/-demo");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let cc_path = claude_dir.join("ui-cc-1.jsonl");
+    fs::write(
+        &cc_path,
+        format!(
+            r#"{{"type":"user","sessionId":"ui-cc-1","cwd":"{repo_str}","timestamp":"2026-12-20T09:00:00Z","message":{{"role":"user","content":"Check token {SECRET_GITHUB}"}}}}
+{{"type":"assistant","sessionId":"ui-cc-1","timestamp":"2026-12-20T09:00:05Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Token verified safely."}}]}}}}
+"#
+        ),
+    )
+    .unwrap();
+    set_age(&cc_path, Duration::from_secs(7200));
+
+    // Outside file that `ui_preview_external_session` MUST refuse to read.
+    let outside = env.home.join("outside-secret.txt");
+    fs::write(&outside, "top secret outside file").unwrap();
+
+    let rpc_in = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ui_scan_external_sessions","arguments":{"sources":["claude_code"],"days":0}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ui_preview_external_session","arguments":{"source_kind":"claude_code","source_path":cc_path.to_str().unwrap(),"max_turns":10}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ui_preview_external_session","arguments":{"source_kind":"claude_code","source_path":outside.to_str().unwrap(),"max_turns":10}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ui_trigger_external_import","arguments":{"sources":["claude_code"],"session_ids":["claude-ui-cc-1"]}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ui_save_config","arguments":{"config":{
+            "auto_consolidate":{"enabled":true,"model":"Gemini Helium (Low)","min_sessions":5,"max_hours":24,"cooldown_minutes":60,"min_idle_minutes":10,"max_fail_count":3},
+            "manual_consolidate":{"model":"Gemini Helium (Medium)"},
+            "phase1":{"backend":"native","native_model":"Gemini Helium (Low)","gateway_url":"http://127.0.0.1:8241","gateway_model":"","gateway_protocol":"openai_responses","gateway_api_key_env":"","disable_thinking":true,"concurrency":6,"fallback_to_native":true},
+            "phase2":{"gateway_model":"","gateway_protocol":"","disable_thinking":false,"reasoning_effort":"medium"},
+            "update":{"auto_enabled":false,"channel":"stable","check_interval_hours":24},
+            "external_sources":{"claude_code":{"enabled":true,"roots":[]},"dsh":{"enabled":false,"roots":[]},"codex":{"enabled":true,"roots":[],"include_archived":true}}
+        }}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ui_get_ops_status","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ui_trigger_external_import","arguments":{"sources":["claude_code"],"session_ids":["--help"]}}}),
+    );
+    let out = env.run(&["mcp-ui"], Some(&rpc_in));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let resps: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 7, "{resps:?}");
+
+    // 1. Scan found the Claude session.
+    assert_eq!(resps[0]["result"]["structuredContent"]["total_matched"], json!(1), "{}", resps[0]);
+
+    // 2. Preview returned redacted turns (no raw SECRET_GITHUB).
+    let prev = &resps[1]["result"]["structuredContent"];
+    assert_eq!(prev["conversation_id"], json!("claude-ui-cc-1"), "{prev}");
+    assert_eq!(prev["turns"].as_array().unwrap().len(), 2, "{prev}");
+    assert!(!prev.to_string().contains(SECRET_GITHUB), "preview leaked secret: {prev}");
+
+    // 3. Preview rejected file outside allowed roots.
+    assert_eq!(resps[2]["result"]["isError"], json!(true), "outside file must be rejected: {}", resps[2]);
+
+    // 4. Trigger import in native mode returns guided non-started response.
+    assert_eq!(resps[3]["result"]["structuredContent"]["started"], json!(false), "{}", resps[3]);
+
+    // 5. Save config persisted external_sources cleanly.
+    let saved = &resps[4]["result"]["structuredContent"]["config"]["external_sources"];
+    assert_eq!(saved["claude_code"]["enabled"], json!(true), "{}", resps[4]);
+    assert_eq!(saved["codex"]["enabled"], json!(true), "{}", resps[4]);
+    assert_eq!(saved["codex"]["include_archived"], json!(true), "{}", resps[4]);
+
+    // 6. Ops status immediately observes the newly saved external_sources toggle without restarting mcp-ui.
+    assert_eq!(resps[5]["result"]["structuredContent"]["backlog_global"], json!(1), "{}", resps[5]);
+
+    // 7. Malformed flag-like session_id is rejected before spawning CLI.
+    assert_eq!(resps[6]["result"]["isError"], json!(true), "flag-like session_id must be rejected: {}", resps[6]);
 }

@@ -7,15 +7,57 @@ function trimTemplateHtmlIndent(): Plugin {
     name: 'trim-template-html-indent',
     renderChunk(code) {
       return {
-        code: code.replace(/\n[ \t]+/g, '\n').replace(/>\n+(?=<(?:div|\/div|tr|\/tr|td|\/td|th|\/th|thead|\/thead|tbody|\/tbody|table|\/table|section|\/section|aside|\/aside|header|\/header|nav|\/nav|main|\/main|ul|\/ul|li|\/li|h[1-4]|\/h[1-4]|option|\/option|select|\/select|label|\/label)\b)/g, '>'),
+        code: code
+          .replace(/\n[ \t]+/g, '\n')
+          .replace(/>\n+(?=<)/g, '>')
+          .replace(/`\n(?=<)/g, '`')
+          .replace(/>\n`/g, '>`'),
         map: null,
       };
     },
   };
 }
 
+/**
+ * Place inline `<style>` in `<head>` and inline `<script type="module">` at the
+ * end of `<body>` so the browser paints the pre-rendered themed shell immediately
+ * before parsing/compiling JS (eliminating blank-screen flash on first cold open).
+ */
+function reorderSingleFileTags(): Plugin {
+  return {
+    name: 'reorder-singlefile-tags',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      for (const item of Object.values(bundle)) {
+        if (item.type !== 'asset' || !item.fileName.endsWith('.html') || typeof item.source !== 'string') {
+          continue;
+        }
+        let html = item.source;
+        const styles: string[] = [];
+        html = html.replace(/<style\b[^>]*>[\s\S]*?<\/style>/g, (m) => {
+          styles.push(m.replace(/\s+(?:rel="stylesheet"|crossorigin(?:="[^"]*")?)/g, ''));
+          return '';
+        });
+        const scripts: string[] = [];
+        html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, (m) => {
+          scripts.push(m.replace(/\s+crossorigin(?:="[^"]*")?/g, ''));
+          return '';
+        });
+        if (styles.length > 0) {
+          html = html.replace('</head>', `${styles.join('')}</head>`);
+        }
+        if (scripts.length > 0) {
+          html = html.replace('</body>', `${scripts.join('')}</body>`);
+        }
+        html = html.replace(/\n[ \t]+/g, '\n').replace(/>\n+(?=<)/g, '>');
+        item.source = html;
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [trimTemplateHtmlIndent(), viteSingleFile()],
+  plugins: [trimTemplateHtmlIndent(), viteSingleFile(), reorderSingleFileTags()],
   esbuild: {
     legalComments: 'none',
   },

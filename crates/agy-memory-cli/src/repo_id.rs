@@ -59,6 +59,14 @@ impl RepoInfo {
     }
 }
 
+/// Resolve the Repo ID directly from a git remote URL (e.g. Codex `session_meta.git.repository_url`).
+/// Produces the exact same remote-based `RepoInfo` as [`resolve_repo`] on a live checkout.
+pub fn resolve_repo_from_remote_url(url: &str) -> Option<RepoInfo> {
+    let normalized = normalize_remote_url(url)?;
+    let slug_source = normalized.rsplit('/').next().unwrap_or(&normalized).to_string();
+    Some(build(&normalized, &slug_source, RepoIdSource::Remote(normalized.clone()), None))
+}
+
 /// Resolve the Repo ID for a working directory. Never fails: a missing or
 /// unreadable directory still yields a deterministic path-based ID.
 pub fn resolve_repo(cwd: &Path) -> RepoInfo {

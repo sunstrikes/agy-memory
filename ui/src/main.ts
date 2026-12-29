@@ -5,11 +5,16 @@ import { ModalManager } from './components/modal';
 import { ToastManager } from './components/toast';
 import { ConfigTabView } from './tabs/config';
 import { HandbooksTabView } from './tabs/handbooks';
+import { ImportTabView, type ImportFilterState } from './tabs/import';
 import { OverviewTabView, type OverviewFilterState } from './tabs/overview';
 import type {
   ActiveTab,
   ConfigData,
   ConfigResponse,
+  ExternalScanReport,
+  ExternalSessionItem,
+  ExternalSessionPreview,
+  ExternalSourceKind,
   GatewayProbeResult,
   HandbooksResponse,
   ListMemoriesResponse,
@@ -20,6 +25,7 @@ import type {
   ProjectScopeMapping,
   RolloutDetail,
   RolloutSummaryItem,
+  TriggerExternalImportParams,
   UpdateChannel,
   UpdateCheckResult,
 } from './types';
@@ -40,8 +46,9 @@ class AgyMemoryApp {
   private readonly modal = new ModalManager();
   private readonly drawer: DrawerView;
   private readonly overviewTab: OverviewTabView;
-  private readonly handbooksTab: HandbooksTabView;
-  private readonly configTab: ConfigTabView;
+  private handbooksTabInstance: HandbooksTabView | null = null;
+  private importTabInstance: ImportTabView | null = null;
+  private configTabInstance: ConfigTabView | null = null;
 
   private activeTab: ActiveTab = 'overview';
   private statusMode: 'loading' | 'ready' | 'error' = 'loading';
@@ -82,7 +89,27 @@ class AgyMemoryApp {
   private handbooksError: string | null = null;
   private selectedScope: string | undefined = undefined;
 
-  // Tab 3 state
+  // Tab 3 state (Import)
+  private importReport: ExternalScanReport | null = null;
+  private importLoading = false;
+  private importError: string | null = null;
+  private importRequestSeq = 0;
+  private importSearchTimer: number | null = null;
+  private triggeringImport = false;
+  private selectedExternalIds = new Set<string>();
+  private importFilter: ImportFilterState = {
+    source: '',
+    days: 30,
+    status_filter: 'pending',
+    target_repo: '',
+    query: '',
+    include_archived: false,
+    batch_limit: 20,
+    limit: 50,
+    offset: 0,
+  };
+
+  // Tab 4 state (Config)
   private configRes: ConfigResponse | null = null;
   private configLoading = false;
   private configSaving = false;
@@ -170,6 +197,18 @@ class AgyMemoryApp {
           paired_engram_topic: detail.paired_engram_topic,
         });
       },
+      onImportExternalSession: (detail: ExternalSessionPreview) => {
+        void this.triggerExternalImport({
+          sources: [detail.source_kind],
+          session_ids: [detail.conversation_id],
+          limit: 1,
+          all_repos: true,
+          include_archived:
+            detail.source_kind === 'codex' || this.importFilter.include_archived
+              ? true
+              : undefined,
+        });
+      },
     });
 
     this.overviewTab = new OverviewTabView({
@@ -249,55 +288,153 @@ class AgyMemoryApp {
         void this.releaseLease(runId);
       },
     });
+  }
 
-    this.handbooksTab = new HandbooksTabView({
-      onSelectScope: (scope) => {
-        this.selectedScope = scope;
-        void this.loadHandbooks(scope);
-      },
-      onPreviewRollout: (relPath) => {
-        void this.openRolloutDrawer(relPath);
-      },
-      onDeleteRollout: (item) => {
-        this.confirmDeleteRollout(item);
-      },
-      onAddNote: async (slug, content) => {
-        const res = await this.bridge.mutateHandbook({ action: 'add_note', slug, content });
-        if (!res.ok) throw new Error(res.message || '添加笔记失败');
-        this.toast.show(res.message, 'success', 3200);
-        await Promise.all([this.loadHandbooks(this.selectedScope), this.loadOps()]);
-      },
-      onDeleteNote: async (filename) => {
-        const res = await this.bridge.mutateHandbook({ action: 'delete_note', filename });
-        if (!res.ok) throw new Error(res.message || '删除笔记失败');
-        this.toast.show(res.message, 'success', 3200);
-        await Promise.all([this.loadHandbooks(this.selectedScope), this.loadOps()]);
-      },
-      onResetScope: (scope) => {
-        this.confirmResetScope(scope);
-      },
-    });
+  private getHandbooksTab(): HandbooksTabView {
+    if (!this.handbooksTabInstance) {
+      this.handbooksTabInstance = new HandbooksTabView({
+        onSelectScope: (scope) => {
+          this.selectedScope = scope;
+          void this.loadHandbooks(scope);
+        },
+        onPreviewRollout: (relPath) => {
+          void this.openRolloutDrawer(relPath);
+        },
+        onDeleteRollout: (item) => {
+          this.confirmDeleteRollout(item);
+        },
+        onAddNote: async (slug, content) => {
+          const res = await this.bridge.mutateHandbook({ action: 'add_note', slug, content });
+          if (!res.ok) throw new Error(res.message || '添加笔记失败');
+          this.toast.show(res.message, 'success', 3200);
+          await Promise.all([this.loadHandbooks(this.selectedScope), this.loadOps()]);
+        },
+        onDeleteNote: async (filename) => {
+          const res = await this.bridge.mutateHandbook({ action: 'delete_note', filename });
+          if (!res.ok) throw new Error(res.message || '删除笔记失败');
+          this.toast.show(res.message, 'success', 3200);
+          await Promise.all([this.loadHandbooks(this.selectedScope), this.loadOps()]);
+        },
+        onResetScope: (scope) => {
+          this.confirmResetScope(scope);
+        },
+      });
+    }
+    return this.handbooksTabInstance;
+  }
 
-    this.configTab = new ConfigTabView({
-      onSave: async (cfg) => {
-        await this.saveConfig(cfg);
-      },
-      onFetchGatewayModels: async (gatewayUrl, gatewayApiKeyEnv) => {
-        await this.fetchGatewayModels(gatewayUrl, gatewayApiKeyEnv);
-      },
-      onCheckUpdate: async (channel) => {
-        await this.checkForUpdates(channel);
-      },
-      onApplyUpdate: async (target, channel) => {
-        await this.applyUpdate(target, channel);
-      },
-      onRestartServer: async () => {
-        await this.restartServer();
-      },
-      onResetDefaults: () => {
-        this.toast.show('已填入默认配置，请点击「保存配置」写入磁盘', 'info', 2800);
-      },
-    });
+  private getImportTab(): ImportTabView {
+    if (!this.importTabInstance) {
+      this.importTabInstance = new ImportTabView({
+        onFilterChange: (patch, resetOffset = true) => {
+          this.importFilter = {
+            ...this.importFilter,
+            ...patch,
+            offset: resetOffset ? 0 : patch.offset ?? this.importFilter.offset,
+          };
+          const onlyBatchLimit =
+            Object.keys(patch).length === 1 && patch.batch_limit !== undefined;
+          this.renderActiveTab();
+          if (!onlyBatchLimit) {
+            void this.loadExternalSessions();
+          }
+        },
+        onQueryInput: (query) => {
+          this.importFilter.query = query;
+          this.importFilter.offset = 0;
+          if (this.importSearchTimer !== null) {
+            window.clearTimeout(this.importSearchTimer);
+          }
+          this.importSearchTimer = window.setTimeout(() => {
+            this.importSearchTimer = null;
+            void this.loadExternalSessions();
+          }, 280);
+        },
+        onPageChange: (nextOffset) => {
+          this.importFilter.offset = nextOffset;
+          void this.loadExternalSessions();
+        },
+        onToggleSelect: (conversationId, checked) => {
+          if (checked) this.selectedExternalIds.add(conversationId);
+          else this.selectedExternalIds.delete(conversationId);
+          this.renderActiveTab();
+        },
+        onToggleSelectAll: (conversationIds, checked) => {
+          for (const id of conversationIds) {
+            if (checked) this.selectedExternalIds.add(id);
+            else this.selectedExternalIds.delete(id);
+          }
+          this.renderActiveTab();
+        },
+        onClearSelection: () => {
+          this.selectedExternalIds.clear();
+          this.renderActiveTab();
+        },
+        onPreviewSession: (item) => {
+          void this.openExternalSessionDrawer(item);
+        },
+        onImportSelected: (sessionIds) => {
+          const derivedSources = new Set<ExternalSourceKind>();
+          for (const id of sessionIds) {
+            if (id.startsWith('claude-')) derivedSources.add('claude_code');
+            else if (id.startsWith('dsh-')) derivedSources.add('dsh');
+            else if (id.startsWith('codex-')) derivedSources.add('codex');
+          }
+          const hasCodex = derivedSources.has('codex');
+          void this.triggerExternalImport({
+            sources: derivedSources.size > 0 ? Array.from(derivedSources) : undefined,
+            session_ids: sessionIds,
+            limit: Math.max(1, Math.min(200, sessionIds.length)),
+            all_repos: true,
+            include_archived:
+              this.importFilter.include_archived || hasCodex ? true : undefined,
+          });
+        },
+        onImportBatch: () => {
+          void this.triggerExternalImport({
+            sources: this.importFilter.source ? [this.importFilter.source] : undefined,
+            target_repo: this.importFilter.target_repo || undefined,
+            days: this.importFilter.days,
+            limit: this.importFilter.batch_limit,
+            all_repos: !this.importFilter.target_repo,
+            include_archived: this.importFilter.include_archived || undefined,
+          });
+        },
+        onReleaseLease: (runId) => {
+          void this.releaseLease(runId);
+        },
+        onOpenConfigExternal: () => {
+          this.switchTab('config');
+        },
+      });
+    }
+    return this.importTabInstance;
+  }
+
+  private getConfigTab(): ConfigTabView {
+    if (!this.configTabInstance) {
+      this.configTabInstance = new ConfigTabView({
+        onSave: async (cfg) => {
+          await this.saveConfig(cfg);
+        },
+        onFetchGatewayModels: async (gatewayUrl, gatewayApiKeyEnv) => {
+          await this.fetchGatewayModels(gatewayUrl, gatewayApiKeyEnv);
+        },
+        onCheckUpdate: async (channel) => {
+          await this.checkForUpdates(channel);
+        },
+        onApplyUpdate: async (target, channel) => {
+          await this.applyUpdate(target, channel);
+        },
+        onRestartServer: async () => {
+          await this.restartServer();
+        },
+        onResetDefaults: () => {
+          this.toast.show('已填入默认配置，请点击「保存配置」写入磁盘', 'info', 2800);
+        },
+      });
+    }
+    return this.configTabInstance;
   }
 
   start(root: HTMLElement): void {
@@ -311,12 +448,20 @@ class AgyMemoryApp {
           this.setStatus('loading', '正在载入面板…');
         }
       },
-      onInitialOverview: (overview, initialMemories, fromLateToolResult) => {
+      onInitialOverview: (overview, initialMemories, initialOps, fromLateToolResult) => {
         if (fromLateToolResult && (this.overview || this.userFiltered)) {
           return;
         }
         ++this.overviewRequestSeq;
         this.overview = overview;
+        if (initialOps && (!fromLateToolResult || !this.ops)) {
+          this.ops = initialOps;
+          if (initialOps.active_lease) {
+            this.awaitingLeaseStart = false;
+            this.trackedLeaseRunId = initialOps.active_lease.run_id;
+            this.scheduleOpsPoll(3000);
+          }
+        }
         this.setStatus('ready', `${formatNumber(overview.active_memories)} 条有效记忆`);
         if (initialMemories && (!fromLateToolResult || !this.listResponse)) {
           ++this.listRequestSeq;
@@ -331,7 +476,9 @@ class AgyMemoryApp {
         } else {
           this.renderActiveTab();
         }
-        void this.loadOps();
+        if (!this.ops) {
+          void this.loadOps();
+        }
       },
       onFallbackLoad: () => {
         void this.loadInitialFallback();
@@ -354,28 +501,23 @@ class AgyMemoryApp {
         <header class="topbar">
           <div class="topbar-left">
             <div class="brand">
-              <span class="brand-icon">${ICONS.brain}</span>
-              <span>记忆</span>
+              <span class="brand-mark" aria-hidden="true">${ICONS.brandMark}</span>
+              <span class="brand-name">agy-memory</span>
             </div>
-            <nav class="tabs" role="tablist" aria-label="记忆面板导航">
-              <button type="button" class="tab-btn active" role="tab" data-tab="overview">
-                <span>记忆总览</span>
-              </button>
-              <button type="button" class="tab-btn" role="tab" data-tab="handbooks">
-                ${ICONS.book}<span>双层手册</span>
-              </button>
-              <button type="button" class="tab-btn" role="tab" data-tab="config">
-                ${ICONS.sliders}<span>配置</span>
-              </button>
+            <nav class="tabs" role="tablist" aria-label="记忆典册导航">
+              <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="overview">总览</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="handbooks">双层手册</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="import">会话导入</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="config">设置</button>
             </nav>
           </div>
           <div class="topbar-right">
-            <span class="status-pill">
+            <span class="status-readout">
               <span class="status-dot loading" data-status-dot></span>
-              <span data-status-label>正在连接…</span>
+              <span data-status-label>连接中…</span>
             </span>
             <button type="button" class="btn btn-sm" data-refresh-btn title="刷新当前页签">
-              <span data-refresh-icon style="display:inline-flex;">${ICONS.refresh}</span>
+              <span class="inline-icon" data-refresh-icon>${ICONS.refresh}</span>
               <span>刷新</span>
             </button>
           </div>
@@ -384,7 +526,7 @@ class AgyMemoryApp {
         <main class="main-content" data-tab-content></main>
         <div data-drawer-host></div>
         <div data-modal-host></div>
-        <div class="toast-container" data-toast-host></div>
+        <div class="toast-container" data-toast-host aria-live="polite"></div>
       </div>
     `;
 
@@ -450,6 +592,11 @@ class AgyMemoryApp {
       if (!this.handbooks && !this.handbooksLoading) {
         void this.loadHandbooks(this.selectedScope);
       }
+    } else if (tab === 'import') {
+      if (!this.ops) void this.loadOps();
+      if (!this.importReport && !this.importLoading) {
+        void this.loadExternalSessions();
+      }
     } else if (tab === 'config') {
       if (!this.configRes && !this.configLoading) {
         void this.loadConfig(true);
@@ -483,7 +630,7 @@ class AgyMemoryApp {
     }
 
     if (this.activeTab === 'handbooks') {
-      this.handbooksTab.mount(this.tabContentEl, {
+      this.getHandbooksTab().mount(this.tabContentEl, {
         data: this.handbooks,
         loading: this.handbooksLoading,
         error: this.handbooksError,
@@ -491,7 +638,22 @@ class AgyMemoryApp {
       return;
     }
 
-    this.configTab.mount(this.tabContentEl, {
+    if (this.activeTab === 'import') {
+      this.getImportTab().mount(this.tabContentEl, {
+        report: this.importReport,
+        ops: this.ops,
+        loading: this.importLoading,
+        error: this.importError,
+        triggeringImport: this.triggeringImport,
+        awaitingLeaseStart: this.awaitingLeaseStart,
+        releasingLease: this.releasingLease,
+        filter: this.importFilter,
+        selectedIds: this.selectedExternalIds,
+      });
+      return;
+    }
+
+    this.getConfigTab().mount(this.tabContentEl, {
       data: this.configRes,
       loading: this.configLoading,
       saving: this.configSaving,
@@ -525,6 +687,8 @@ class AgyMemoryApp {
         await Promise.all([this.loadOverview(), this.loadOps(), this.loadMemories()]);
       } else if (this.activeTab === 'handbooks') {
         await this.loadHandbooks(this.selectedScope);
+      } else if (this.activeTab === 'import') {
+        await Promise.all([this.loadOps(), this.loadExternalSessions()]);
       } else {
         await this.loadConfig(true);
       }
@@ -553,6 +717,9 @@ class AgyMemoryApp {
     const tasks: Promise<void>[] = [this.loadOverview(), this.loadMemories()];
     if (this.activeTab === 'handbooks' || this.handbooks) {
       tasks.push(this.loadHandbooks(this.selectedScope));
+    }
+    if (this.activeTab === 'import' || this.importReport) {
+      tasks.push(this.loadExternalSessions());
     }
     await Promise.all(tasks);
     const lr = ops.last_run;
@@ -601,7 +768,7 @@ class AgyMemoryApp {
         this.stopOpsPolling();
       }
 
-      if (this.activeTab === 'overview') this.renderActiveTab();
+      if (this.activeTab === 'overview' || this.activeTab === 'import') this.renderActiveTab();
     } catch {
       if (this.awaitingLeaseStart || this.trackedLeaseRunId !== null) {
         this.scheduleOpsPoll(3000);
@@ -646,7 +813,83 @@ class AgyMemoryApp {
       this.toast.show(`释放租约失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5000);
     } finally {
       this.releasingLease = false;
-      if (this.activeTab === 'overview') this.renderActiveTab();
+      if (this.activeTab === 'overview' || this.activeTab === 'import') this.renderActiveTab();
+    }
+  }
+
+  private async loadExternalSessions(): Promise<void> {
+    const reqSeq = ++this.importRequestSeq;
+    this.importLoading = true;
+    this.importError = null;
+    if (this.activeTab === 'import') this.renderActiveTab();
+
+    try {
+      const report = await this.bridge.scanExternalSessions({
+        sources: this.importFilter.source ? [this.importFilter.source] : undefined,
+        days: this.importFilter.days,
+        target_repo: this.importFilter.target_repo || undefined,
+        status_filter: this.importFilter.status_filter,
+        query: this.importFilter.query,
+        include_archived: this.importFilter.include_archived || undefined,
+        limit: this.importFilter.limit,
+        offset: this.importFilter.offset,
+      });
+      if (reqSeq !== this.importRequestSeq) return;
+      this.importReport = report;
+      this.importLoading = false;
+      if (this.activeTab === 'import') this.renderActiveTab();
+    } catch (err) {
+      if (reqSeq !== this.importRequestSeq) return;
+      this.importLoading = false;
+      this.importError = err instanceof Error ? err.message : String(err);
+      if (this.activeTab === 'import') this.renderActiveTab();
+    }
+  }
+
+  private async openExternalSessionDrawer(item: ExternalSessionItem): Promise<void> {
+    this.drawer.setLoading(item.title || item.conversation_id);
+    try {
+      const preview = await this.bridge.previewExternalSession(
+        item.source_kind,
+        item.source_path,
+        16,
+      );
+      this.drawer.openExternalSession(preview);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.drawer.setError(item.title || item.conversation_id, msg);
+    }
+  }
+
+  private async triggerExternalImport(params: TriggerExternalImportParams): Promise<void> {
+    this.triggeringImport = true;
+    if (this.activeTab === 'import') this.renderActiveTab();
+    try {
+      const res = await this.bridge.triggerExternalImport(params);
+      this.toast.show(res.message, res.started ? 'success' : 'warning', 4500);
+      if (res.started) {
+        if (params.session_ids && params.session_ids.length > 0) {
+          for (const id of params.session_ids) {
+            this.selectedExternalIds.delete(id);
+          }
+          const ds = this.drawer.getState();
+          if (ds.kind === 'external_session') {
+            this.drawer.close();
+          }
+        }
+        this.awaitingLeaseStart = true;
+        this.awaitingLeaseStartedAt = Date.now();
+        this.lastRunIdBeforeTrigger = this.ops?.last_run?.run_id ?? null;
+        this.trackedLeaseRunId = null;
+        this.scheduleOpsPoll(1200);
+      } else {
+        await this.loadOps();
+      }
+    } catch (err) {
+      this.toast.show(err instanceof Error ? err.message : String(err), 'error', 5000);
+    } finally {
+      this.triggeringImport = false;
+      if (this.activeTab === 'import') this.renderActiveTab();
     }
   }
 
@@ -655,20 +898,18 @@ class AgyMemoryApp {
       title: '彻底遗忘记忆',
       icon: ICONS.warning,
       bodyHtml: `
-        <p style="margin:0;">确定彻底遗忘 <span class="mono">#${detail.id}</span>（${escapeHtml(
-          detail.title,
-        )}）吗？</p>
-        <p style="margin:0;" class="muted">将跨存储清除 <span class="mono">engram.db</span>、<span class="mono">state.db</span> 及关联 <span class="mono">rollout_summaries/</span> 文件，<strong>无法恢复</strong>。</p>
+        <p>确定彻底遗忘 <span class="mono">#${detail.id}</span>（${escapeHtml(detail.title)}）？</p>
+        <p class="muted">将跨存储清除 <span class="mono">engram.db</span>、<span class="mono">state.db</span> 及关联 <span class="mono">rollout_summaries/</span> 文件，<strong>无法恢复</strong>。</p>
       `,
       actions: [
         { id: 'cancel', label: '取消' },
-        { id: 'forget', label: '确认彻底遗忘', variant: 'danger' },
+        { id: 'forget', label: '彻底遗忘', variant: 'danger' },
       ],
       onAction: async (choice) => {
         if (choice !== 'forget') return;
         try {
           const res = await this.bridge.mutateMemory({ action: 'forget', ids: [detail.id] });
-          this.toast.show(res.message || '已执行彻底遗忘', res.ok ? 'success' : 'warning', 4500);
+          this.toast.show(res.message || '已彻底遗忘', res.ok ? 'success' : 'warning', 4500);
           if (res.ok) this.drawer.close();
           await Promise.all([this.loadOverview(), this.loadMemories(), this.loadOps()]);
         } catch (err) {
@@ -741,20 +982,20 @@ class AgyMemoryApp {
   }): string {
     if (opts.isGlobal) {
       return `
-        <p style="margin:0;">确定重置全局作用域 <span class="mono">global</span> 的全部记忆吗？</p>
-        <ul class="md-list" style="margin:0;">
+        <p>确定重置全局作用域 <span class="mono">global</span> 的全部记忆吗？</p>
+        <ul class="md-list">
           <li>清空 <span class="mono">global/memory_summary.md</span> 与 <span class="mono">global/rollout_summaries/</span></li>
           <li>清除全局 <span class="mono">stage1_outputs</span>、<span class="mono">consolidation_runs</span> Engram 水位与冷却，以及对应 Engram 全局记忆</li>
           <li>重置跨项目全局信号提取水位，下次整理将重新提取跨项目信号</li>
         </ul>
-        <p style="margin:0;" class="muted"><strong>不影响项目私有记忆与 Ad-hoc 笔记，操作不可恢复。</strong></p>
+        <p class="muted"><strong>不影响项目私有记忆与 Ad-hoc 笔记，操作不可恢复。</strong></p>
       `;
     }
 
     const headerHtml =
       opts.multipleMatches && opts.multipleMatches.length > 1
         ? `
-          <p style="margin:0;">检测到多个仓库作用域对应项目 <strong>${escapeHtml(
+          <p>检测到多个仓库作用域对应项目 <strong>${escapeHtml(
             opts.engramProject || '',
           )}</strong>，请选择要清除的精确作用域（<span class="mono">repo_id</span>）：</p>
           <div class="field-stack">
@@ -772,28 +1013,28 @@ class AgyMemoryApp {
           </div>
         `
         : opts.engramOnly
-          ? `<p style="margin:0;">确定清除项目 <strong>${escapeHtml(
+          ? `<p>确定清除项目 <strong>${escapeHtml(
               opts.engramProject || opts.targetRepoId || '',
             )}</strong>（目标作用域 <span class="mono">${escapeHtml(
               opts.targetRepoId || '',
             )}</span>；当前尚无本地手册目录，将清理对应状态与 Engram 项目记忆）吗？</p>`
           : opts.engramProject && opts.targetRepoId && opts.engramProject !== opts.targetRepoId
-            ? `<p style="margin:0;">确定清除项目 <strong>${escapeHtml(
+            ? `<p>确定清除项目 <strong>${escapeHtml(
                 opts.engramProject,
               )}</strong>（作用域 <span class="mono">${escapeHtml(opts.targetRepoId)}</span>）的全部记忆吗？</p>`
-            : `<p style="margin:0;">确定清除作用域 <span class="mono">${escapeHtml(
+            : `<p>确定清除作用域 <span class="mono">${escapeHtml(
                 opts.targetRepoId || '',
               )}</span> 的全部项目记忆吗？</p>`;
 
     return `
       ${headerHtml}
-      <ul class="md-list" style="margin:0;">
+      <ul class="md-list">
         <li>该项目 <span class="mono">memory_summary.md</span> 与 <span class="mono">rollout_summaries/</span></li>
         <li>该项目 <span class="mono">stage1_outputs</span> 与会话水位（<span class="mono">sessions</span>）</li>
         <li>对应的 <span class="mono">consolidation_runs</span> Engram 水位与自动整理冷却</li>
         <li>对应的 Engram 项目记忆</li>
       </ul>
-      <p style="margin:0;" class="muted"><strong>不影响 <span class="mono">global</span> 全局记忆与 Ad-hoc 笔记，操作不可恢复。</strong></p>
+      <p class="muted"><strong>不影响 <span class="mono">global</span> 全局记忆与 Ad-hoc 笔记，操作不可恢复。</strong></p>
     `;
   }
 
@@ -1079,18 +1320,18 @@ class AgyMemoryApp {
       .slice(0, 5)
       .map((it) => `<li><span class="mono">#${it.id}</span> ${escapeHtml(it.title)}</li>`)
       .join('');
-    const more = items.length > 5 ? `<li>… 其余 ${items.length - 5} 条</li>` : '';
+    const more = items.length > 5 ? `<li>其余 ${items.length - 5} 条</li>` : '';
 
     this.modal.open({
       title: '永久清空记忆',
       icon: ICONS.warning,
       bodyHtml: `
-        <p style="margin:0;">确定要永久删除以下 <strong>${items.length}</strong> 条记忆吗？此操作将直接从 <span class="mono">engram.db</span> 移除记录与全文索引，<strong>无法恢复</strong>。</p>
-        <ul class="md-list" style="margin:0;">${previewList}${more}</ul>
+        <p>确定永久清空以下 <strong>${items.length}</strong> 条记忆？此操作会直接从 <span class="mono">engram.db</span> 移除记录与全文索引，<strong>无法恢复</strong>。</p>
+        <ul class="md-list">${previewList}${more}</ul>
       `,
       actions: [
         { id: 'cancel', label: '取消' },
-        { id: 'confirm', label: '确认永久清空', variant: 'danger' },
+        { id: 'confirm', label: '永久清空', variant: 'danger' },
       ],
       onAction: async (actionId) => {
         if (actionId === 'confirm') {
@@ -1163,11 +1404,11 @@ class AgyMemoryApp {
       title: '已置顶记忆保护',
       icon: ICONS.warning,
       bodyHtml: `
-        <p style="margin:0;">${escapeHtml(
+        <p>${escapeHtml(
           serverMsg || `选中的条目中包含 ${blockedIds.length} 条已置顶记忆，受防误删保护已拦截。`,
         )}</p>
-        <ul class="md-list" style="margin:0;">${blockedList}${extra}</ul>
-        <p style="margin:0;" class="muted">你可以先仅取消这些条目的置顶状态，或直接强制${
+        <ul class="md-list">${blockedList}${extra}</ul>
+        <p class="muted">你可以先仅取消这些条目的置顶状态，或直接强制${
           isHard ? '永久清空' : '移入回收站'
         }。</p>
       `,
@@ -1256,13 +1497,13 @@ class AgyMemoryApp {
       title: '删除会话归档摘要',
       icon: ICONS.warning,
       bodyHtml: `
-        <p style="margin:0;">确定删除归档文件 <span class="mono">${escapeHtml(item.rel_path)}</span> 吗？</p>
-        <p style="margin:0;" class="muted">删除后将同步移除 <span class="mono">stage1_outputs</span> 记录，并在下次记忆整理时通过差异检查自动清理 <span class="mono">memory_summary.md</span> 中的关联引用。</p>
+        <p>确定删除归档文件 <span class="mono">${escapeHtml(item.rel_path)}</span> 吗？</p>
+        <p class="muted">删除后将同步移除 <span class="mono">stage1_outputs</span> 记录，并在下次记忆整理时通过差异检查自动清理 <span class="mono">memory_summary.md</span> 中的关联引用。</p>
         <label class="checkbox-row">
           <input type="checkbox" data-del-paired ${hasPaired ? 'checked' : ''} />
           <div>
             <div><strong>同时软删 Engram 中配对的摘要</strong></div>
-            <div class="muted" style="font-size:11.5px;">${
+            <div class="checkbox-hint">${
               hasPaired
                 ? `配对 topic_key：<span class="mono">${escapeHtml(item.paired_engram_topic!)}</span>`
                 : '当前文件未检测到显式配对 topic_key，勾选后仍会按规则尝试匹配软删。'
@@ -1313,7 +1554,7 @@ class AgyMemoryApp {
       const res = await this.bridge.getConfig();
       this.configRes = res;
       if (resetDraft) {
-        this.configTab.resetFromServer(res);
+        this.getConfigTab().resetFromServer(res);
       }
       this.configLoading = false;
       if (this.activeTab === 'config') this.renderActiveTab();
@@ -1331,7 +1572,7 @@ class AgyMemoryApp {
     try {
       const res = await this.bridge.saveConfig(cfg);
       this.configRes = res;
-      this.configTab.resetFromServer(res);
+      this.getConfigTab().resetFromServer(res);
       this.configSaving = false;
       if (this.activeTab === 'config') this.renderActiveTab();
       this.toast.show(
@@ -1341,6 +1582,9 @@ class AgyMemoryApp {
       );
       void this.loadOverview();
       void this.loadOps();
+      if (this.importReport) {
+        void this.loadExternalSessions();
+      }
     } catch (err) {
       this.configSaving = false;
       if (this.activeTab === 'config') this.renderActiveTab();

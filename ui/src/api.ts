@@ -1,6 +1,9 @@
 import type {
   ConfigData,
   ConfigResponse,
+  ExternalScanReport,
+  ExternalSessionPreview,
+  ExternalSourceKind,
   GatewayProbeResult,
   HandbooksResponse,
   ListMemoriesParams,
@@ -15,7 +18,9 @@ import type {
   OverviewData,
   RestartServerResult,
   RolloutDetail,
+  ScanExternalSessionsParams,
   TriggerConsolidateResult,
+  TriggerExternalImportParams,
   UpdateApplyResult,
   UpdateChannel,
   UpdateCheckResult,
@@ -23,8 +28,8 @@ import type {
 
 const PROTOCOL_VERSION = '2026-01-26';
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
-const FALLBACK_NO_INPUT_MS = 120;
-const FALLBACK_AFTER_INPUT_MS = 350;
+const FALLBACK_NO_INPUT_MS = 220;
+const FALLBACK_AFTER_INPUT_MS = 450;
 
 type CallToolResultLike = {
   content?: Array<{ type?: string; text?: string }>;
@@ -107,9 +112,24 @@ function isListMemoriesResponse(val: unknown): val is ListMemoriesResponse {
   );
 }
 
+function isOpsStatus(val: unknown): val is OpsStatus {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    'backlog_global' in val &&
+    'phase1_backend' in val &&
+    Array.isArray((val as { failed_sessions?: unknown }).failed_sessions)
+  );
+}
+
 export interface BridgeHandlers {
   onToolInput?: () => void;
-  onInitialOverview: (overview: OverviewData, initialMemories?: ListMemoriesResponse, fromLateToolResult?: boolean) => void;
+  onInitialOverview: (
+    overview: OverviewData,
+    initialMemories?: ListMemoriesResponse,
+    initialOps?: OpsStatus,
+    fromLateToolResult?: boolean,
+  ) => void;
   onFallbackLoad: () => void;
   onConnectError?: (err: Error) => void;
 }
@@ -192,13 +212,14 @@ export class MemoryApiBridge {
       const initialMemories = isListMemoriesResponse(payload.initial_memories)
         ? payload.initial_memories
         : undefined;
-      handlers.onInitialOverview(payload.overview, initialMemories, this.fallbackTriggered);
+      const initialOps = isOpsStatus(payload.ops) ? payload.ops : undefined;
+      handlers.onInitialOverview(payload.overview, initialMemories, initialOps, this.fallbackTriggered);
       return true;
     }
     if (isOverviewData(payload)) {
       this.initialResultReceived = true;
       this.clearFallbackTimer();
-      handlers.onInitialOverview(payload, undefined, this.fallbackTriggered);
+      handlers.onInitialOverview(payload, undefined, undefined, this.fallbackTriggered);
       return true;
     }
     return false;
@@ -300,7 +321,7 @@ export class MemoryApiBridge {
     try {
       const initResult = (await this.sendRequest('ui/initialize', {
         appCapabilities: {},
-        appInfo: { name: 'agy-memory', version: '0.1.3' },
+        appInfo: { name: 'agy-memory', version: '0.2.0' },
         protocolVersion: PROTOCOL_VERSION,
       })) as { hostContext?: HostContextLike } | undefined;
 
@@ -425,5 +446,44 @@ export class MemoryApiBridge {
 
   restartServer(): Promise<RestartServerResult> {
     return this.call<RestartServerResult>('ui_restart_server', {});
+  }
+
+  scanExternalSessions(params: ScanExternalSessionsParams = {}): Promise<ExternalScanReport> {
+    const args: Record<string, unknown> = {};
+    if (params.sources && params.sources.length > 0) args.sources = params.sources;
+    if (params.days !== undefined) args.days = params.days;
+    if (params.target_repo) args.target_repo = params.target_repo;
+    if (params.status_filter) args.status_filter = params.status_filter;
+    if (params.query && params.query.trim() !== '') args.query = params.query.trim();
+    if (params.include_archived !== undefined) args.include_archived = params.include_archived;
+    if (params.include_subagents !== undefined) args.include_subagents = params.include_subagents;
+    if (params.limit !== undefined) args.limit = params.limit;
+    if (params.offset !== undefined) args.offset = params.offset;
+    return this.call<ExternalScanReport>('ui_scan_external_sessions', args);
+  }
+
+  previewExternalSession(
+    sourceKind: ExternalSourceKind,
+    sourcePath: string,
+    maxTurns = 16,
+  ): Promise<ExternalSessionPreview> {
+    return this.call<ExternalSessionPreview>('ui_preview_external_session', {
+      source_kind: sourceKind,
+      source_path: sourcePath,
+      max_turns: maxTurns,
+    });
+  }
+
+  triggerExternalImport(params: TriggerExternalImportParams): Promise<TriggerConsolidateResult> {
+    const args: Record<string, unknown> = {};
+    if (params.sources && params.sources.length > 0) args.sources = params.sources;
+    if (params.session_ids && params.session_ids.length > 0) args.session_ids = params.session_ids;
+    if (params.target_repo) args.target_repo = params.target_repo;
+    if (params.days !== undefined) args.days = params.days;
+    if (params.limit !== undefined) args.limit = params.limit;
+    if (params.all_repos !== undefined) args.all_repos = params.all_repos;
+    if (params.include_archived !== undefined) args.include_archived = params.include_archived;
+    if (params.min_idle_minutes !== undefined) args.min_idle_minutes = params.min_idle_minutes;
+    return this.call<TriggerConsolidateResult>('ui_trigger_external_import', args);
   }
 }

@@ -72,6 +72,12 @@ pub const ENV_UPDATE_CHANNEL: &str = "AGY_MEMORY_UPDATE_CHANNEL";
 pub const ENV_UPDATE_REPO: &str = "AGY_MEMORY_UPDATE_REPO";
 /// Env var overriding Phase 1 max rendered transcript UTF-8 bytes per session.
 pub const ENV_PHASE1_MAX_CHARS: &str = "AGY_MEMORY_PHASE1_MAX_CHARS";
+/// Env vars enabling/disabling ongoing consolidation for external session sources.
+pub const ENV_EXTERNAL_CLAUDE_ENABLED: &str = "AGY_MEMORY_EXTERNAL_CLAUDE_ENABLED";
+pub const ENV_EXTERNAL_DSH_ENABLED: &str = "AGY_MEMORY_EXTERNAL_DSH_ENABLED";
+pub const ENV_EXTERNAL_CODEX_ENABLED: &str = "AGY_MEMORY_EXTERNAL_CODEX_ENABLED";
+pub const ENV_EXTERNAL_CODEX_INCLUDE_ARCHIVED: &str = "AGY_MEMORY_EXTERNAL_CODEX_INCLUDE_ARCHIVED";
+pub const MAX_EXTERNAL_ROOTS_PER_SOURCE: usize = 16;
 
 pub const CONFIG_FILENAME: &str = "config.json";
 pub const CONFIG_TMP_FILENAME: &str = "config.json.tmp";
@@ -395,6 +401,64 @@ impl Default for ManualConsolidateData {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ExternalSourceToggle {
+    /// When `true`, ongoing `consolidate` / `SessionStart` backlog includes this source.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional custom root directories overriding the default discovery path(s).
+    #[serde(default)]
+    pub roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CodexExternalSourceToggle {
+    /// When `true`, ongoing `consolidate` / `SessionStart` backlog includes Codex sessions.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional custom root directories overriding `~/.codex/sessions`.
+    #[serde(default)]
+    pub roots: Vec<String>,
+    /// Also include `~/.codex/archived_sessions/` when scanning Codex sessions.
+    #[serde(default)]
+    pub include_archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ExternalSourcesConfigData {
+    #[serde(default)]
+    pub claude_code: ExternalSourceToggle,
+    #[serde(default)]
+    pub dsh: ExternalSourceToggle,
+    #[serde(default)]
+    pub codex: CodexExternalSourceToggle,
+}
+
+impl ExternalSourcesConfigData {
+    pub fn is_enabled(&self, kind: crate::external_sessions::ExternalSourceKind) -> bool {
+        match kind {
+            crate::external_sessions::ExternalSourceKind::ClaudeCode => self.claude_code.enabled,
+            crate::external_sessions::ExternalSourceKind::Dsh => self.dsh.enabled,
+            crate::external_sessions::ExternalSourceKind::Codex => self.codex.enabled,
+        }
+    }
+
+    pub fn enabled_sources(&self) -> Vec<crate::external_sessions::ExternalSourceKind> {
+        crate::external_sessions::ExternalSourceKind::ALL
+            .into_iter()
+            .filter(|&k| self.is_enabled(k))
+            .collect()
+    }
+
+    pub fn roots_for(&self, kind: crate::external_sessions::ExternalSourceKind) -> &[String] {
+        match kind {
+            crate::external_sessions::ExternalSourceKind::ClaudeCode => &self.claude_code.roots,
+            crate::external_sessions::ExternalSourceKind::Dsh => &self.dsh.roots,
+            crate::external_sessions::ExternalSourceKind::Codex => &self.codex.roots,
+        }
+    }
+}
+
 /// User-facing config structure shared between `~/.agy-memory/config.json` and the UI contract.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ConfigData {
@@ -408,6 +472,8 @@ pub struct ConfigData {
     pub phase2: Phase2ConfigData,
     #[serde(default)]
     pub update: UpdateConfigData,
+    #[serde(default)]
+    pub external_sources: ExternalSourcesConfigData,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +490,8 @@ pub struct PersistedConfigFile {
     pub phase2: Phase2ConfigData,
     #[serde(default)]
     pub update: UpdateConfigData,
+    #[serde(default)]
+    pub external_sources: ExternalSourcesConfigData,
 }
 
 impl From<&ConfigData> for PersistedConfigFile {
@@ -435,6 +503,7 @@ impl From<&ConfigData> for PersistedConfigFile {
             phase1: data.phase1.clone(),
             phase2: data.phase2.clone(),
             update: data.update.clone(),
+            external_sources: data.external_sources.clone(),
         }
     }
 }
@@ -447,6 +516,7 @@ impl From<PersistedConfigFile> for ConfigData {
             phase1: file.phase1,
             phase2: file.phase2,
             update: file.update,
+            external_sources: file.external_sources,
         }
     }
 }
@@ -627,7 +697,38 @@ fn sanitize_loaded_config(mut data: ConfigData) -> ConfigData {
     if data.update.check_interval_hours < 1 {
         data.update.check_interval_hours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS;
     }
+    let clean_roots = |roots: Vec<String>| -> Vec<String> {
+        roots
+            .into_iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty() && r.len() <= 1024 && !r.chars().any(char::is_control))
+            .take(MAX_EXTERNAL_ROOTS_PER_SOURCE)
+            .collect()
+    };
+    data.external_sources.claude_code.roots = clean_roots(data.external_sources.claude_code.roots);
+    data.external_sources.dsh.roots = clean_roots(data.external_sources.dsh.roots);
+    data.external_sources.codex.roots = clean_roots(data.external_sources.codex.roots);
     data
+}
+
+fn validate_external_roots(label: &str, roots: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in roots {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+            bail!("{label} contains an invalid path (must be <= 1024 chars without control characters)");
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.len() > MAX_EXTERNAL_ROOTS_PER_SOURCE {
+        bail!("{label} accepts at most {MAX_EXTERNAL_ROOTS_PER_SOURCE} paths");
+    }
+    Ok(out)
 }
 
 /// Strictly validate user-supplied config before writing `config.json`.
@@ -718,6 +819,18 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
     if data.update.check_interval_hours < 1 {
         bail!("update.check_interval_hours must be >= 1");
     }
+    let claude_roots = validate_external_roots(
+        "external_sources.claude_code.roots",
+        &data.external_sources.claude_code.roots,
+    )?;
+    let dsh_roots = validate_external_roots(
+        "external_sources.dsh.roots",
+        &data.external_sources.dsh.roots,
+    )?;
+    let codex_roots = validate_external_roots(
+        "external_sources.codex.roots",
+        &data.external_sources.codex.roots,
+    )?;
     Ok(ConfigData {
         auto_consolidate: AutoConsolidateData {
             enabled: data.auto_consolidate.enabled,
@@ -756,6 +869,21 @@ pub fn validate_config_data(data: &ConfigData) -> Result<ConfigData> {
             auto_enabled: data.update.auto_enabled,
             channel: channel.to_string(),
             check_interval_hours: data.update.check_interval_hours,
+        },
+        external_sources: ExternalSourcesConfigData {
+            claude_code: ExternalSourceToggle {
+                enabled: data.external_sources.claude_code.enabled,
+                roots: claude_roots,
+            },
+            dsh: ExternalSourceToggle {
+                enabled: data.external_sources.dsh.enabled,
+                roots: dsh_roots,
+            },
+            codex: CodexExternalSourceToggle {
+                enabled: data.external_sources.codex.enabled,
+                roots: codex_roots,
+                include_archived: data.external_sources.codex.include_archived,
+            },
         },
     })
 }
@@ -1006,6 +1134,45 @@ where
             EnvOverride { env_var: ENV_UPDATE_CHANNEL.to_string(), value: chan.to_string() },
         );
     }
+    if let Some(raw) = env_get(ENV_EXTERNAL_CLAUDE_ENABLED)
+        && let Some(val) = parse_bool_flag(&raw)
+    {
+        effective.external_sources.claude_code.enabled = val;
+        env_overrides.insert(
+            "external_sources.claude_code.enabled".to_string(),
+            EnvOverride { env_var: ENV_EXTERNAL_CLAUDE_ENABLED.to_string(), value: val.to_string() },
+        );
+    }
+    if let Some(raw) = env_get(ENV_EXTERNAL_DSH_ENABLED)
+        && let Some(val) = parse_bool_flag(&raw)
+    {
+        effective.external_sources.dsh.enabled = val;
+        env_overrides.insert(
+            "external_sources.dsh.enabled".to_string(),
+            EnvOverride { env_var: ENV_EXTERNAL_DSH_ENABLED.to_string(), value: val.to_string() },
+        );
+    }
+    if let Some(raw) = env_get(ENV_EXTERNAL_CODEX_ENABLED)
+        && let Some(val) = parse_bool_flag(&raw)
+    {
+        effective.external_sources.codex.enabled = val;
+        env_overrides.insert(
+            "external_sources.codex.enabled".to_string(),
+            EnvOverride { env_var: ENV_EXTERNAL_CODEX_ENABLED.to_string(), value: val.to_string() },
+        );
+    }
+    if let Some(raw) = env_get(ENV_EXTERNAL_CODEX_INCLUDE_ARCHIVED)
+        && let Some(val) = parse_bool_flag(&raw)
+    {
+        effective.external_sources.codex.include_archived = val;
+        env_overrides.insert(
+            "external_sources.codex.include_archived".to_string(),
+            EnvOverride {
+                env_var: ENV_EXTERNAL_CODEX_INCLUDE_ARCHIVED.to_string(),
+                value: val.to_string(),
+            },
+        );
+    }
 
     ConfigState {
         config: file_cfg,
@@ -1073,6 +1240,11 @@ pub struct Ctx {
     pub phase2: Phase2ConfigData,
     /// Auto-update preferences.
     pub auto_update: UpdateConfigData,
+    /// Ongoing external session source toggles and root overrides.
+    pub external_sources: ExternalSourcesConfigData,
+    /// Whether external-source env vars (`CLAUDE_CONFIG_DIR`/`DSH_HOME`/`CODEX_HOME`) should be read.
+    /// `true` in live runtime (`from_env`), `false` in isolated tests (`for_home`).
+    pub use_external_env: bool,
     /// GitHub repo slug (`owner/repo`) for self-updates.
     pub update_repo: String,
     /// Max rendered transcript UTF-8 bytes per Phase 1 session (native mode default, or env override).
@@ -1093,6 +1265,7 @@ impl Ctx {
         let mut ctx = Ctx::for_home(&home);
         // Enable live wall-clock progression in real CLI/server runtime (tests using `for_home` keep deterministic `now`).
         ctx.live_clock_started = Some(std::time::Instant::now());
+        ctx.use_external_env = true;
         // Enable auto-update by default in real runtime; `for_home` defaults to off so unit tests stay offline.
         ctx.auto_update.auto_enabled = DEFAULT_AUTO_UPDATE_ENABLED;
         if let Some(root) = non_empty_env(ENV_MEMORY_HOME) {
@@ -1150,6 +1323,8 @@ impl Ctx {
                 auto_enabled: false,
                 ..UpdateConfigData::default()
             },
+            external_sources: ExternalSourcesConfigData::default(),
+            use_external_env: false,
             update_repo: DEFAULT_UPDATE_REPO.to_string(),
             phase1_max_chars: DEFAULT_PHASE1_MAX_CHARS,
             phase1_max_chars_explicit: false,
@@ -1195,6 +1370,28 @@ impl Ctx {
         self.phase1_model = state.effective.phase1.native_model.clone();
         self.phase2 = state.effective.phase2.clone();
         self.auto_update = state.effective.update.clone();
+        self.external_sources = state.effective.external_sources.clone();
+    }
+
+    /// Resolve effective filesystem roots for an external session source.
+    pub fn external_source_roots(
+        &self,
+        kind: crate::external_sessions::ExternalSourceKind,
+        include_archived_override: Option<bool>,
+    ) -> Vec<PathBuf> {
+        let include_archived = match kind {
+            crate::external_sessions::ExternalSourceKind::Codex => {
+                include_archived_override.unwrap_or(self.external_sources.codex.include_archived)
+            }
+            _ => false,
+        };
+        crate::external_sessions::resolve_source_roots(
+            kind,
+            &self.home,
+            self.external_sources.roots_for(kind),
+            include_archived,
+            self.use_external_env,
+        )
     }
 
     /// Minimum session idle duration in seconds before extraction eligibility (default `600.0`).
@@ -1399,6 +1596,7 @@ mod tests {
                 channel: "beta".into(),
                 check_interval_hours: 12,
             },
+            external_sources: ExternalSourcesConfigData::default(),
         };
         save_config_data(&mem_root, &custom).unwrap();
         assert!(cfg_path.is_file());

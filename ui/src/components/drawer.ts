@@ -1,4 +1,4 @@
-import type { MemoryDetail, RolloutDetail } from '../types';
+import type { ExternalSessionPreview, MemoryDetail, RolloutDetail } from '../types';
 import {
   escapeHtml,
   formatBytes,
@@ -16,7 +16,8 @@ export type DrawerState =
   | { kind: 'loading'; title: string }
   | { kind: 'error'; title: string; message: string }
   | { kind: 'memory'; detail: MemoryDetail; rawMode: boolean }
-  | { kind: 'rollout'; detail: RolloutDetail; rawMode: boolean };
+  | { kind: 'rollout'; detail: RolloutDetail; rawMode: boolean }
+  | { kind: 'external_session'; detail: ExternalSessionPreview };
 
 export interface DrawerCallbacks {
   onTogglePin: (detail: MemoryDetail) => void;
@@ -26,6 +27,7 @@ export interface DrawerCallbacks {
   onForgetMemory: (detail: MemoryDetail) => void;
   onOpenPairedRollout: (relPath: string) => void;
   onDeleteRollout: (detail: RolloutDetail) => void;
+  onImportExternalSession?: (detail: ExternalSessionPreview) => void;
 }
 
 export class DrawerView {
@@ -73,6 +75,11 @@ export class DrawerView {
     this.render();
   }
 
+  openExternalSession(detail: ExternalSessionPreview): void {
+    this.state = { kind: 'external_session', detail };
+    this.render();
+  }
+
   close(): void {
     this.state = { kind: 'closed' };
     this.render();
@@ -111,21 +118,21 @@ export class DrawerView {
       const rawMode = this.state.rawMode;
 
       const badges = [
-        `<span class="badge badge-neutral">${escapeHtml(d.project || 'global')}</span>`,
-        `<span class="badge ${typeToneClass(d.mem_type)}">${escapeHtml(typeLabel(d.mem_type))}</span>`,
-        d.scope ? `<span class="badge badge-neutral">${escapeHtml(d.scope)}</span>` : '',
-        d.is_important ? `<span class="badge badge-info">重要</span>` : '',
-        d.pinned ? `<span class="badge badge-warning">已置顶</span>` : '',
-        isDeleted ? `<span class="badge badge-danger">回收站</span>` : '',
+        `<span class="tag tag-neutral">${escapeHtml(d.project || 'global')}</span>`,
+        `<span class="tag ${typeToneClass(d.mem_type)}">${escapeHtml(typeLabel(d.mem_type))}</span>`,
+        d.scope ? `<span class="tag tag-neutral">${escapeHtml(d.scope)}</span>` : '',
+        d.is_important ? `<span class="tag tag-accent">重要</span>` : '',
+        d.pinned ? `<span class="tag tag-brass">已置顶</span>` : '',
+        isDeleted ? `<span class="tag tag-crimson">回收站</span>` : '',
       ]
         .filter(Boolean)
         .join('');
 
       const bodyHtml = `
-        <div class="cell-badges">${badges}</div>
+        <div class="cell-tags">${badges}</div>
         <div class="meta-grid">
           <div class="meta-item">
-            <span class="meta-key">记忆 ID</span>
+            <span class="meta-key">记忆编号</span>
             <span class="meta-val mono">#${d.id}</span>
           </div>
           <div class="meta-item">
@@ -141,18 +148,18 @@ export class DrawerView {
             <span class="meta-val" title="${escapeHtml(d.updated_at)}">${escapeHtml(formatLocalTime(d.updated_at, true))}</span>
           </div>
           <div class="meta-item">
-            <span class="meta-key">单条精确召回</span>
-            <span class="meta-val">${formatNumber(d.usage_count)} 次 · ${escapeHtml(
+            <span class="meta-key">精确召回</span>
+            <span class="meta-val">${formatNumber(d.usage_count)} 次（${escapeHtml(
               d.last_usage ? formatRelativeTime(d.last_usage) : '从未召回',
-            )}</span>
+            )}）</span>
           </div>
           <div class="meta-item">
-            <span class="meta-key">修订 / 去重</span>
-            <span class="meta-val">第 ${formatNumber(d.revision_count)} 版 · 去重 ${formatNumber(d.duplicate_count)} 次</span>
+            <span class="meta-key">修订与去重</span>
+            <span class="meta-val">第 ${formatNumber(d.revision_count)} 版，去重 ${formatNumber(d.duplicate_count)} 次</span>
           </div>
           ${
             d.deleted_at
-              ? `<div class="meta-item" style="grid-column: 1 / -1">
+              ? `<div class="meta-item meta-item-full">
                   <span class="meta-key">软删除时间</span>
                   <span class="meta-val" title="${escapeHtml(d.deleted_at)}">${escapeHtml(
                     formatLocalTime(d.deleted_at, true),
@@ -162,24 +169,24 @@ export class DrawerView {
           }
           ${
             d.paired_rollout_rel_path
-              ? `<div class="meta-item" style="grid-column: 1 / -1">
-                  <span class="meta-key">关联会话归档 (rollout_summary)</span>
-                  <div class="form-inline" style="margin-top: 2px;">
-                    <span class="mono" style="word-break: break-all;">${escapeHtml(d.paired_rollout_rel_path)}</span>
-                    <button class="btn btn-sm" type="button" data-open-paired-rollout>${ICONS.file}预览原文</button>
+              ? `<div class="meta-item meta-item-full">
+                  <span class="meta-key">关联会话归档</span>
+                  <div class="form-inline">
+                    <span class="mono meta-val-wrap">${escapeHtml(d.paired_rollout_rel_path)}</span>
+                    <button class="btn btn-sm" type="button" data-open-paired-rollout>${ICONS.file}查看归档</button>
                   </div>
                 </div>`
               : ''
           }
         </div>
-        <div class="doc-card-tools" style="justify-content: space-between;">
-          <span class="muted" style="font-size: 12px;">记忆正文</span>
-          <div class="segmented">
-            <button type="button" class="segmented-btn ${!rawMode ? 'active' : ''}" data-drawer-mode="render">渲染</button>
+        <div class="drawer-section-head">
+          <span class="muted">记忆正文</span>
+          <div class="segmented" role="group" aria-label="正文视图模式">
+            <button type="button" class="segmented-btn ${!rawMode ? 'active' : ''}" data-drawer-mode="render">阅读</button>
             <button type="button" class="segmented-btn ${rawMode ? 'active' : ''}" data-drawer-mode="raw">源码</button>
           </div>
         </div>
-        <div class="drawer-content-box">
+        <div class="drawer-content-sheet">
           ${
             rawMode
               ? `<pre class="doc-raw">${escapeHtml(d.content)}</pre>`
@@ -239,13 +246,94 @@ export class DrawerView {
       return;
     }
 
+    if (this.state.kind === 'external_session') {
+      const p = this.state.detail;
+      const turnsHtml =
+        p.turns.length === 0
+          ? '<p class="muted">（未解析到可展示的用户/助手轮次）</p>'
+          : p.turns
+              .map(
+                (t) => `
+                  <div class="import-preview-turn ${t.role === 'user' ? 'is-user' : 'is-assistant'}">
+                    <div class="import-preview-turn-head">
+                      <span class="tag ${t.role === 'user' ? 'tag-accent' : 'tag-neutral'}">${
+                        t.role === 'user' ? '用户' : '助手'
+                      }</span>
+                      <span class="muted mono">${escapeHtml(
+                        t.created_at ? formatLocalTime(t.created_at, true) : '',
+                      )}</span>
+                    </div>
+                    <div class="import-preview-turn-body">${escapeHtml(t.text)}</div>
+                  </div>
+                `,
+              )
+              .join('');
+
+      const bodyHtml = `
+        <div class="cell-tags">
+          <span class="tag tag-accent">${escapeHtml(p.source_label)}</span>
+          <span class="tag tag-neutral">${escapeHtml(p.repo_id || 'global')}</span>
+          ${p.git_branch ? `<span class="tag tag-jade mono">${escapeHtml(p.git_branch)}</span>` : ''}
+        </div>
+        <div class="meta-grid">
+          <div class="meta-item meta-item-full">
+            <span class="meta-key">会话 ID</span>
+            <span class="meta-val mono">${escapeHtml(p.conversation_id)}</span>
+          </div>
+          <div class="meta-item meta-item-full">
+            <span class="meta-key">工作目录 (cwd)</span>
+            <span class="meta-val mono meta-val-wrap">${escapeHtml(p.cwd || '（无匹配，归入 global）')}</span>
+          </div>
+          <div class="meta-item meta-item-full">
+            <span class="meta-key">源文件路径（只读）</span>
+            <span class="meta-val mono meta-val-wrap">${escapeHtml(p.source_path)}</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-key">对话轮次 / 条目</span>
+            <span class="meta-val">${formatNumber(p.user_turns)} 轮提问 / ${formatNumber(p.total_entries)} 条记录</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-key">文件大小</span>
+            <span class="meta-val">${escapeHtml(formatBytes(p.size_bytes))}</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-key">起始时间</span>
+            <span class="meta-val">${escapeHtml(formatLocalTime(p.first_ts, true))}</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-key">最后时间</span>
+            <span class="meta-val">${escapeHtml(formatLocalTime(p.last_ts, true))}</span>
+          </div>
+        </div>
+        <div class="drawer-section-head">
+          <span class="muted">最近对话摘录（已脱敏，只读预览）</span>
+        </div>
+        <div class="import-preview-turns">${turnsHtml}</div>
+      `;
+
+      const footerHtml = `
+        <span class="muted">导入会走 Phase 1/2 蒸馏，不会修改外部源文件</span>
+        <button class="btn btn-primary" type="button" data-drawer-import-ext>${ICONS.importIcon}立即导入此会话</button>
+      `;
+      this.host.innerHTML = this.wrapDrawer(
+        escapeHtml(p.title || p.conversation_id),
+        bodyHtml,
+        footerHtml,
+      );
+      this.bindShellEvents();
+      this.host.querySelector('[data-drawer-import-ext]')?.addEventListener('click', () => {
+        this.callbacks.onImportExternalSession?.(p);
+      });
+      return;
+    }
+
     // Rollout detail
     const r = this.state.detail;
     const rawMode = this.state.rawMode;
     const bodyHtml = `
       <div class="meta-grid">
-        <div class="meta-item" style="grid-column: 1 / -1">
-          <span class="meta-key">相对路径</span>
+        <div class="meta-item meta-item-full">
+          <span class="meta-key">归档路径</span>
           <span class="meta-val mono" title="${escapeHtml(r.rel_path)}">${escapeHtml(r.rel_path)}</span>
         </div>
         <div class="meta-item">
@@ -258,9 +346,9 @@ export class DrawerView {
         </div>
         <div class="meta-item">
           <span class="meta-key">读取次数</span>
-          <span class="meta-val">${formatNumber(r.usage_count)} 次 · ${escapeHtml(
+          <span class="meta-val">${formatNumber(r.usage_count)} 次（${escapeHtml(
             r.last_usage ? formatRelativeTime(r.last_usage) : '从未读取',
-          )}</span>
+          )}）</span>
         </div>
         <div class="meta-item">
           <span class="meta-key">配对 Engram 主题</span>
@@ -269,14 +357,14 @@ export class DrawerView {
           )}</span>
         </div>
       </div>
-      <div class="doc-card-tools" style="justify-content: space-between;">
-        <span class="muted" style="font-size: 12px;">归档摘要正文</span>
-        <div class="segmented">
-          <button type="button" class="segmented-btn ${!rawMode ? 'active' : ''}" data-drawer-mode="render">渲染</button>
+      <div class="drawer-section-head">
+        <span class="muted">归档摘要正文</span>
+        <div class="segmented" role="group" aria-label="归档视图模式">
+          <button type="button" class="segmented-btn ${!rawMode ? 'active' : ''}" data-drawer-mode="render">阅读</button>
           <button type="button" class="segmented-btn ${rawMode ? 'active' : ''}" data-drawer-mode="raw">源码</button>
         </div>
       </div>
-      <div class="drawer-content-box">
+      <div class="drawer-content-sheet">
         ${
           rawMode
             ? `<pre class="doc-raw">${escapeHtml(r.content)}</pre>`
@@ -285,8 +373,8 @@ export class DrawerView {
       </div>
     `;
     const footerHtml = `
-      <span class="muted" style="font-size: 12px;">删除后下次整理将自动清理手册中的关联引用</span>
-      <button class="btn btn-danger" type="button" data-drawer-delete-rollout>${ICONS.trash}删除此归档</button>
+      <span class="muted">删除后下次整理将自动清理手册中的关联引用</span>
+      <button class="btn btn-danger" type="button" data-drawer-delete-rollout>${ICONS.trash}删除归档</button>
     `;
     this.host.innerHTML = this.wrapDrawer(escapeHtml(r.filename), bodyHtml, footerHtml);
     this.bindShellEvents();

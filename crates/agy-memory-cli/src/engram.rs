@@ -138,12 +138,17 @@ pub struct EngramReader {
 impl EngramReader {
     /// `Ok(None)` when the DB file or the `observations` table does not exist.
     pub fn open(db_path: &Path) -> Result<Option<EngramReader>> {
+        Self::open_with_timeout(db_path, 2000)
+    }
+
+    /// Like [`EngramReader::open`], with a caller-specified SQLite busy timeout in milliseconds.
+    pub fn open_with_timeout(db_path: &Path, busy_timeout_ms: u64) -> Result<Option<EngramReader>> {
         if !db_path.is_file() {
             return Ok(None);
         }
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .with_context(|| format!("open {}", db_path.display()))?;
-        conn.busy_timeout(Duration::from_millis(2000))?;
+        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
         let mut cols = HashSet::new();
         {
             let mut stmt = conn.prepare("PRAGMA table_info(observations)")?;

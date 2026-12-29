@@ -18,6 +18,8 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -103,6 +105,20 @@ pub fn binary_runtime_status() -> Value {
 
 /// Embedded single-file HTML built from `ui/` via Vite + `vite-plugin-singlefile`.
 const EMBEDDED_UI_HTML: &str = include_str!("../../../ui/dist/index.html");
+
+/// JSON-escaped representation of [`EMBEDDED_UI_HTML`], computed once per server process so
+/// repeated `resources/read` calls stream bytes directly without re-escaping 150-200 KB of HTML.
+static PREESCAPED_EMBEDDED_HTML: OnceLock<String> = OnceLock::new();
+
+fn preescaped_embedded_html() -> &'static str {
+    PREESCAPED_EMBEDDED_HTML
+        .get_or_init(|| serde_json::to_string(EMBEDDED_UI_HTML).expect("serialize embedded UI HTML"))
+        .as_str()
+}
+
+fn has_ui_html_override() -> bool {
+    std::env::var(ENV_UI_HTML).is_ok_and(|p| !p.trim().is_empty())
+}
 
 /// Load the UI HTML from `AGY_MEMORY_UI_HTML` (dev hot-reload) if set and readable,
 /// otherwise return the embedded single-file bundle without copying.
@@ -511,6 +527,33 @@ fn app_only_tool_definitions() -> Vec<Value> {
                                     "channel": { "type": "string", "enum": ["stable", "beta"] },
                                     "check_interval_hours": { "type": "integer", "minimum": 1 }
                                 }
+                            },
+                            "external_sources": {
+                                "type": "object",
+                                "properties": {
+                                    "claude_code": {
+                                        "type": "object",
+                                        "properties": {
+                                            "enabled": { "type": "boolean" },
+                                            "roots": { "type": "array", "items": { "type": "string" } }
+                                        }
+                                    },
+                                    "dsh": {
+                                        "type": "object",
+                                        "properties": {
+                                            "enabled": { "type": "boolean" },
+                                            "roots": { "type": "array", "items": { "type": "string" } }
+                                        }
+                                    },
+                                    "codex": {
+                                        "type": "object",
+                                        "properties": {
+                                            "enabled": { "type": "boolean" },
+                                            "roots": { "type": "array", "items": { "type": "string" } },
+                                            "include_archived": { "type": "boolean" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -600,6 +643,61 @@ fn app_only_tool_definitions() -> Vec<Value> {
                 "required": ["run_id"],
                 "properties": {
                     "run_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        }),
+        json!({
+            "name": "ui_scan_external_sessions",
+            "description": "Fast-scan Claude Code, DSH, and Codex sessions with state.db fingerprint caching (zero LLM cost).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sources": { "type": "array", "items": { "type": "string" } },
+                    "days": { "type": "integer", "minimum": 0 },
+                    "target_repo": { "type": "string" },
+                    "status_filter": { "type": "string" },
+                    "query": { "type": "string" },
+                    "include_archived": { "type": "boolean" },
+                    "include_subagents": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "offset": { "type": "integer", "minimum": 0 }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        }),
+        json!({
+            "name": "ui_preview_external_session",
+            "description": "Return a bounded redacted preview of recent turns from an external session file.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["source_kind", "source_path"],
+                "properties": {
+                    "source_kind": { "type": "string" },
+                    "source_path": { "type": "string" },
+                    "max_turns": { "type": "integer", "minimum": 1, "maximum": 40 }
+                },
+                "additionalProperties": false
+            },
+            "_meta": app_only_meta()
+        }),
+        json!({
+            "name": "ui_trigger_external_import",
+            "description": "Spawn a detached `agy-memory import run` job for selected external sessions or batch filters (gateway mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sources": { "type": "array", "items": { "type": "string" } },
+                    "session_ids": { "type": "array", "items": { "type": "string" } },
+                    "target_repo": { "type": "string" },
+                    "days": { "type": "integer", "minimum": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "all_repos": { "type": "boolean" },
+                    "cwd": { "type": "string" },
+                    "include_archived": { "type": "boolean" },
+                    "min_idle_minutes": { "type": "integer", "minimum": 0, "maximum": 10080 }
                 },
                 "additionalProperties": false
             },
@@ -715,8 +813,8 @@ fn parse_mcp_search_match_mode(args: &Value) -> Result<SearchMatchMode, String> 
 }
 
 fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64, String)>, PostResponseAction) {
-    // Refresh timestamp on every request in a long-running stdio server.
-    let mut live_ctx = ctx.clone();
+    // Refresh disk config and timestamp on every request in a long-running stdio server.
+    let mut live_ctx = ui_backend::ctx_with_fresh_config(ctx);
     live_ctx.refresh_now();
 
     let res = match name {
@@ -940,7 +1038,7 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64
             }
         }
         "open_memory_dashboard" => match ui_backend::get_dashboard_init(&live_ctx) {
-            Ok((overview, initial_memories)) => {
+            Ok((overview, initial_memories, ops)) => {
                 let text = format!(
                     "已打开记忆管理面板（当前 {} 条有效记忆，{} 条回收站，累计精确召回 {} 次）。",
                     overview.active_memories, overview.deleted_memories, overview.total_exact_recalls
@@ -950,6 +1048,7 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64
                     json!({
                         "overview": overview,
                         "initial_memories": initial_memories,
+                        "ops": ops,
                     }),
                 ))
             }
@@ -1179,6 +1278,125 @@ fn dispatch_tool_call(ctx: &Ctx, name: &str, args: Value) -> (Result<Value, (i64
                 Err(err) => Ok(tool_err(format!("{err:#}"))),
             }
         }
+        "ui_scan_external_sessions" => {
+            let sources = args
+                .get("sources")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let days = args.get("days").and_then(Value::as_i64);
+            let target_repo = args
+                .get("target_repo")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let status_filter = args
+                .get("status_filter")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let query = args.get("query").and_then(Value::as_str).map(str::to_string);
+            let include_archived = args.get("include_archived").and_then(Value::as_bool);
+            let include_subagents = args
+                .get("include_subagents")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let offset = args
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let params = ui_backend::ScanExternalSessionsParams {
+                sources,
+                days,
+                target_repo,
+                status_filter,
+                query,
+                include_archived,
+                include_subagents,
+                limit,
+                offset,
+            };
+            match ui_backend::scan_external_sessions_ui(&live_ctx, &params) {
+                Ok(report) => {
+                    let msg = format!("已扫描到 {} 条匹配的外部会话", report.total_matched);
+                    Ok(tool_ok(msg, serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+                }
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        "ui_preview_external_session" => {
+            let Some(source_kind) = args.get("source_kind").and_then(Value::as_str) else {
+                return (Ok(tool_err("ui_preview_external_session requires string `source_kind`")), PostResponseAction::None);
+            };
+            let Some(source_path) = args.get("source_path").and_then(Value::as_str) else {
+                return (Ok(tool_err("ui_preview_external_session requires string `source_path`")), PostResponseAction::None);
+            };
+            let max_turns = args
+                .get("max_turns")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(16);
+            match ui_backend::preview_external_session_ui(&live_ctx, source_kind, source_path, max_turns) {
+                Ok(preview) => {
+                    let msg = format!(
+                        "预览 {}（{} 轮用户输入）",
+                        preview.conversation_id, preview.user_turns
+                    );
+                    Ok(tool_ok(msg, serde_json::to_value(preview).unwrap_or_else(|_| json!({}))))
+                }
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
+        "ui_trigger_external_import" => {
+            let sources = args
+                .get("sources")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let session_ids = args
+                .get("session_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let params = ui_backend::TriggerExternalImportParams {
+                sources,
+                session_ids,
+                target_repo: args
+                    .get("target_repo")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                days: args.get("days").and_then(Value::as_i64),
+                limit: args.get("limit").and_then(Value::as_u64).map(|n| n as usize),
+                all_repos: args.get("all_repos").and_then(Value::as_bool).unwrap_or(true),
+                cwd: args.get("cwd").and_then(Value::as_str).map(str::to_string),
+                include_archived: args.get("include_archived").and_then(Value::as_bool),
+                min_idle_minutes: args.get("min_idle_minutes").and_then(Value::as_u64),
+            };
+            match ui_backend::trigger_external_import(&live_ctx, &params) {
+                Ok(res) => Ok(tool_ok(
+                    res.message.clone(),
+                    serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                )),
+                Err(err) => Ok(tool_err(format!("{err:#}"))),
+            }
+        }
         unknown => Err((-32602, format!("unknown tool: {unknown}"))),
     };
     (res, PostResponseAction::None)
@@ -1378,6 +1596,24 @@ struct BorrowedJsonRpcOk<'a, T: Serialize> {
     result: T,
 }
 
+fn write_raw_frame<W: Write>(
+    writer: &mut W,
+    framing: Framing,
+    serialized: &[u8],
+) -> io::Result<()> {
+    match framing {
+        Framing::NewlineJson => {
+            writer.write_all(serialized)?;
+            writer.write_all(b"\n")?;
+        }
+        Framing::ContentLength => {
+            write!(writer, "Content-Length: {}\r\n\r\n", serialized.len())?;
+            writer.write_all(serialized)?;
+        }
+    }
+    writer.flush()
+}
+
 fn write_frame_serializable<W: Write, T: Serialize>(
     writer: &mut W,
     framing: Framing,
@@ -1385,24 +1621,15 @@ fn write_frame_serializable<W: Write, T: Serialize>(
 ) -> io::Result<()> {
     let serialized = serde_json::to_vec(payload)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    match framing {
-        Framing::NewlineJson => {
-            writer.write_all(&serialized)?;
-            writer.write_all(b"\n")?;
-        }
-        Framing::ContentLength => {
-            write!(writer, "Content-Length: {}\r\n\r\n", serialized.len())?;
-            writer.write_all(&serialized)?;
-        }
-    }
-    writer.flush()
+    write_raw_frame(writer, framing, &serialized)
 }
 
 fn write_frame<W: Write>(writer: &mut W, framing: Framing, payload: &Value) -> io::Result<()> {
     write_frame_serializable(writer, framing, payload)
 }
 
-/// Write `resources/read` directly from the borrowed HTML buffer without cloning it into `Value`.
+/// Write `resources/read` directly from the pre-escaped embedded HTML (or borrowed override)
+/// without cloning into `serde_json::Value` or re-escaping 150-200 KB on every view open.
 fn try_write_ui_resource_direct<W: Write>(
     writer: &mut W,
     framing: Framing,
@@ -1421,6 +1648,23 @@ fn try_write_ui_resource_direct<W: Write>(
         .unwrap_or("");
     if uri != UI_RESOURCE_URI {
         return Ok(false);
+    }
+    if !has_ui_html_override() {
+        let id_json = serde_json::to_string(id)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let html_json = preescaped_embedded_html();
+        let mut serialized = Vec::with_capacity(html_json.len() + id_json.len() + 192);
+        serialized.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+        serialized.extend_from_slice(id_json.as_bytes());
+        serialized.extend_from_slice(b",\"result\":{\"contents\":[{\"uri\":\"");
+        serialized.extend_from_slice(UI_RESOURCE_URI.as_bytes());
+        serialized.extend_from_slice(b"\",\"mimeType\":\"");
+        serialized.extend_from_slice(UI_RESOURCE_MIME.as_bytes());
+        serialized.extend_from_slice(b"\",\"text\":");
+        serialized.extend_from_slice(html_json.as_bytes());
+        serialized.extend_from_slice(b",\"_meta\":{\"ui\":{\"prefersBorder\":false}}}]}}");
+        write_raw_frame(writer, framing, &serialized)?;
+        return Ok(true);
     }
     let html = load_ui_html();
     let payload = BorrowedJsonRpcOk {
@@ -1441,6 +1685,113 @@ fn try_write_ui_resource_direct<W: Write>(
     };
     write_frame_serializable(writer, framing, &payload)?;
     Ok(true)
+}
+
+/// Slow network-bound read-only tools that must run off the stdin/stdout loop so they
+/// can never head-of-line block `resources/read`, `ping`, or `open_memory_dashboard`.
+fn is_offthread_network_tool(msg: &Value) -> bool {
+    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return false;
+    }
+    matches!(
+        msg.get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str),
+        Some("ui_check_update" | "ui_fetch_gateway_models")
+    )
+}
+
+const MAX_OFFTHREAD_WORKERS: usize = 4;
+
+fn serve_io_concurrent<R: Read, W: Write + Send + 'static>(
+    ctx: &Ctx,
+    input: R,
+    output: W,
+    allow_exec_restart: bool,
+    enable_prewarm: bool,
+) -> Result<Option<Framing>> {
+    let mut reader = BufReader::new(input);
+    let writer = Arc::new(Mutex::new(output));
+    let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let prewarmed = AtomicBool::new(false);
+
+    let wait_in_flight_zero = |tracker: &Arc<(Mutex<usize>, Condvar)>| {
+        let (lock, cvar) = &**tracker;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard > 0 {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    };
+
+    while let Some((framing, raw)) = read_next_frame(&mut reader)? {
+        let parsed: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                let resp = err_response(Value::Null, -32700, format!("Parse error: {err}"));
+                let mut out = writer.lock().unwrap_or_else(|e| e.into_inner());
+                write_frame(&mut *out, framing, &resp)?;
+                continue;
+            }
+        };
+        if parsed.get("method").and_then(Value::as_str) == Some("resources/read") {
+            let mut out = writer.lock().unwrap_or_else(|e| e.into_inner());
+            if try_write_ui_resource_direct(&mut *out, framing, &parsed)? {
+                continue;
+            }
+        }
+        if is_offthread_network_tool(&parsed) && parsed.get("id").is_some() {
+            let (lock, cvar) = &*in_flight;
+            let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *count >= MAX_OFFTHREAD_WORKERS {
+                count = cvar.wait(count).unwrap_or_else(|e| e.into_inner());
+            }
+            *count += 1;
+            drop(count);
+
+            let worker_ctx = ctx.clone();
+            let worker_writer = Arc::clone(&writer);
+            let worker_tracker = Arc::clone(&in_flight);
+            let worker_msg = parsed;
+            std::thread::spawn(move || {
+                let (resp, _) = handle_jsonrpc_message_with_action(&worker_ctx, &worker_msg);
+                if let Some(resp) = resp {
+                    let mut out = worker_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = write_frame(&mut *out, framing, &resp);
+                }
+                let (lock, cvar) = &*worker_tracker;
+                let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *count = count.saturating_sub(1);
+                cvar.notify_all();
+            });
+            continue;
+        }
+
+        let is_init = parsed.get("method").and_then(Value::as_str) == Some("initialize");
+        let (resp, action) = handle_jsonrpc_message_with_action(ctx, &parsed);
+        if allow_exec_restart && action == PostResponseAction::ExecRestart {
+            wait_in_flight_zero(&in_flight);
+            if let Some(resp) = resp {
+                let mut out = writer.lock().unwrap_or_else(|e| e.into_inner());
+                write_frame(&mut *out, framing, &resp)?;
+            }
+            return Ok(Some(framing));
+        }
+        if let Some(resp) = resp {
+            let mut out = writer.lock().unwrap_or_else(|e| e.into_inner());
+            write_frame(&mut *out, framing, &resp)?;
+        }
+        if enable_prewarm && is_init && !prewarmed.swap(true, Ordering::AcqRel) {
+            let warm_ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("agy-memory-prewarm".to_string())
+                .spawn(move || {
+                    let _ = preescaped_embedded_html();
+                    ui_backend::prewarm_startup_caches(&warm_ctx);
+                });
+        }
+    }
+    wait_in_flight_zero(&in_flight);
+    Ok(None)
 }
 
 /// Run the MCP stdio loop against arbitrary reader/writer streams (used by tests & main).
@@ -1518,8 +1869,7 @@ pub fn run_stdio_server(ctx: &Ctx) -> Result<()> {
 
     loop {
         let stdin = io::stdin();
-        let stdout = io::stdout();
-        match serve_io_with_restart(ctx, stdin.lock(), stdout.lock(), true)? {
+        match serve_io_concurrent(ctx, stdin.lock(), io::stdout(), true, true)? {
             Some(framing) => {
                 let err = exec_restart(framing);
                 eprintln!("agy-memory mcp-ui: in-place exec restart failed: {err}");
@@ -1573,10 +1923,10 @@ mod tests {
         assert_eq!(content["mimeType"], UI_RESOURCE_MIME);
         assert!(!content["text"].as_str().unwrap().is_empty());
 
-        // Tools list: open_memory_dashboard + 4 model-visible memory_* tools + 16 app-only ui_* tools (21 total).
+        // Tools list: open_memory_dashboard + 4 model-visible memory_* tools + 19 app-only ui_* tools (24 total).
         let tlist = handle_jsonrpc_message(&ctx, &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})).unwrap();
         let tools = tlist["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 24);
 
         let open = tools.iter().find(|t| t["name"] == "open_memory_dashboard").unwrap();
         assert_eq!(open["_meta"]["ui"]["resourceUri"], UI_RESOURCE_URI);
@@ -1597,9 +1947,19 @@ mod tests {
         }
 
         let app_tools: Vec<&Value> = tools.iter().filter(|t| t["name"].as_str().unwrap().starts_with("ui_")).collect();
-        assert_eq!(app_tools.len(), 16);
-        for t in app_tools {
+        assert_eq!(app_tools.len(), 19);
+        for t in &app_tools {
             assert_eq!(t["_meta"]["ui"]["visibility"], json!(["app"]), "{}", t["name"]);
+        }
+        for name in [
+            "ui_scan_external_sessions",
+            "ui_preview_external_session",
+            "ui_trigger_external_import",
+        ] {
+            assert!(
+                app_tools.iter().any(|t| t["name"] == name),
+                "missing external import app tool {name}"
+            );
         }
 
         // Verify Q13 & config schema contracts.
@@ -1623,6 +1983,10 @@ mod tests {
         for expected in ["", "anthropic_messages", "openai_responses", "openai_chat"] {
             assert!(p2_proto.contains(&json!(expected)), "missing {expected}");
         }
+        let ext_props = &save_cfg["inputSchema"]["properties"]["config"]["properties"]["external_sources"]["properties"];
+        assert!(ext_props["claude_code"].is_object());
+        assert!(ext_props["dsh"].is_object());
+        assert!(ext_props["codex"].is_object());
 
         // ui_get_ops_status works on an empty home.
         let ops = handle_jsonrpc_message(
@@ -1828,5 +2192,82 @@ mod tests {
         let (_, json_part) = cl_str.split_once("\r\n\r\n").unwrap();
         let cl_parsed: Value = serde_json::from_str(json_part).unwrap();
         assert_eq!(cl_parsed["id"], 7);
+    }
+
+    #[test]
+    fn open_dashboard_returns_ops_and_direct_resource_matches_value_path() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+
+        let dash = handle_jsonrpc_message(
+            &ctx,
+            &json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"open_memory_dashboard","arguments":{}}}),
+        )
+        .unwrap();
+        assert!(dash["result"]["isError"].is_null(), "{dash}");
+        let sc = &dash["result"]["structuredContent"];
+        assert!(sc["overview"].is_object(), "{sc}");
+        assert!(sc["initial_memories"].is_object(), "{sc}");
+        assert_eq!(sc["ops"]["backlog_global"], sc["overview"]["backlog_sessions"], "{sc}");
+        assert_eq!(sc["ops"]["phase1_backend"], "native", "{sc}");
+
+        let req = json!({"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":UI_RESOURCE_URI}});
+        let via_value = handle_jsonrpc_message(&ctx, &req).unwrap();
+        let mut raw_buf = Vec::new();
+        assert!(try_write_ui_resource_direct(&mut raw_buf, Framing::NewlineJson, &req).unwrap());
+        let via_direct: Value = serde_json::from_slice(&raw_buf).unwrap();
+        assert_eq!(via_direct, via_value);
+    }
+
+    #[test]
+    fn serve_io_concurrent_delivers_fast_and_offthread_responses() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        let input = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ui_fetch_gateway_models","arguments":{"gateway_url":"http://127.0.0.1:1"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":UI_RESOURCE_URI}}),
+        );
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        let action = serve_io_concurrent(
+            &ctx,
+            input.as_bytes(),
+            SharedBuf(Arc::clone(&shared)),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(action.is_none());
+
+        let text = String::from_utf8(shared.lock().unwrap().clone()).unwrap();
+        let by_id: HashMap<i64, Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                (v["id"].as_i64().unwrap(), v)
+            })
+            .collect();
+        assert_eq!(by_id.len(), 4, "expected all 4 responses: {by_id:?}");
+        assert!(by_id[&1]["result"]["serverInfo"]["name"].is_string());
+        assert!(by_id[&2]["result"]["structuredContent"]["ok"].is_boolean());
+        assert_eq!(by_id[&3]["result"], json!({}));
+        assert_eq!(by_id[&4]["result"]["contents"][0]["uri"], UI_RESOURCE_URI);
     }
 }

@@ -5,6 +5,7 @@ pub mod config;
 pub mod consolidate;
 pub mod control;
 pub mod engram;
+pub mod external_sessions;
 pub mod gateway;
 pub mod hooks;
 pub mod mcp_ui;
