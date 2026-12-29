@@ -15,8 +15,8 @@ Paste this prompt into Antigravity (or any coding agent with shell access):
 ```text
 Install the agy-memory Antigravity plugin (https://github.com/sunstrikes/agy-memory):
 1. Detect my OS and CPU architecture (prebuilt releases support linux/x86_64 and macos/arm64).
-2. Download the latest `engram` release from `Gentleman-Programming/engram`, verify its SHA-256 against `checksums.txt`, and install `engram` to `/usr/local/bin/engram`.
-3. Download the latest `agy-memory` release tarball from `sunstrikes/agy-memory`, verify its SHA-256 against `SHA256SUMS.txt`, and install `bin/agy-memory` to `/usr/local/bin/agy-memory`. (If no prebuilt archive matches this platform, clone the repo and build from source with `npm --prefix ui ci && npm --prefix ui run build && cargo build --release -p agy-memory-cli`.)
+2. Download the latest `engram` release from `Gentleman-Programming/engram`, verify its SHA-256 against `checksums.txt`, install `engram` to `~/.local/bin/engram`, and symlink `/usr/local/bin/engram -> ~/.local/bin/engram`.
+3. Download the latest `agy-memory` release tarball from `sunstrikes/agy-memory`, verify its SHA-256 against `SHA256SUMS.txt`, install `bin/agy-memory` to `~/.local/bin/agy-memory`, and symlink `/usr/local/bin/agy-memory -> ~/.local/bin/agy-memory` (keeping real binaries user-writable so one-click and background auto-updates work without `sudo`). (If no prebuilt archive matches this platform, clone the repo and build from source with `npm --prefix ui ci && npm --prefix ui run build && cargo build --release -p agy-memory-cli`.)
 4. Run `agy plugin validate --strict <plugin_dir>` and `agy plugin install <plugin_dir>`.
 5. Verify with `engram version`, `agy-memory --version`, `agy plugin list`, and `agy-memory status --cwd .`, then report the results briefly.
 ```
@@ -33,7 +33,10 @@ case "${OS}/${ARCH}" in
 esac
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+BIN_DIR="${HOME}/.local/bin"
+mkdir -p "${BIN_DIR}"
 SUDO=""; [ -w /usr/local/bin ] || SUDO="sudo"
+$SUDO mkdir -p /usr/local/bin
 
 sha256_check() {
   local actual
@@ -63,13 +66,15 @@ ENGRAM_TAR="$(fetch_asset Gentleman-Programming/engram "$ENGRAM_SUFFIX" "$TMP")"
 ENGRAM_SUMS="$(fetch_asset Gentleman-Programming/engram "checksums.txt" "$TMP")"
 sha256_check "${TMP}/${ENGRAM_TAR}" "$(awk -v f="$ENGRAM_TAR" '$2==f || $2=="*"f {print $1; exit}' "${TMP}/${ENGRAM_SUMS}")"
 mkdir -p "${TMP}/engram" && tar -xzf "${TMP}/${ENGRAM_TAR}" -C "${TMP}/engram"
-$SUDO install -m 0755 "$(find "${TMP}/engram" -type f -name engram | head -n1)" /usr/local/bin/engram
+install -m 0755 "$(find "${TMP}/engram" -type f -name engram | head -n1)" "${BIN_DIR}/engram"
+$SUDO ln -sfn "${BIN_DIR}/engram" /usr/local/bin/engram
 
 AGY_TAR="$(fetch_asset sunstrikes/agy-memory "agy-memory-${AGY_TARGET}.tar.gz" "$TMP")"
 AGY_SUMS="$(fetch_asset sunstrikes/agy-memory "SHA256SUMS.txt" "$TMP")"
 sha256_check "${TMP}/${AGY_TAR}" "$(awk -v f="$AGY_TAR" '$2==f || $2=="*"f {print $1; exit}' "${TMP}/${AGY_SUMS}")"
 mkdir -p "${TMP}/agy" && tar -xzf "${TMP}/${AGY_TAR}" -C "${TMP}/agy"
-$SUDO install -m 0755 "${TMP}/agy/bin/agy-memory" /usr/local/bin/agy-memory
+install -m 0755 "${TMP}/agy/bin/agy-memory" "${BIN_DIR}/agy-memory"
+$SUDO ln -sfn "${BIN_DIR}/agy-memory" /usr/local/bin/agy-memory
 
 agy plugin validate --strict "${TMP}/agy/plugin"
 agy plugin install "${TMP}/agy/plugin"
@@ -84,11 +89,24 @@ Requires Node.js (`22+`), Rust stable, and `engram` (`v3.9.0+`).
 git clone https://github.com/sunstrikes/agy-memory.git && cd agy-memory
 npm --prefix ui ci && npm --prefix ui run build
 cargo build --release -p agy-memory-cli
-install -m 0755 target/release/agy-memory /usr/local/bin/agy-memory
+mkdir -p "${HOME}/.local/bin"
+install -m 0755 target/release/agy-memory "${HOME}/.local/bin/agy-memory"
+SUDO=""; [ -w /usr/local/bin ] || SUDO="sudo"
+$SUDO mkdir -p /usr/local/bin && $SUDO ln -sfn "${HOME}/.local/bin/agy-memory" /usr/local/bin/agy-memory
 agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
 After installation, `agy plugin list` should show `agy-memory` with `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`.
+
+> **Upgrading from an older root-owned `/usr/local/bin` install?** Migrate once so in-app one-click & background auto-updates work without `sudo`:
+> ```bash
+> mkdir -p "$HOME/.local/bin"
+> for bin in agy-memory engram; do
+>   if [ -f "/usr/local/bin/$bin" ] && [ ! -L "/usr/local/bin/$bin" ]; then
+>     cp "/usr/local/bin/$bin" "$HOME/.local/bin/$bin" && chmod 0755 "$HOME/.local/bin/$bin" && sudo ln -sfn "$HOME/.local/bin/$bin" "/usr/local/bin/$bin"
+>   fi
+> done
+> ```
 
 ## Features & Usage
 

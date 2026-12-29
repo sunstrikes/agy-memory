@@ -1925,6 +1925,18 @@ input[type="checkbox"] {
   gap: 12px;
 }
 
+.update-feedback {
+  align-items: flex-start;
+}
+
+.update-feedback-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
 .runtime-row {
   display: flex;
   align-items: center;

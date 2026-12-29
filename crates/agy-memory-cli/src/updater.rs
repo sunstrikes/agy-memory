@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -1432,13 +1432,146 @@ fn check_updates_with_bases(
     })
 }
 
-fn target_self_bin() -> Result<PathBuf> {
+/// Strip Linux's ` (deleted)` suffix from `/proc/self/exe` paths and follow symlinks
+/// (including chains and dangling symlinks) so self-update atomically replaces the real
+/// user-owned binary (e.g. `~/.local/bin/agy-memory`) instead of writing into a
+/// root-owned symlink directory like `/usr/local/bin`.
+pub(crate) fn resolve_binary_target(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let initial = match raw.strip_suffix(" (deleted)") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path.to_path_buf(),
+    };
+    let mut cur = initial;
+    let mut followed = false;
+    for _ in 0..40 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let Ok(link) = fs::read_link(&cur) else { break };
+                followed = true;
+                cur = if link.is_absolute() {
+                    link
+                } else if let Some(parent) = cur.parent() {
+                    parent.join(link)
+                } else {
+                    link
+                };
+            }
+            _ => break,
+        }
+    }
+    if followed {
+        if let Ok(canon) = fs::canonicalize(&cur) {
+            return canon;
+        }
+        if let (Some(parent), Some(name)) = (cur.parent(), cur.file_name())
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+        {
+            return canon_parent.join(name);
+        }
+    }
+    cur
+}
+
+fn target_self_bin_raw() -> Result<PathBuf> {
     if let Ok(raw) = env::var(ENV_SELF_BIN)
         && !raw.trim().is_empty()
     {
-        return Ok(PathBuf::from(raw.trim()));
+        let trimmed = raw.trim();
+        let stripped = trimmed.strip_suffix(" (deleted)").unwrap_or(trimmed);
+        return Ok(PathBuf::from(stripped));
     }
-    env::current_exe().context("resolve current agy-memory executable path")
+    let exe = env::current_exe().context("resolve current agy-memory executable path")?;
+    let raw = exe.to_string_lossy();
+    Ok(match raw.strip_suffix(" (deleted)") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => exe,
+    })
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        s
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn probe_dir_writable(dir: &Path, existing_target: Option<&Path>) -> std::io::Result<()> {
+    let mut probe_dir = dir;
+    while !probe_dir.exists() {
+        match probe_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe_dir = p,
+            _ => break,
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = probe_dir.join(format!(
+        ".agy-memory.permcheck-{}-{nanos}",
+        std::process::id()
+    ));
+    let file = OpenOptions::new().write(true).create_new(true).open(&probe)?;
+    let probe_uid = file.metadata().ok().map(|m| m.uid());
+    drop(file);
+    let _ = fs::remove_file(&probe);
+
+    if probe_dir == dir
+        && let Some(target) = existing_target
+        && let (Ok(dir_meta), Ok(target_meta), Some(uid)) =
+            (fs::metadata(dir), fs::symlink_metadata(target), probe_uid)
+        && (dir_meta.mode() & 0o1000 != 0)
+        && uid != 0
+        && target_meta.uid() != uid
+        && dir_meta.uid() != uid
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "target file in sticky directory is owned by another user",
+        ));
+    }
+    Ok(())
+}
+
+fn check_target_bin_writable(
+    ctx: &Ctx,
+    raw_target: &Path,
+    resolved_target: &Path,
+    binary_name: &str,
+) -> std::result::Result<(), String> {
+    let Some(parent) = resolved_target.parent() else {
+        return Err(format!("目标路径 {} 缺少父目录", resolved_target.display()));
+    };
+    match probe_dir_writable(parent, Some(resolved_target)) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let user_bin = ctx.home.join(".local/bin").join(binary_name);
+            let raw_quoted = shell_quote_path(raw_target);
+            let parent_quoted = shell_quote_path(parent);
+            let hint = if resolved_target == user_bin {
+                format!("请修复目录写权限后重试，例如：chmod u+w {parent_quoted}")
+            } else if resolved_target.is_file() {
+                format!(
+                    "请先将 `{binary_name}` 迁移到用户可写目录 `~/.local/bin` 并在原路径保留软链，之后即可免密一键更新与后台自动更新：\nmkdir -p \"$HOME/.local/bin\" && cp {raw_quoted} \"$HOME/.local/bin/{binary_name}\" && chmod 0755 \"$HOME/.local/bin/{binary_name}\" && sudo ln -sfn \"$HOME/.local/bin/{binary_name}\" {raw_quoted}"
+                )
+            } else {
+                format!(
+                    "请先在用户可写目录 `~/.local/bin` 建立软链，之后即可免密一键更新：\nmkdir -p \"$HOME/.local/bin\" && sudo ln -sfn \"$HOME/.local/bin/{binary_name}\" {raw_quoted}"
+                )
+            };
+            Err(format!(
+                "目标二进制 {} 所在目录 {} 无写权限（{err}）。{hint}",
+                resolved_target.display(),
+                parent.display()
+            ))
+        }
+    }
 }
 
 fn target_plugin_dir(ctx: &Ctx) -> PathBuf {
@@ -1482,11 +1615,23 @@ fn copy_file_atomic_exec(src: &Path, dst: &Path, executable: bool) -> Result<()>
     ));
     fs::copy(src, &tmp).with_context(|| format!("copy {} -> {}", src.display(), tmp.display()))?;
     if executable {
-        let mut perms = fs::metadata(&tmp)?.permissions();
+        let mut perms = match fs::metadata(&tmp) {
+            Ok(m) => m.permissions(),
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+        };
         perms.set_mode(0o755);
-        fs::set_permissions(&tmp, perms)?;
+        if let Err(err) = fs::set_permissions(&tmp, perms) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
     }
-    fs::rename(&tmp, dst).with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()))?;
+    if let Err(err) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()));
+    }
     Ok(())
 }
 
@@ -1514,8 +1659,16 @@ impl Drop for ScratchDir {
     }
 }
 
+struct InstallFailure {
+    err: anyhow::Error,
+    rolled_back: bool,
+}
+
 /// Install a verified extracted `agy-memory` tarball into `target_bin` and `plugin_dir`
 /// with full backup and automatic rollback if the post-install smoke check fails.
+///
+/// If `target_bin` is a symlink (e.g. `/usr/local/bin/agy-memory -> ~/.local/bin/agy-memory`),
+/// the underlying target file is replaced atomically while preserving the symlink itself.
 pub fn install_agy_memory_from_tarball(
     tarball: &Path,
     expected_sha256: &str,
@@ -1523,40 +1676,61 @@ pub fn install_agy_memory_from_tarball(
     plugin_dir: Option<&Path>,
     smoke_args: &[&str],
 ) -> Result<String> {
-    verify_file_sha256(tarball, expected_sha256)?;
+    install_agy_memory_from_tarball_detailed(tarball, expected_sha256, target_bin, plugin_dir, smoke_args)
+        .map_err(|f| f.err)
+}
 
-    let stage = ScratchDir::new("agy-memory-stage")?;
+fn install_agy_memory_from_tarball_detailed(
+    tarball: &Path,
+    expected_sha256: &str,
+    target_bin: &Path,
+    plugin_dir: Option<&Path>,
+    smoke_args: &[&str],
+) -> std::result::Result<String, InstallFailure> {
+    let pre_err = |err: anyhow::Error| InstallFailure { err, rolled_back: false };
+    verify_file_sha256(tarball, expected_sha256).map_err(pre_err)?;
+
+    let stage = ScratchDir::new("agy-memory-stage").map_err(pre_err)?;
     let status = Command::new("tar")
         .arg("-xzf")
         .arg(tarball)
         .arg("-C")
         .arg(stage.path())
         .status()
-        .context("spawn tar")?;
+        .context("spawn tar")
+        .map_err(pre_err)?;
     if !status.success() {
-        bail!("tar extraction failed for {}", tarball.display());
+        return Err(pre_err(anyhow!("tar extraction failed for {}", tarball.display())));
     }
 
     let staged_bin = find_extracted_file(stage.path(), "bin/agy-memory", "agy-memory")
-        .ok_or_else(|| anyhow!("release tarball missing bin/agy-memory"))?;
-    let mut perms = fs::metadata(&staged_bin)?.permissions();
+        .ok_or_else(|| pre_err(anyhow!("release tarball missing bin/agy-memory")))?;
+    let mut perms = fs::metadata(&staged_bin).map_err(|e| pre_err(e.into()))?.permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(&staged_bin, perms)?;
+    fs::set_permissions(&staged_bin, perms).map_err(|e| pre_err(e.into()))?;
 
     // Pre-install smoke check on staged binary.
-    let pre = Command::new(&staged_bin).args(smoke_args).output().context("run staged binary smoke check")?;
+    let pre = Command::new(&staged_bin)
+        .args(smoke_args)
+        .output()
+        .context("run staged binary smoke check")
+        .map_err(pre_err)?;
     if !pre.status.success() {
-        bail!(
+        return Err(pre_err(anyhow!(
             "staged binary smoke check failed: {}",
             String::from_utf8_lossy(&pre.stderr).trim()
-        );
+        )));
     }
 
-    let backup_dir = ScratchDir::new("agy-memory-backup")?;
-    let bin_backup = target_bin.is_file().then(|| {
-        let b = backup_dir.path().join("agy-memory.bak");
-        fs::copy(target_bin, &b).ok().map(|_| b)
-    }).flatten();
+    let resolved_bin = resolve_binary_target(target_bin);
+    let backup_dir = ScratchDir::new("agy-memory-backup").map_err(pre_err)?;
+    let bin_backup = resolved_bin
+        .is_file()
+        .then(|| {
+            let b = backup_dir.path().join("agy-memory.bak");
+            fs::copy(&resolved_bin, &b).ok().map(|_| b)
+        })
+        .flatten();
 
     let mut plugin_backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     let plugin_src_root = stage.path().join("plugin");
@@ -1582,8 +1756,13 @@ pub fn install_agy_memory_from_tarball(
         }
     }
 
-    copy_file_atomic_exec(&staged_bin, target_bin, true)?;
+    copy_file_atomic_exec(&staged_bin, &resolved_bin, true).map_err(pre_err)?;
 
+    let smoke_bin = if target_bin.exists() {
+        target_bin
+    } else {
+        resolved_bin.as_path()
+    };
     let post_check = (|| -> Result<String> {
         if let Some(pdir) = plugin_dir
             && plugin_src_root.is_dir()
@@ -1595,7 +1774,10 @@ pub fn install_agy_memory_from_tarball(
                 }
             }
         }
-        let post = Command::new(target_bin).args(smoke_args).output().context("run post-install smoke check")?;
+        let post = Command::new(smoke_bin)
+            .args(smoke_args)
+            .output()
+            .context("run post-install smoke check")?;
         if !post.status.success() {
             bail!(
                 "post-install smoke check failed: {}",
@@ -1609,7 +1791,7 @@ pub fn install_agy_memory_from_tarball(
         Ok(version_out) => Ok(version_out),
         Err(err) => {
             if let Some(bak) = bin_backup {
-                let _ = copy_file_atomic_exec(&bak, target_bin, true);
+                let _ = copy_file_atomic_exec(&bak, &resolved_bin, true);
             }
             for (dst, bak) in plugin_backups {
                 match bak {
@@ -1621,7 +1803,7 @@ pub fn install_agy_memory_from_tarball(
                     }
                 }
             }
-            Err(err)
+            Err(InstallFailure { err, rolled_back: true })
         }
     }
 }
@@ -1631,7 +1813,7 @@ pub fn apply_agy_memory_update(ctx: &Ctx, channel_override: Option<&str>, force:
     let official = is_official_github_api(&base);
     let web_base = official.then_some(DEFAULT_WEB_BASE);
     let token = if official { resolve_github_token() } else { None };
-    apply_agy_memory_update_with_bases(ctx, channel_override, force, &base, web_base, token.as_deref())
+    apply_agy_memory_update_with_bases(ctx, channel_override, force, &base, web_base, token.as_deref(), None)
 }
 
 fn apply_agy_memory_update_with_bases(
@@ -1641,6 +1823,7 @@ fn apply_agy_memory_update_with_bases(
     base: &str,
     web_base: Option<&str>,
     token: Option<&str>,
+    target_bin_override: Option<&Path>,
 ) -> Result<UpdateApplyResult> {
     let Some(_lock) = UpdateLock::try_acquire(ctx)? else {
         return Ok(UpdateApplyResult {
@@ -1689,6 +1872,52 @@ fn apply_agy_memory_update_with_bases(
         verify_observed_tag(&mut state, &rel.tag, commitish)?;
     }
 
+    let raw_target_bin = match target_bin_override {
+        Some(p) => p.to_path_buf(),
+        None => target_self_bin_raw()?,
+    };
+    let resolved_target_bin = resolve_binary_target(&raw_target_bin);
+    let plugin_dir = target_plugin_dir(ctx);
+    let pdir_opt = plugin_dir.is_dir().then_some(plugin_dir.as_path());
+
+    // Fail fast before downloading release artifacts if the resolved target directory is unwritable.
+    if let Err(msg) = check_target_bin_writable(ctx, &raw_target_bin, &resolved_target_bin, "agy-memory") {
+        state.last_status = Some("permission_denied".into());
+        state.last_error = Some(msg.clone());
+        let _ = save_update_state(ctx, &state);
+        return Ok(UpdateApplyResult {
+            ok: false,
+            target: "agy_memory".into(),
+            updated: false,
+            previous_version: Some(current_version().into()),
+            installed_version: Some(current_version().into()),
+            tag: Some(rel.tag),
+            rolled_back: false,
+            message: msg,
+        });
+    }
+    if let Some(pdir) = pdir_opt
+        && let Err(err) = probe_dir_writable(pdir, None)
+    {
+        let msg = format!(
+            "插件目录 {} 无写权限（{err}），请修复目录写权限后重试。",
+            pdir.display()
+        );
+        state.last_status = Some("permission_denied".into());
+        state.last_error = Some(msg.clone());
+        let _ = save_update_state(ctx, &state);
+        return Ok(UpdateApplyResult {
+            ok: false,
+            target: "agy_memory".into(),
+            updated: false,
+            previous_version: Some(current_version().into()),
+            installed_version: Some(current_version().into()),
+            tag: Some(rel.tag),
+            rolled_back: false,
+            message: msg,
+        });
+    }
+
     let asset_name = platform_asset_name()?;
     let tarball_asset = rel
         .assets
@@ -1712,11 +1941,13 @@ fn apply_agy_memory_update_with_bases(
         .get(asset_name)
         .ok_or_else(|| anyhow!("SHA256SUMS.txt missing entry for `{asset_name}`"))?;
 
-    let target_bin = target_self_bin()?;
-    let plugin_dir = target_plugin_dir(ctx);
-    let pdir_opt = plugin_dir.is_dir().then_some(plugin_dir.as_path());
-
-    match install_agy_memory_from_tarball(&tarball_path, expected_sha, &target_bin, pdir_opt, &["--version"]) {
+    match install_agy_memory_from_tarball_detailed(
+        &tarball_path,
+        expected_sha,
+        &raw_target_bin,
+        pdir_opt,
+        &["--version"],
+    ) {
         Ok(ver_out) => {
             state.last_update_at = Some(now_rfc3339(ctx.now));
             state.last_status = Some("updated".into());
@@ -1733,11 +1964,16 @@ fn apply_agy_memory_update_with_bases(
                 message: format!("已更新至 {} ({ver_out})，建议重启 Antigravity 加载新插件清单", rel.tag),
             })
         }
-        Err(err) => {
-            let msg = format!("{err:#}");
+        Err(failure) => {
+            let msg = format!("{:#}", failure.err);
             state.last_status = Some("update_failed".into());
             state.last_error = Some(msg.clone());
             let _ = save_update_state(ctx, &state);
+            let message = if failure.rolled_back {
+                format!("更新失败并已自动回滚：{msg}")
+            } else {
+                format!("更新失败（现有文件未修改）：{msg}")
+            };
             Ok(UpdateApplyResult {
                 ok: false,
                 target: "agy_memory".into(),
@@ -1745,8 +1981,8 @@ fn apply_agy_memory_update_with_bases(
                 previous_version: Some(current_version().into()),
                 installed_version: Some(current_version().into()),
                 tag: Some(rel.tag),
-                rolled_back: true,
-                message: format!("更新失败并已自动回滚：{msg}"),
+                rolled_back: failure.rolled_back,
+                message,
             })
         }
     }
@@ -1813,6 +2049,24 @@ fn apply_engram_update_with_bases(
         verify_observed_tag(&mut state, &key, commitish)?;
     }
 
+    let raw_target_bin = ctx
+        .engram_bin()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_ENGRAM_BIN));
+    let target_bin = resolve_binary_target(&raw_target_bin);
+    if let Err(msg) = check_target_bin_writable(ctx, &raw_target_bin, &target_bin, "engram") {
+        let _ = save_update_state(ctx, &state);
+        return Ok(UpdateApplyResult {
+            ok: false,
+            target: "engram".into(),
+            updated: false,
+            previous_version: current.clone(),
+            installed_version: current,
+            tag: Some(rel.tag),
+            rolled_back: false,
+            message: msg,
+        });
+    }
+
     let (os, arch) = engram_asset_os_arch()?;
     let suffix = format!("{os}_{arch}.tar.gz");
     let tarball_asset = rel
@@ -1863,17 +2117,34 @@ fn apply_engram_update_with_bases(
         bail!("staged engram smoke check failed");
     }
 
-    let target_bin = ctx
-        .engram_bin()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_ENGRAM_BIN));
     let backup_dir = ScratchDir::new("engram-backup")?;
-    let backup = target_bin.is_file().then(|| {
-        let b = backup_dir.path().join("engram.bak");
-        fs::copy(&target_bin, &b).ok().map(|_| b)
-    }).flatten();
+    let backup = target_bin
+        .is_file()
+        .then(|| {
+            let b = backup_dir.path().join("engram.bak");
+            fs::copy(&target_bin, &b).ok().map(|_| b)
+        })
+        .flatten();
 
-    copy_file_atomic_exec(&staged_bin, &target_bin, true)?;
-    let post = Command::new(&target_bin)
+    if let Err(err) = copy_file_atomic_exec(&staged_bin, &target_bin, true) {
+        let _ = save_update_state(ctx, &state);
+        return Ok(UpdateApplyResult {
+            ok: false,
+            target: "engram".into(),
+            updated: false,
+            previous_version: current.clone(),
+            installed_version: current,
+            tag: Some(rel.tag),
+            rolled_back: false,
+            message: format!("engram 更新失败（现有文件未修改）：{err:#}"),
+        });
+    }
+    let smoke_bin = if raw_target_bin.exists() {
+        &raw_target_bin
+    } else {
+        &target_bin
+    };
+    let post = Command::new(smoke_bin)
         .arg("version")
         .env("ENGRAM_NO_UPDATE_CHECK", "1")
         .output();
@@ -2466,5 +2737,329 @@ mod tests {
             None
         );
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn resolve_binary_target_follows_absolute_relative_chained_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let real_dir = tmp.path().join("home/.local/bin");
+        let sys_dir = tmp.path().join("usr/local/bin");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+
+        let real_bin = real_dir.join("agy-memory");
+        fs::write(&real_bin, b"bin").unwrap();
+        let canon_real = fs::canonicalize(&real_bin).unwrap();
+
+        // Absolute symlink.
+        let abs_link = sys_dir.join("agy-abs");
+        symlink(&real_bin, &abs_link).unwrap();
+        assert_eq!(resolve_binary_target(&abs_link), canon_real);
+
+        // Relative symlink.
+        let rel_link = sys_dir.join("agy-rel");
+        symlink("../../../home/.local/bin/agy-memory", &rel_link).unwrap();
+        assert_eq!(resolve_binary_target(&rel_link), canon_real);
+
+        // Chained symlinks + Linux " (deleted)" suffix.
+        let chain_link = sys_dir.join("agy-chain");
+        symlink(&abs_link, &chain_link).unwrap();
+        let deleted_path = PathBuf::from(format!("{} (deleted)", chain_link.display()));
+        assert_eq!(resolve_binary_target(&deleted_path), canon_real);
+
+        // Dangling relative symlink whose parent directory exists.
+        let dangling_link = sys_dir.join("engram-dangling");
+        symlink("../../../home/.local/bin/engram", &dangling_link).unwrap();
+        assert_eq!(
+            resolve_binary_target(&dangling_link),
+            fs::canonicalize(&real_dir).unwrap().join("engram")
+        );
+    }
+
+    #[test]
+    fn install_agy_memory_from_tarball_preserves_symlink_in_readonly_dir_on_update_and_rollback() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        fs::create_dir_all(src_root.join("bin")).unwrap();
+        fs::create_dir_all(src_root.join("plugin/rules")).unwrap();
+        let new_bin = src_root.join("bin/agy-memory");
+        fs::write(&new_bin, "#!/bin/sh\necho 'agy-memory 9.9.9'\n").unwrap();
+        fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(src_root.join("plugin/plugin.json"), r#"{"name":"agy-memory","version":"9.9.9"}"#).unwrap();
+        fs::write(src_root.join("plugin/rules/AGENTS.md"), "new rules\n").unwrap();
+
+        let tarball = tmp.path().join("agy-memory.tar.gz");
+        assert!(
+            Command::new("tar")
+                .args(["-czf"])
+                .arg(&tarball)
+                .arg("-C")
+                .arg(&src_root)
+                .args(["bin", "plugin"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sha = hex::encode(Sha256::digest(fs::read(&tarball).unwrap()));
+
+        let user_dir = tmp.path().join("home/.local/bin");
+        let sys_dir = tmp.path().join("usr/local/bin");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+        let real_bin = user_dir.join("agy-memory");
+        fs::write(&real_bin, "#!/bin/sh\necho 'agy-memory 0.1.5'\n").unwrap();
+        fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let sys_link = sys_dir.join("agy-memory");
+        symlink(&real_bin, &sys_link).unwrap();
+
+        let plugin_dir = tmp.path().join("plugins/agy-memory");
+        fs::create_dir_all(plugin_dir.join("rules")).unwrap();
+        fs::write(plugin_dir.join("rules/AGENTS.md"), "old rules\n").unwrap();
+
+        // Lock down symlink directory to simulate root-owned `/usr/local/bin`.
+        fs::set_permissions(&sys_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let out = install_agy_memory_from_tarball(&tarball, &sha, &sys_link, Some(&plugin_dir), &["--version"]).unwrap();
+        assert_eq!(out, "agy-memory 9.9.9");
+        assert!(fs::symlink_metadata(&sys_link).unwrap().file_type().is_symlink());
+        let link_out = Command::new(&sys_link).arg("--version").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&link_out.stdout).trim(), "agy-memory 9.9.9");
+
+        // Post-install smoke failure rolls back the underlying binary while preserving the symlink.
+        let marker = tmp.path().join("checked-once-symlink");
+        fs::write(
+            &new_bin,
+            format!(
+                "#!/bin/sh\nif [ ! -f \"{}\" ]; then touch \"{}\"; echo ok; exit 0; fi\nexit 1\n",
+                marker.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(src_root.join("plugin/rules/AGENTS.md"), "broken rules\n").unwrap();
+        let bad_tar = tmp.path().join("bad-symlink.tar.gz");
+        assert!(
+            Command::new("tar")
+                .args(["-czf"])
+                .arg(&bad_tar)
+                .arg("-C")
+                .arg(&src_root)
+                .args(["bin", "plugin"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bad_sha = hex::encode(Sha256::digest(fs::read(&bad_tar).unwrap()));
+        let fail = install_agy_memory_from_tarball_detailed(
+            &bad_tar,
+            &bad_sha,
+            &sys_link,
+            Some(&plugin_dir),
+            &["--version"],
+        )
+        .unwrap_err();
+        assert!(fail.rolled_back);
+        assert!(fs::symlink_metadata(&sys_link).unwrap().file_type().is_symlink());
+        let rolled_out = Command::new(&sys_link).arg("--version").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&rolled_out.stdout).trim(), "agy-memory 9.9.9");
+        assert!(fs::read_to_string(plugin_dir.join("rules/AGENTS.md")).unwrap().contains("new rules"));
+
+        fs::set_permissions(&sys_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn apply_agy_memory_update_preflight_rejects_unwritable_dir_before_download() {
+        let tmp = TempDir::new().unwrap();
+        if fs::metadata(tmp.path()).map(|m| m.uid() == 0).unwrap_or(false) {
+            return;
+        }
+        let mut ctx = Ctx::for_home(tmp.path());
+        ctx.update_repo = "owner/repo".into();
+
+        let ro_dir = tmp.path().join("usr/local/bin");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_bin = ro_dir.join("agy-memory");
+        fs::write(&ro_bin, "#!/bin/sh\necho 'agy-memory 0.1.0'\n").unwrap();
+        fs::set_permissions(&ro_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let asset_name = platform_asset_name().unwrap().to_string();
+        let (base, handle) = spawn_mock_http_server(1, move |_m, path, _r| {
+            if path == "/repos/owner/repo/releases/latest" {
+                let body = serde_json::json!({
+                    "tag_name": "v9.9.9",
+                    "target_commitish": "main",
+                    "assets": [
+                        {"name": asset_name, "browser_download_url": "http://127.0.0.1:1/never-fetched.tar.gz"},
+                        {"name": "SHA256SUMS.txt", "browser_download_url": "http://127.0.0.1:1/never-fetched.txt"}
+                    ]
+                })
+                .to_string();
+                return format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        });
+
+        let res = apply_agy_memory_update_with_bases(
+            &ctx,
+            Some("stable"),
+            false,
+            &base,
+            None,
+            None,
+            Some(&ro_bin),
+        )
+        .unwrap();
+        let reqs = handle.join().unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(reqs.len(), 1, "preflight must fail before downloading assets");
+        assert!(!res.ok);
+        assert!(!res.updated);
+        assert!(!res.rolled_back);
+        assert!(res.message.contains("无写权限"), "{}", res.message);
+        assert!(res.message.contains("ln -sfn \"$HOME/.local/bin/agy-memory\""), "{}", res.message);
+        let state = load_update_state(&ctx);
+        assert_eq!(state.last_status.as_deref(), Some("permission_denied"));
+    }
+
+    #[test]
+    fn apply_engram_update_follows_symlink_and_preflights_unwritable_dir() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let mut ctx = Ctx::for_home(tmp.path());
+
+        let (os, arch) = engram_asset_os_arch().unwrap();
+        let asset_name = format!("engram_9.9.9_{os}_{arch}.tar.gz");
+        let stage_src = tmp.path().join("engram-src");
+        fs::create_dir_all(&stage_src).unwrap();
+        let staged_engram = stage_src.join("engram");
+        fs::write(&staged_engram, "#!/bin/sh\necho 'engram v9.9.9'\n").unwrap();
+        fs::set_permissions(&staged_engram, fs::Permissions::from_mode(0o755)).unwrap();
+        let tarball_file = tmp.path().join(&asset_name);
+        assert!(
+            Command::new("tar")
+                .args(["-czf"])
+                .arg(&tarball_file)
+                .arg("-C")
+                .arg(&stage_src)
+                .arg("engram")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let tar_bytes = fs::read(&tarball_file).unwrap();
+        let sha = hex::encode(Sha256::digest(&tar_bytes));
+        let sums_body = format!("{sha}  {asset_name}\n");
+
+        // Part A: symlink inside a read-only directory updates the user-writable target cleanly.
+        let user_dir = tmp.path().join("home/.local/bin");
+        let sys_dir = tmp.path().join("usr/local/bin");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+        let real_engram = user_dir.join("engram");
+        fs::write(&real_engram, "#!/bin/sh\necho 'engram v1.0.0'\n").unwrap();
+        fs::set_permissions(&real_engram, fs::Permissions::from_mode(0o755)).unwrap();
+        let sys_link = sys_dir.join("engram");
+        symlink(&real_engram, &sys_link).unwrap();
+        fs::set_permissions(&sys_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        ctx.engram_bin_override = Some(sys_link.clone());
+
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let asset_name_srv = asset_name.clone();
+        let base_srv = base.clone();
+        let tar_bytes_srv = tar_bytes.clone();
+        let sums_srv = sums_body.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                if path == "/repos/Gentleman-Programming/engram/releases/latest" {
+                    let body = serde_json::json!({
+                        "tag_name": "v9.9.9",
+                        "assets": [
+                            {"name": "checksums.txt", "browser_download_url": format!("{base_srv}/checksums.txt")},
+                            {"name": asset_name_srv, "browser_download_url": format!("{base_srv}/{asset_name_srv}")}
+                        ]
+                    })
+                    .to_string();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                } else if path == "/checksums.txt" {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sums_srv.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(sums_srv.as_bytes());
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        tar_bytes_srv.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&tar_bytes_srv);
+                }
+            }
+        });
+
+        let ok_res = apply_engram_update_with_api_base(&ctx, false, &base).unwrap();
+        srv.join().unwrap();
+        assert!(ok_res.ok && ok_res.updated, "{ok_res:?}");
+        assert!(fs::symlink_metadata(&sys_link).unwrap().file_type().is_symlink());
+        let ver_out = Command::new(&sys_link).arg("version").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "engram v9.9.9");
+
+        // Part B: direct unwritable file fails preflight before any download request.
+        fs::set_permissions(&sys_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if !fs::metadata(tmp.path()).map(|m| m.uid() == 0).unwrap_or(false) {
+            let ro_dir = tmp.path().join("ro-engram");
+            fs::create_dir_all(&ro_dir).unwrap();
+            let ro_engram = ro_dir.join("engram");
+            fs::write(&ro_engram, "#!/bin/sh\necho 'engram v1.0.0'\n").unwrap();
+            fs::set_permissions(&ro_engram, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            ctx.engram_bin_override = Some(ro_engram);
+
+            let (ro_base, ro_handle) = spawn_mock_http_server(1, move |_m, _p, _r| {
+                let body = serde_json::json!({
+                    "tag_name": "v9.9.9",
+                    "assets": [
+                        {"name": "checksums.txt", "browser_download_url": "http://127.0.0.1:1/never.txt"},
+                        {"name": asset_name, "browser_download_url": "http://127.0.0.1:1/never.tar.gz"}
+                    ]
+                })
+                .to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            });
+            let fail_res = apply_engram_update_with_api_base(&ctx, false, &ro_base).unwrap();
+            let reqs = ro_handle.join().unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(!fail_res.ok);
+            assert!(!fail_res.rolled_back);
+            assert!(fail_res.message.contains("ln -sfn \"$HOME/.local/bin/engram\""), "{}", fail_res.message);
+        }
     }
 }

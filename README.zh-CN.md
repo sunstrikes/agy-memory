@@ -15,8 +15,8 @@
 ```text
 请在本机安装 Antigravity 插件 agy-memory（https://github.com/sunstrikes/agy-memory）：
 1. 检测当前操作系统和 CPU 架构（预编译 Release 支持 linux/x86_64 和 macos/arm64）。
-2. 从 `Gentleman-Programming/engram` 下载最新 Release，用 `checksums.txt` 校验 SHA-256，安装 `engram` 到 `/usr/local/bin/engram`。
-3. 从 `sunstrikes/agy-memory` 下载最新 Release 压缩包，用 `SHA256SUMS.txt` 校验 SHA-256，安装 `bin/agy-memory` 到 `/usr/local/bin/agy-memory`。（如果当前平台没有对应预编译包，请克隆仓库并用 `npm --prefix ui ci && npm --prefix ui run build && cargo build --release -p agy-memory-cli` 从源码构建。）
+2. 从 `Gentleman-Programming/engram` 下载最新 Release，用 `checksums.txt` 校验 SHA-256，将 `engram` 安装到 `~/.local/bin/engram`，并建立软链 `/usr/local/bin/engram -> ~/.local/bin/engram`。
+3. 从 `sunstrikes/agy-memory` 下载最新 Release 压缩包，用 `SHA256SUMS.txt` 校验 SHA-256，将 `bin/agy-memory` 安装到 `~/.local/bin/agy-memory`，并建立软链 `/usr/local/bin/agy-memory -> ~/.local/bin/agy-memory`（真实二进制放在用户可写目录，确保后续面板一键更新与后台自动更新无需 `sudo`）。（如果当前平台没有对应预编译包，请克隆仓库并用 `npm --prefix ui ci && npm --prefix ui run build && cargo build --release -p agy-memory-cli` 从源码构建。）
 4. 执行 `agy plugin validate --strict <插件目录>` 和 `agy plugin install <插件目录>`。
 5. 用 `engram version`、`agy-memory --version`、`agy plugin list`、`agy-memory status --cwd .` 验证并简洁汇报结果。
 ```
@@ -33,7 +33,10 @@ case "${OS}/${ARCH}" in
 esac
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+BIN_DIR="${HOME}/.local/bin"
+mkdir -p "${BIN_DIR}"
 SUDO=""; [ -w /usr/local/bin ] || SUDO="sudo"
+$SUDO mkdir -p /usr/local/bin
 
 sha256_check() {
   local actual
@@ -63,13 +66,15 @@ ENGRAM_TAR="$(fetch_asset Gentleman-Programming/engram "$ENGRAM_SUFFIX" "$TMP")"
 ENGRAM_SUMS="$(fetch_asset Gentleman-Programming/engram "checksums.txt" "$TMP")"
 sha256_check "${TMP}/${ENGRAM_TAR}" "$(awk -v f="$ENGRAM_TAR" '$2==f || $2=="*"f {print $1; exit}' "${TMP}/${ENGRAM_SUMS}")"
 mkdir -p "${TMP}/engram" && tar -xzf "${TMP}/${ENGRAM_TAR}" -C "${TMP}/engram"
-$SUDO install -m 0755 "$(find "${TMP}/engram" -type f -name engram | head -n1)" /usr/local/bin/engram
+install -m 0755 "$(find "${TMP}/engram" -type f -name engram | head -n1)" "${BIN_DIR}/engram"
+$SUDO ln -sfn "${BIN_DIR}/engram" /usr/local/bin/engram
 
 AGY_TAR="$(fetch_asset sunstrikes/agy-memory "agy-memory-${AGY_TARGET}.tar.gz" "$TMP")"
 AGY_SUMS="$(fetch_asset sunstrikes/agy-memory "SHA256SUMS.txt" "$TMP")"
 sha256_check "${TMP}/${AGY_TAR}" "$(awk -v f="$AGY_TAR" '$2==f || $2=="*"f {print $1; exit}' "${TMP}/${AGY_SUMS}")"
 mkdir -p "${TMP}/agy" && tar -xzf "${TMP}/${AGY_TAR}" -C "${TMP}/agy"
-$SUDO install -m 0755 "${TMP}/agy/bin/agy-memory" /usr/local/bin/agy-memory
+install -m 0755 "${TMP}/agy/bin/agy-memory" "${BIN_DIR}/agy-memory"
+$SUDO ln -sfn "${BIN_DIR}/agy-memory" /usr/local/bin/agy-memory
 
 agy plugin validate --strict "${TMP}/agy/plugin"
 agy plugin install "${TMP}/agy/plugin"
@@ -84,11 +89,24 @@ engram version && agy-memory --version && agy plugin list
 git clone https://github.com/sunstrikes/agy-memory.git && cd agy-memory
 npm --prefix ui ci && npm --prefix ui run build
 cargo build --release -p agy-memory-cli
-install -m 0755 target/release/agy-memory /usr/local/bin/agy-memory
+mkdir -p "${HOME}/.local/bin"
+install -m 0755 target/release/agy-memory "${HOME}/.local/bin/agy-memory"
+SUDO=""; [ -w /usr/local/bin ] || SUDO="sudo"
+$SUDO mkdir -p /usr/local/bin && $SUDO ln -sfn "${HOME}/.local/bin/agy-memory" /usr/local/bin/agy-memory
 agy plugin validate --strict "$PWD" && agy plugin install "$PWD"
 ```
 
 安装完成后，`agy plugin list` 中 `agy-memory` 应显示 `1 skill, 2 agents, 1 rule, 2 MCP servers, 1 hook`。
+
+> **旧版本直接装在 root 所有的 `/usr/local/bin`？** 执行一次迁移即可免密使用面板一键更新与后台自动更新：
+> ```bash
+> mkdir -p "$HOME/.local/bin"
+> for bin in agy-memory engram; do
+>   if [ -f "/usr/local/bin/$bin" ] && [ ! -L "/usr/local/bin/$bin" ]; then
+>     cp "/usr/local/bin/$bin" "$HOME/.local/bin/$bin" && chmod 0755 "$HOME/.local/bin/$bin" && sudo ln -sfn "$HOME/.local/bin/$bin" "/usr/local/bin/$bin"
+>   fi
+> done
+> ```
 
 ## 功能与使用
 

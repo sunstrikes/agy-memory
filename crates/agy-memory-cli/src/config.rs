@@ -1460,15 +1460,22 @@ impl Ctx {
         self.memory_paths().project_dir(repo_id)
     }
 
-    /// Resolve the `engram` binary: explicit override, the default install
-    /// location, then `$PATH`.
+    /// Resolve the `engram` binary: explicit override, `/usr/local/bin/engram`,
+    /// `~/.local/bin/engram`, then `$PATH`.
     pub fn engram_bin(&self) -> Option<PathBuf> {
+        self.engram_bin_with_default(Path::new(DEFAULT_ENGRAM_BIN))
+    }
+
+    fn engram_bin_with_default(&self, default_bin: &Path) -> Option<PathBuf> {
         if let Some(bin) = &self.engram_bin_override {
             return is_executable(bin).then(|| bin.clone());
         }
-        let default = PathBuf::from(DEFAULT_ENGRAM_BIN);
-        if is_executable(&default) {
-            return Some(default);
+        if is_executable(default_bin) {
+            return Some(default_bin.to_path_buf());
+        }
+        let user_local = self.home.join(".local/bin/engram");
+        if is_executable(&user_local) {
+            return Some(user_local);
         }
         let path = env::var_os("PATH")?;
         env::split_paths(&path)
@@ -2001,5 +2008,20 @@ mod tests {
         let sanitized = load_config_state_with_env(&cfg_path, |_| None);
         assert_eq!(sanitized.effective.auto_consolidate.min_idle_minutes, MAX_MIN_IDLE_MINUTES);
         assert_eq!(sanitized.effective.auto_consolidate.max_fail_count, DEFAULT_MAX_FAIL_COUNT);
+    }
+
+    #[test]
+    fn engram_bin_falls_back_to_user_local_bin() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let ctx = Ctx::for_home(tmp.path());
+        let missing_default = tmp.path().join("usr/local/bin/engram");
+
+        let user_bin = tmp.path().join(".local/bin/engram");
+        fs::create_dir_all(user_bin.parent().unwrap()).unwrap();
+        fs::write(&user_bin, "#!/bin/sh\necho 'engram v3.9.0'\n").unwrap();
+        fs::set_permissions(&user_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(ctx.engram_bin_with_default(&missing_default), Some(user_bin));
     }
 }

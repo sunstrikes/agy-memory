@@ -32,6 +32,7 @@ export interface ConfigViewModel {
   gatewayProbe: GatewayProbeResult | null;
   fetchingGatewayModels: boolean;
   updateCheck: UpdateCheckResult | null;
+  updateFeedback: { ok: boolean; target: 'agy_memory' | 'engram'; message: string } | null;
   checkingUpdate: boolean;
   updatingTarget: 'agy_memory' | 'engram' | null;
   restarting: boolean;
@@ -1228,6 +1229,27 @@ export class ConfigTabView {
       `
       : `<div class="muted">点击「检查更新」查询 sunstrikes/agy-memory 与 engram 最新 GitHub Release。</div>`;
 
+    const persistedErr =
+      !vm.updateFeedback &&
+      chk?.last_error &&
+      (chk.last_status === 'permission_denied' ||
+        chk.last_status === 'update_failed' ||
+        chk.last_status === 'background_failed')
+        ? chk.last_error
+        : null;
+
+    const feedbackBanner = vm.updateFeedback
+      ? `<div class="banner ${vm.updateFeedback.ok ? 'banner-info' : 'banner-danger'} update-feedback">
+          ${vm.updateFeedback.ok ? ICONS.check : ICONS.warning}
+          <div class="update-feedback-body">${escapeHtml(vm.updateFeedback.message)}</div>
+        </div>`
+      : persistedErr
+        ? `<div class="banner banner-danger update-feedback">
+            ${ICONS.warning}
+            <div class="update-feedback-body">${escapeHtml(persistedErr)}</div>
+          </div>`
+        : '';
+
     return `
       <div class="update-panel">
         ${staleBanner}
@@ -1246,6 +1268,7 @@ export class ConfigTabView {
             ${vm.restarting ? '正在重启…' : '重启后端服务'}
           </button>
         </div>
+        ${feedbackBanner}
         ${summaryRows}
       </div>
     `;

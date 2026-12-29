@@ -55,45 +55,68 @@ pub enum PostResponseAction {
     ExecRestart,
 }
 
-/// Resolve the on-disk `agy-memory` binary path to check staleness and `exec()` into.
+/// `(dev, ino)` of the executable image captured at process startup so macOS
+/// (where `current_exe()` does not append ` (deleted)`) detects atomic in-place replacements.
+static STARTUP_EXE_ID: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+
+fn capture_startup_exe_id() -> Option<(u64, u64)> {
+    *STARTUP_EXE_ID.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let meta = fs::metadata(exe).ok()?;
+        Some((meta.dev(), meta.ino()))
+    })
+}
+
+/// Resolve the on-disk `agy-memory` binary path (following symlinks) to check staleness and `exec()` into.
 pub fn resolve_restart_binary() -> Result<PathBuf> {
     if let Ok(raw) = std::env::var(ENV_SELF_BIN) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+            return Ok(crate::updater::resolve_binary_target(Path::new(trimmed)));
         }
     }
     let exe = std::env::current_exe()?;
-    let raw = exe.to_string_lossy();
-    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
-        return Ok(PathBuf::from(stripped));
+    Ok(crate::updater::resolve_binary_target(&exe))
+}
+
+fn compute_binary_stale(
+    startup_id: Option<(u64, u64)>,
+    exe: Option<&Path>,
+    target: Option<&Path>,
+) -> (bool, Option<&'static str>) {
+    let deleted_suffix = exe
+        .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
+        .unwrap_or(false);
+    if deleted_suffix {
+        return (true, Some("deleted"));
     }
-    Ok(exe)
+    let Some(disk_path) = target else {
+        return (false, None);
+    };
+    let Ok(d_meta) = fs::metadata(disk_path) else {
+        return (false, None);
+    };
+    let disk_id = (d_meta.dev(), d_meta.ino());
+    if let Some(s_id) = startup_id
+        && s_id != disk_id
+    {
+        return (true, Some("replaced"));
+    }
+    if let Some(running_path) = exe
+        && let Ok(r_meta) = fs::metadata(running_path)
+        && (r_meta.dev(), r_meta.ino()) != disk_id
+    {
+        return (true, Some("replaced"));
+    }
+    (false, None)
 }
 
 /// Inspect whether the running `mcp-ui` process image differs from the on-disk binary.
 pub fn binary_runtime_status() -> Value {
     let exe = std::env::current_exe().ok();
     let target = resolve_restart_binary().ok();
-    let deleted_suffix = exe
-        .as_ref()
-        .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
-        .unwrap_or(false);
-
-    let (binary_stale, stale_reason) = if deleted_suffix {
-        (true, Some("deleted"))
-    } else if let (Some(running_path), Some(disk_path)) = (exe.as_ref(), target.as_ref()) {
-        match (fs::metadata(running_path), fs::metadata(disk_path)) {
-            (Ok(r_meta), Ok(d_meta))
-                if r_meta.dev() != d_meta.dev() || r_meta.ino() != d_meta.ino() =>
-            {
-                (true, Some("replaced"))
-            }
-            _ => (false, None),
-        }
-    } else {
-        (false, None)
-    };
+    let (binary_stale, stale_reason) =
+        compute_binary_stale(capture_startup_exe_id(), exe.as_deref(), target.as_deref());
 
     json!({
         "running_version": SERVER_VERSION,
@@ -1847,6 +1870,7 @@ fn exec_restart(framing: Framing) -> io::Error {
 
 /// Entrypoint for `agy-memory mcp-ui`.
 pub fn run_stdio_server(ctx: &Ctx) -> Result<()> {
+    let _ = capture_startup_exe_id();
     if let Ok(tag) = std::env::var(ENV_MCP_UI_RESTARTED) {
         // SAFETY: `run_stdio_server` runs single-threaded at process start before any worker threads exist.
         unsafe { std::env::remove_var(ENV_MCP_UI_RESTARTED) };
@@ -2269,5 +2293,41 @@ mod tests {
         assert!(by_id[&2]["result"]["structuredContent"]["ok"].is_boolean());
         assert_eq!(by_id[&3]["result"], json!({}));
         assert_eq!(by_id[&4]["result"]["contents"][0]["uri"], UI_RESOURCE_URI);
+    }
+
+    #[test]
+    fn compute_binary_stale_detects_atomic_replacement_through_symlink() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let real_dir = tmp.path().join("user-bin");
+        let link_dir = tmp.path().join("sys-bin");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&link_dir).unwrap();
+
+        let real_bin = real_dir.join("agy-memory");
+        fs::write(&real_bin, b"v1").unwrap();
+        let link_bin = link_dir.join("agy-memory");
+        symlink(&real_bin, &link_bin).unwrap();
+
+        let resolved = crate::updater::resolve_binary_target(&link_bin);
+        let initial_meta = fs::metadata(&resolved).unwrap();
+        let startup_id = Some((initial_meta.dev(), initial_meta.ino()));
+        assert_eq!(
+            compute_binary_stale(startup_id, Some(&link_bin), Some(&resolved)),
+            (false, None)
+        );
+
+        // Atomic rename creates a new inode while keeping the symlink path identical.
+        let tmp_new = real_dir.join(".agy-memory.tmp");
+        fs::write(&tmp_new, b"v2").unwrap();
+        fs::rename(&tmp_new, &real_bin).unwrap();
+        assert_eq!(
+            compute_binary_stale(startup_id, Some(&link_bin), Some(&resolved)),
+            (true, Some("replaced"))
+        );
+        assert_eq!(
+            compute_binary_stale(startup_id, Some(Path::new("/tmp/agy-memory (deleted)")), Some(&resolved)),
+            (true, Some("deleted"))
+        );
     }
 }

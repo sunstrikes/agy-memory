@@ -117,6 +117,7 @@ class AgyMemoryApp {
   private gatewayProbe: GatewayProbeResult | null = null;
   private fetchingGatewayModels = false;
   private updateCheck: UpdateCheckResult | null = null;
+  private updateFeedback: { ok: boolean; target: 'agy_memory' | 'engram'; message: string } | null = null;
   private checkingUpdate = false;
   private updatingTarget: 'agy_memory' | 'engram' | null = null;
   private restartingServer = false;
@@ -661,6 +662,7 @@ class AgyMemoryApp {
       gatewayProbe: this.gatewayProbe,
       fetchingGatewayModels: this.fetchingGatewayModels,
       updateCheck: this.updateCheck,
+      updateFeedback: this.updateFeedback,
       checkingUpdate: this.checkingUpdate,
       updatingTarget: this.updatingTarget,
       restarting: this.restartingServer,
@@ -1651,10 +1653,12 @@ class AgyMemoryApp {
 
   private async applyUpdate(target: 'agy_memory' | 'engram', channel: UpdateChannel): Promise<void> {
     this.updatingTarget = target;
+    this.updateFeedback = null;
     if (this.activeTab === 'config') this.renderActiveTab();
     try {
       const res = await this.bridge.applyUpdate({ target, channel });
       this.updatingTarget = null;
+      this.updateFeedback = { ok: res.ok, target, message: res.message };
       if (this.activeTab === 'config') this.renderActiveTab();
       this.toast.show(res.message, res.ok ? 'success' : 'error', 5500);
       if (res.ok && res.updated) {
@@ -1665,8 +1669,10 @@ class AgyMemoryApp {
       }
     } catch (err) {
       this.updatingTarget = null;
+      const msg = `更新失败：${err instanceof Error ? err.message : String(err)}`;
+      this.updateFeedback = { ok: false, target, message: msg };
       if (this.activeTab === 'config') this.renderActiveTab();
-      this.toast.show(`更新失败：${err instanceof Error ? err.message : String(err)}`, 'error', 5500);
+      this.toast.show(msg, 'error', 5500);
     }
   }
 
