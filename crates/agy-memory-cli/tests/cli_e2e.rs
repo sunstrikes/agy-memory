@@ -54,6 +54,12 @@ impl Env {
             .env("AGY_MEMORY_AUTO_UPDATE", "0")
             .env("AGY_MEMORY_ENGRAM_BIN", self.engram_bin.clone().unwrap_or_else(|| self.home.join("no-engram")))
             .current_dir(&self.home);
+        #[cfg(windows)]
+        for key in ["SystemRoot", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "COMSPEC"] {
+            if let Some(val) = std::env::var_os(key) {
+                c.env(key, val);
+            }
+        }
         c
     }
 
@@ -2502,13 +2508,13 @@ fn external_sessions_scan_import_consolidate_forget_and_auto_toggle_e2e() {
         &claude_path,
         format!(
             concat!(
-                r#"{{"type":"user","sessionId":"{id}","cwd":"{cwd}","gitBranch":"feat/cc","timestamp":"2026-12-20T10:00:00Z","message":{{"role":"user","content":"<system-reminder>drop</system-reminder>Investigate dataloader stall with key {secret}"}}}}"#, "\n",
+                r#"{{"type":"user","sessionId":"{id}","cwd":{cwd},"gitBranch":"feat/cc","timestamp":"2026-12-20T10:00:00Z","message":{{"role":"user","content":"<system-reminder>drop</system-reminder>Investigate dataloader stall with key {secret}"}}}}"#, "\n",
                 r#"{{"type":"user","sessionId":"{id}","isSidechain":true,"timestamp":"2026-12-20T10:00:01Z","message":{{"role":"user","content":"sidechain noise"}}}}"#, "\n",
                 r#"{{"type":"assistant","sessionId":"{id}","timestamp":"2026-12-20T10:00:05Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Fixed dataloader worker queue backpressure."}}]}}}}"#, "\n",
                 r#"{{"type":"custom-title","customTitle":"Fix dataloader backpressure"}}"#, "\n"
             ),
             id = claude_id,
-            cwd = repo_str,
+            cwd = repo_json,
             secret = SECRET_OPENAI
         ),
     )
