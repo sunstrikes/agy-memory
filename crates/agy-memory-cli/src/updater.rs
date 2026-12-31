@@ -608,7 +608,8 @@ fn curl_request(req: &HttpRequest<'_>) -> Result<HttpResponse> {
         cmd.arg("-L");
     }
     if req.method.eq_ignore_ascii_case("HEAD") {
-        cmd.args(["-I", "-o", "/dev/null"]);
+        let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        cmd.args(["-I", "-o", null_dev]);
     }
     if req.token.is_some() {
         cmd.args(["-K", "-"]);
