@@ -1118,9 +1118,14 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, String) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let Ok(cloned) = stream.try_clone() else {
+        return (String::new(), String::new(), String::new());
+    };
+    let mut reader = BufReader::new(cloned);
     let mut req_line = String::new();
-    reader.read_line(&mut req_line).unwrap();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return (String::new(), String::new(), String::new());
+    }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
@@ -1128,7 +1133,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, Strin
     let mut expect_continue = false;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap() == 0 {
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
             break;
         }
         let trimmed = line.trim();
@@ -1150,7 +1155,9 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, Strin
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
         use std::io::Read;
-        reader.read_exact(&mut body).unwrap();
+        if reader.read_exact(&mut body).is_err() {
+            return (String::new(), String::new(), String::new());
+        }
     }
     (method, path, String::from_utf8_lossy(&body).into_owned())
 }
@@ -1166,8 +1173,9 @@ fn send_http_json(stream: &mut std::net::TcpStream, status: u16, body: &str) {
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes()).unwrap();
+    let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn start_mock_gateway<F>(handler: F) -> (String, std::thread::JoinHandle<()>)
@@ -2481,6 +2489,7 @@ fn set_age(path: &Path, age: Duration) {
 fn external_sessions_scan_import_consolidate_forget_and_auto_toggle_e2e() {
     let env = Env::new();
     let repo_str = env.repo.to_str().unwrap();
+    let repo_json = serde_json::to_string(repo_str).unwrap();
     let repo_id = env.repo_id();
 
     // 1. Seed Claude Code: 1 real session (with sidechain + secret) + 1 subagent file.
@@ -2523,7 +2532,7 @@ fn external_sessions_scan_import_consolidate_forget_and_auto_toggle_e2e() {
     let dsh_s1_path = dsh_s1_dir.join("session.v4.jsonl.zstd");
     let mut dsh_bytes = Vec::new();
     dsh_bytes.extend_from_slice(&zstd_frame(&format!(
-        r#"{{"type":"session","version":4,"id":"dsh-main-1","cwd":"{repo_str}","createdAt":1798100000000}}"#
+        r#"{{"type":"session","version":4,"id":"dsh-main-1","cwd":{repo_json},"createdAt":1798100000000}}"#
     )));
     dsh_bytes.extend_from_slice(&zstd_frame(
         r#"{"type":"user/message","time":1798100010000,"data":{"content":[{"type":"text","text":"Profile GPU kernel occupancy"}],"source":{"kind":"user"}}}"#,
@@ -2540,7 +2549,7 @@ fn external_sessions_scan_import_consolidate_forget_and_auto_toggle_e2e() {
     let dsh_recent_path = dsh_recent_dir.join("session.v4.jsonl.zstd");
     let mut rec_bytes = Vec::new();
     rec_bytes.extend_from_slice(&zstd_frame(&format!(
-        r#"{{"type":"session","version":4,"id":"dsh-recent-2","cwd":"{repo_str}","createdAt":1798200000000}}"#
+        r#"{{"type":"session","version":4,"id":"dsh-recent-2","cwd":{repo_json},"createdAt":1798200000000}}"#
     )));
     rec_bytes.extend_from_slice(&zstd_frame(
         r#"{"type":"user/message","time":1798200010000,"data":{"content":[{"type":"text","text":"Just finished quick check"}],"source":{"kind":"user"}}}"#,
@@ -2550,7 +2559,7 @@ fn external_sessions_scan_import_consolidate_forget_and_auto_toggle_e2e() {
 
     let mut mig_bytes = Vec::new();
     mig_bytes.extend_from_slice(&zstd_frame(&format!(
-        r#"{{"type":"session","version":4,"id":"dsh-migrated-3","cwd":"{repo_str}","createdAt":1798100000000}}"#
+        r#"{{"type":"session","version":4,"id":"dsh-migrated-3","cwd":{repo_json},"createdAt":1798100000000}}"#
     )));
     mig_bytes.extend_from_slice(&zstd_frame(
         r#"{"type":"system/message","data":{"message":{"source":"dsh-tui-migrate"}}}"#,
@@ -2564,7 +2573,7 @@ fn external_sessions_scan_import_consolidate_forget_and_auto_toggle_e2e() {
 
     let mut sub_bytes = Vec::new();
     sub_bytes.extend_from_slice(&zstd_frame(&format!(
-        r#"{{"type":"session","version":4,"id":"dsh-sub-4","cwd":"{repo_str}","origin":"subagent","createdAt":1798100000000}}"#
+        r#"{{"type":"session","version":4,"id":"dsh-sub-4","cwd":{repo_json},"origin":"subagent","createdAt":1798100000000}}"#
     )));
     sub_bytes.extend_from_slice(&zstd_frame(
         r#"{"type":"user/message","data":{"content":[{"type":"text","text":"Subagent noise"}],"source":{"kind":"user"}}}"#,
@@ -2785,7 +2794,7 @@ fn external_sessions_scan_import_consolidate_forget_and_auto_toggle_e2e() {
     fs::write(
         &claude_path2,
         format!(
-            r#"{{"type":"user","sessionId":"{claude_id2}","cwd":"{repo_str}","timestamp":"2026-12-21T10:00:00Z","message":{{"role":"user","content":"Add benchmark guardrails"}}}}"#
+            r#"{{"type":"user","sessionId":"{claude_id2}","cwd":{repo_json},"timestamp":"2026-12-21T10:00:00Z","message":{{"role":"user","content":"Add benchmark guardrails"}}}}"#
         ),
     )
     .unwrap();
@@ -2810,6 +2819,7 @@ fn external_sessions_scan_import_consolidate_forget_and_auto_toggle_e2e() {
 fn mcp_ui_external_import_tools_and_preview_boundary_e2e() {
     let env = Env::new();
     let repo_str = env.repo.to_str().unwrap();
+    let repo_json = serde_json::to_string(repo_str).unwrap();
 
     let claude_dir = env.home.join(".claude/projects/-demo");
     fs::create_dir_all(&claude_dir).unwrap();
@@ -2817,7 +2827,7 @@ fn mcp_ui_external_import_tools_and_preview_boundary_e2e() {
     fs::write(
         &cc_path,
         format!(
-            r#"{{"type":"user","sessionId":"ui-cc-1","cwd":"{repo_str}","timestamp":"2026-12-20T09:00:00Z","message":{{"role":"user","content":"Check token {SECRET_GITHUB}"}}}}
+            r#"{{"type":"user","sessionId":"ui-cc-1","cwd":{repo_json},"timestamp":"2026-12-20T09:00:00Z","message":{{"role":"user","content":"Check token {SECRET_GITHUB}"}}}}
 {{"type":"assistant","sessionId":"ui-cc-1","timestamp":"2026-12-20T09:00:05Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Token verified safely."}}]}}}}
 "#
         ),
