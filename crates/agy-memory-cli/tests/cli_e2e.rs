@@ -761,6 +761,7 @@ fn config_persistence_dynamic_models_and_session_summary_counting_e2e() {
     assert_eq!(st["models"]["manual"], json!("pro"));
 }
 
+#[cfg(unix)]
 fn write_mock_engram_bin(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("mock-engram");
@@ -842,6 +843,7 @@ else:
     path
 }
 
+#[cfg(unix)]
 #[test]
 fn mcp_ui_stdio_jsonrpc_full_e2e() {
     let env = Env::new();
@@ -2297,6 +2299,7 @@ fn forget_permanent_tombstone_and_reset_keep_extensions_e2e() {
     assert!(!env.memory_root().join("extensions").exists(), "default reset all must wipe extensions/");
 }
 
+#[cfg(unix)]
 #[test]
 fn engram_lowercase_topic_key_mixed_case_hash4_regression_e2e() {
     // Run against both real engram 3.9.0 (if installed) and our lowercasing mock-engram so

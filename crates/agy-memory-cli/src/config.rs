@@ -1473,13 +1473,14 @@ impl Ctx {
         if is_executable(default_bin) {
             return Some(default_bin.to_path_buf());
         }
-        let user_local = self.home.join(".local/bin/engram");
+        let bin_name = if cfg!(windows) { "engram.exe" } else { "engram" };
+        let user_local = self.home.join(".local/bin").join(bin_name);
         if is_executable(&user_local) {
             return Some(user_local);
         }
         let path = env::var_os("PATH")?;
         env::split_paths(&path)
-            .map(|dir| dir.join("engram"))
+            .map(|dir| dir.join(bin_name))
             .find(|candidate| is_executable(candidate))
     }
 
@@ -1506,11 +1507,17 @@ pub fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata()
         .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
 }
 
 #[cfg(test)]
@@ -2010,6 +2017,7 @@ mod tests {
         assert_eq!(sanitized.effective.auto_consolidate.max_fail_count, DEFAULT_MAX_FAIL_COUNT);
     }
 
+    #[cfg(unix)]
     #[test]
     fn engram_bin_falls_back_to_user_local_bin() {
         use std::os::unix::fs::PermissionsExt;

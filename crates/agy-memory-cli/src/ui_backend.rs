@@ -3181,6 +3181,7 @@ mod tests {
         conn
     }
 
+    #[cfg(unix)]
     fn write_mock_engram_bin(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("mock-engram");
@@ -3245,6 +3246,7 @@ else:
         path
     }
 
+    #[cfg(unix)]
     #[test]
     fn memory_lifecycle_pinned_guard_and_fts5_integrity() {
         let tmp = TempDir::new().unwrap();
@@ -3840,6 +3842,7 @@ else:
         assert_eq!(resolve_trigger_cwd(&ctx, Some(&ws_dir)), ws_dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn handbook_path_traversal_rollout_delete_leaves_dirty_diff_and_returns_audit_runs() {
         use codex_memory_core::workspace::{commit_baseline, ensure_git_repo};

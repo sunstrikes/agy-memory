@@ -1146,6 +1146,7 @@ mod tests {
         assert!(cleaned.contains("item under; thread_id=s1_alt"), "{cleaned}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn forget_matches_mixed_case_hash4_against_engram_lowercased_topic_keys() {
         use std::os::unix::fs::PermissionsExt;

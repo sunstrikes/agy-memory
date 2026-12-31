@@ -19,8 +19,16 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: linux-x86_64
+            archive: tar.gz
+            bin_ext: ''
           - os: macos-26
             target: darwin-arm64
+            archive: tar.gz
+            bin_ext: ''
+          - os: windows-latest
+            target: windows-x86_64
+            archive: zip
+            bin_ext: '.exe'
 
     steps:
       - name: Checkout
@@ -71,7 +79,8 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p agy-memory-cli
 
-      - name: Assemble release archive
+      - name: Assemble release archive (Unix)
+        if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           set -euo pipefail
@@ -79,8 +88,8 @@ jobs:
           rm -rf "$STAGE"
           mkdir -p "$STAGE/bin" "$STAGE/plugin/rules" "$STAGE/plugin/skills/consolidate-memory" "$STAGE/plugin/agents"
 
-          cp target/release/agy-memory "$STAGE/bin/agy-memory"
-          chmod 0755 "$STAGE/bin/agy-memory"
+          cp "target/release/agy-memory${{ matrix.bin_ext }}" "$STAGE/bin/agy-memory${{ matrix.bin_ext }}"
+          chmod 0755 "$STAGE/bin/agy-memory${{ matrix.bin_ext }}"
 
           cp plugin.json hooks.json mcp_config.json LICENSE README.md "$STAGE/plugin/"
           cp rules/AGENTS.md "$STAGE/plugin/rules/AGENTS.md"
@@ -89,11 +98,35 @@ jobs:
 
           tar -czf "dist/agy-memory-${{ matrix.target }}.tar.gz" -C "$STAGE" bin plugin
 
+      - name: Assemble release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "dist/agy-memory-${{ matrix.target }}"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path `
+            "$stage/bin", `
+            "$stage/plugin/rules", `
+            "$stage/plugin/skills/consolidate-memory", `
+            "$stage/plugin/agents" | Out-Null
+
+          Copy-Item "target/release/agy-memory${{ matrix.bin_ext }}" "$stage/bin/agy-memory${{ matrix.bin_ext }}"
+
+          Copy-Item plugin.json, hooks.json, mcp_config.json, LICENSE, README.md "$stage/plugin/"
+          Copy-Item rules/AGENTS.md "$stage/plugin/rules/AGENTS.md"
+          Copy-Item skills/consolidate-memory/SKILL.md "$stage/plugin/skills/consolidate-memory/SKILL.md"
+          Copy-Item agents/agy-memory-phase1-extractor.md, agents/agy-memory-phase2-consolidator.md "$stage/plugin/agents/"
+
+          $zipPath = "dist/agy-memory-${{ matrix.target }}.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path "$stage/bin", "$stage/plugin" -DestinationPath $zipPath
+
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4
         with:
           name: agy-memory-${{ matrix.target }}
-          path: dist/agy-memory-${{ matrix.target }}.tar.gz
+          path: dist/agy-memory-${{ matrix.target }}.${{ matrix.archive }}
 
   publish:
     name: Publish GitHub Release
@@ -114,7 +147,13 @@ jobs:
         working-directory: artifacts
         run: |
           set -euo pipefail
-          sha256sum agy-memory-*.tar.gz > SHA256SUMS.txt
+          shopt -s nullglob
+          archives=(agy-memory-*.tar.gz agy-memory-*.zip)
+          if [[ ${#archives[@]} -eq 0 ]]; then
+            echo "::error::No release archives found in artifacts/"
+            exit 1
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Detect prerelease tag
@@ -132,6 +171,7 @@ jobs:
         with:
           files: |
             artifacts/agy-memory-*.tar.gz
+            artifacts/agy-memory-*.zip
             artifacts/SHA256SUMS.txt
           prerelease: ${{ steps.meta.outputs.prerelease }}
           generate_release_notes: true

@@ -1693,6 +1693,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn engram_delete_args_and_timeout_with_mock_script() {
         use std::os::unix::fs::PermissionsExt;

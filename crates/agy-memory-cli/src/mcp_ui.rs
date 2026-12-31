@@ -14,7 +14,9 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -61,9 +63,16 @@ static STARTUP_EXE_ID: OnceLock<Option<(u64, u64)>> = OnceLock::new();
 
 fn capture_startup_exe_id() -> Option<(u64, u64)> {
     *STARTUP_EXE_ID.get_or_init(|| {
-        let exe = std::env::current_exe().ok()?;
-        let meta = fs::metadata(exe).ok()?;
-        Some((meta.dev(), meta.ino()))
+        #[cfg(unix)]
+        {
+            let exe = std::env::current_exe().ok()?;
+            let meta = fs::metadata(exe).ok()?;
+            Some((meta.dev(), meta.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     })
 }
 
@@ -93,21 +102,26 @@ fn compute_binary_stale(
     let Some(disk_path) = target else {
         return (false, None);
     };
-    let Ok(d_meta) = fs::metadata(disk_path) else {
-        return (false, None);
-    };
-    let disk_id = (d_meta.dev(), d_meta.ino());
-    if let Some(s_id) = startup_id
-        && s_id != disk_id
+    #[cfg(unix)]
     {
-        return (true, Some("replaced"));
+        let Ok(d_meta) = fs::metadata(disk_path) else {
+            return (false, None);
+        };
+        let disk_id = (d_meta.dev(), d_meta.ino());
+        if let Some(s_id) = startup_id
+            && s_id != disk_id
+        {
+            return (true, Some("replaced"));
+        }
+        if let Some(running_path) = exe
+            && let Ok(r_meta) = fs::metadata(running_path)
+            && (r_meta.dev(), r_meta.ino()) != disk_id
+        {
+            return (true, Some("replaced"));
+        }
     }
-    if let Some(running_path) = exe
-        && let Ok(r_meta) = fs::metadata(running_path)
-        && (r_meta.dev(), r_meta.ino()) != disk_id
-    {
-        return (true, Some("replaced"));
-    }
+    #[cfg(not(unix))]
+    let _ = (startup_id, disk_path);
     (false, None)
 }
 
@@ -1854,18 +1868,29 @@ fn serve_io_with_restart<R: Read, W: Write>(
 }
 
 fn exec_restart(framing: Framing) -> io::Error {
-    let target = match resolve_restart_binary() {
-        Ok(p) => p,
-        Err(err) => return io::Error::other(format!("resolve restart binary: {err}")),
-    };
-    let tag = match framing {
-        Framing::ContentLength => "cl",
-        Framing::NewlineJson => "nl",
-    };
-    Command::new(target)
-        .arg("mcp-ui")
-        .env(ENV_MCP_UI_RESTARTED, tag)
-        .exec()
+    #[cfg(unix)]
+    {
+        let target = match resolve_restart_binary() {
+            Ok(p) => p,
+            Err(err) => return io::Error::other(format!("resolve restart binary: {err}")),
+        };
+        let tag = match framing {
+            Framing::ContentLength => "cl",
+            Framing::NewlineJson => "nl",
+        };
+        Command::new(target)
+            .arg("mcp-ui")
+            .env(ENV_MCP_UI_RESTARTED, tag)
+            .exec()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = framing;
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "in-place exec restart is only supported on Unix",
+        )
+    }
 }
 
 /// Entrypoint for `agy-memory mcp-ui`.
@@ -2295,6 +2320,7 @@ mod tests {
         assert_eq!(by_id[&4]["result"]["contents"][0]["uri"], UI_RESOURCE_URI);
     }
 
+    #[cfg(unix)]
     #[test]
     fn compute_binary_stale_detects_atomic_replacement_through_symlink() {
         use std::os::unix::fs::symlink;

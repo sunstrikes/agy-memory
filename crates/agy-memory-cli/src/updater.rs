@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -206,6 +207,7 @@ pub fn platform_asset_name() -> Result<&'static str> {
     match (env::consts::OS, env::consts::ARCH) {
         ("linux", "x86_64") => Ok("agy-memory-linux-x86_64.tar.gz"),
         ("macos", "aarch64") => Ok("agy-memory-darwin-arm64.tar.gz"),
+        ("windows", "x86_64") => Ok("agy-memory-windows-x86_64.zip"),
         (os, arch) => bail!("unsupported platform for prebuilt agy-memory update: {os}/{arch}"),
     }
 }
@@ -214,6 +216,7 @@ pub fn engram_asset_os_arch() -> Result<(&'static str, &'static str)> {
     let os = match env::consts::OS {
         "linux" => "linux",
         "macos" => "darwin",
+        "windows" => "windows",
         other => bail!("unsupported OS for engram update: {other}"),
     };
     let arch = match env::consts::ARCH {
@@ -222,6 +225,63 @@ pub fn engram_asset_os_arch() -> Result<(&'static str, &'static str)> {
         other => bail!("unsupported arch for engram update: {other}"),
     };
     Ok((os, arch))
+}
+
+fn set_executable_mode(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
+    let is_zip = archive
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let status = if is_zip {
+        #[cfg(windows)]
+        {
+            Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
+                ])
+                .arg(archive)
+                .arg(dest)
+                .status()
+                .context("spawn powershell Expand-Archive")?
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("unzip")
+                .arg("-oq")
+                .arg(archive)
+                .arg("-d")
+                .arg(dest)
+                .status()
+                .context("spawn unzip")?
+        }
+    } else {
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dest)
+            .status()
+            .context("spawn tar")?
+    };
+    if !status.success() {
+        bail!("archive extraction failed for {}", archive.display());
+    }
+    Ok(())
 }
 
 pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
@@ -1061,7 +1121,8 @@ fn deterministic_web_assets(web_base: &str, repo_slug: &str, tag: &str, version:
     if repo_slug.eq_ignore_ascii_case(DEFAULT_ENGRAM_REPO) {
         let mut out = Vec::new();
         if let Ok((os, arch)) = engram_asset_os_arch() {
-            out.push(mk(format!("engram_{version}_{os}_{arch}.tar.gz")));
+            let ext = if os == "windows" { "zip" } else { "tar.gz" };
+            out.push(mk(format!("engram_{version}_{os}_{arch}.{ext}")));
         }
         out.push(mk("checksums.txt".to_string()));
         out
@@ -1518,10 +1579,12 @@ fn probe_dir_writable(dir: &Path, existing_target: Option<&Path>) -> std::io::Re
         std::process::id()
     ));
     let file = OpenOptions::new().write(true).create_new(true).open(&probe)?;
+    #[cfg(unix)]
     let probe_uid = file.metadata().ok().map(|m| m.uid());
     drop(file);
     let _ = fs::remove_file(&probe);
 
+    #[cfg(unix)]
     if probe_dir == dir
         && let Some(target) = existing_target
         && let (Ok(dir_meta), Ok(target_meta), Some(uid)) =
@@ -1536,6 +1599,8 @@ fn probe_dir_writable(dir: &Path, existing_target: Option<&Path>) -> std::io::Re
             "target file in sticky directory is owned by another user",
         ));
     }
+    #[cfg(not(unix))]
+    let _ = (dir, existing_target);
     Ok(())
 }
 
@@ -1614,19 +1679,11 @@ fn copy_file_atomic_exec(src: &Path, dst: &Path, executable: bool) -> Result<()>
         std::process::id()
     ));
     fs::copy(src, &tmp).with_context(|| format!("copy {} -> {}", src.display(), tmp.display()))?;
-    if executable {
-        let mut perms = match fs::metadata(&tmp) {
-            Ok(m) => m.permissions(),
-            Err(err) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(err.into());
-            }
-        };
-        perms.set_mode(0o755);
-        if let Err(err) = fs::set_permissions(&tmp, perms) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
+    if executable
+        && let Err(err) = set_executable_mode(&tmp)
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
     if let Err(err) = fs::rename(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
@@ -1691,23 +1748,16 @@ fn install_agy_memory_from_tarball_detailed(
     verify_file_sha256(tarball, expected_sha256).map_err(pre_err)?;
 
     let stage = ScratchDir::new("agy-memory-stage").map_err(pre_err)?;
-    let status = Command::new("tar")
-        .arg("-xzf")
-        .arg(tarball)
-        .arg("-C")
-        .arg(stage.path())
-        .status()
-        .context("spawn tar")
-        .map_err(pre_err)?;
-    if !status.success() {
-        return Err(pre_err(anyhow!("tar extraction failed for {}", tarball.display())));
-    }
+    extract_archive(tarball, stage.path()).map_err(pre_err)?;
 
-    let staged_bin = find_extracted_file(stage.path(), "bin/agy-memory", "agy-memory")
-        .ok_or_else(|| pre_err(anyhow!("release tarball missing bin/agy-memory")))?;
-    let mut perms = fs::metadata(&staged_bin).map_err(|e| pre_err(e.into()))?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&staged_bin, perms).map_err(|e| pre_err(e.into()))?;
+    let (preferred_rel, bin_file) = if cfg!(windows) {
+        ("bin/agy-memory.exe", "agy-memory.exe")
+    } else {
+        ("bin/agy-memory", "agy-memory")
+    };
+    let staged_bin = find_extracted_file(stage.path(), preferred_rel, bin_file)
+        .ok_or_else(|| pre_err(anyhow!("release archive missing {preferred_rel}")))?;
+    set_executable_mode(&staged_bin).map_err(|e| pre_err(e.into()))?;
 
     // Pre-install smoke check on staged binary.
     let pre = Command::new(&staged_bin)
@@ -2068,7 +2118,8 @@ fn apply_engram_update_with_bases(
     }
 
     let (os, arch) = engram_asset_os_arch()?;
-    let suffix = format!("{os}_{arch}.tar.gz");
+    let ext = if os == "windows" { "zip" } else { "tar.gz" };
+    let suffix = format!("{os}_{arch}.{ext}");
     let tarball_asset = rel
         .assets
         .iter()
@@ -2092,21 +2143,11 @@ fn apply_engram_update_with_bases(
     verify_file_sha256(&tarball_path, expected)?;
 
     let stage = ScratchDir::new("engram-stage")?;
-    let status = Command::new("tar")
-        .arg("-xzf")
-        .arg(&tarball_path)
-        .arg("-C")
-        .arg(stage.path())
-        .status()
-        .context("spawn tar")?;
-    if !status.success() {
-        bail!("failed extracting {}", tarball_path.display());
-    }
-    let staged_bin = find_extracted_file(stage.path(), "engram", "engram")
-        .ok_or_else(|| anyhow!("engram archive missing `engram` binary"))?;
-    let mut perms = fs::metadata(&staged_bin)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&staged_bin, perms)?;
+    extract_archive(&tarball_path, stage.path())?;
+    let engram_file = if os == "windows" { "engram.exe" } else { "engram" };
+    let staged_bin = find_extracted_file(stage.path(), engram_file, engram_file)
+        .ok_or_else(|| anyhow!("engram archive missing `{engram_file}` binary"))?;
+    set_executable_mode(&staged_bin)?;
 
     let pre = Command::new(&staged_bin)
         .arg("version")
@@ -2241,6 +2282,7 @@ mod tests {
         assert!(err2.to_string().contains("engram:v0.2.0"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn apply_engram_update_rejects_retagged_release_and_namespaces_tag() {
         use std::net::TcpListener;
@@ -2287,6 +2329,7 @@ mod tests {
         assert_eq!(reloaded.observed_tags.get("v9.9.9").map(String::as_str), Some("selfcommit111111"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn mock_tarball_install_and_rollback_on_smoke_failure() {
         let tmp = TempDir::new().unwrap();
@@ -2709,6 +2752,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&dest).unwrap(), "checksums-ok");
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_token_from_command_handles_valid_error_and_timeout() {
         let tmp = TempDir::new().unwrap();
@@ -2739,6 +2783,7 @@ mod tests {
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_binary_target_follows_absolute_relative_chained_and_dangling_symlinks() {
         use std::os::unix::fs::symlink;
@@ -2777,6 +2822,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn install_agy_memory_from_tarball_preserves_symlink_in_readonly_dir_on_update_and_rollback() {
         use std::os::unix::fs::symlink;
@@ -2870,6 +2916,7 @@ mod tests {
         fs::set_permissions(&sys_dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn apply_agy_memory_update_preflight_rejects_unwritable_dir_before_download() {
         let tmp = TempDir::new().unwrap();
@@ -2930,6 +2977,7 @@ mod tests {
         assert_eq!(state.last_status.as_deref(), Some("permission_denied"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn apply_engram_update_follows_symlink_and_preflights_unwritable_dir() {
         use std::os::unix::fs::symlink;
