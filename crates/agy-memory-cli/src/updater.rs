@@ -2433,10 +2433,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             let mut recorded = Vec::new();
-            for _ in 0..max_requests {
+            while recorded.len() < max_requests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 8192];
                 let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
                 let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let first_line = req.lines().next().unwrap_or("");
                 let mut parts = first_line.split_whitespace();
