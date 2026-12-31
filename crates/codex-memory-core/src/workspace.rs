@@ -133,10 +133,11 @@ pub fn ensure_git_repo(root: &Path) -> Result<(), CoreError> {
         run_git(root, &["init", "-b", "main"])?;
     }
 
-    // Configure local identity & UTF-8 path rendering so commits never depend on global git config.
+    // Configure local identity, UTF-8 path rendering & LF line endings so commits never depend on global git config.
     run_git(root, &["config", "user.name", "agy-memory"])?;
     run_git(root, &["config", "user.email", "agy-memory@local"])?;
     run_git(root, &["config", "core.quotepath", "false"])?;
+    run_git(root, &["config", "core.autocrlf", "false"])?;
 
     if current_head_sha(root)?.is_none() {
         // Commit only `.gitignore` (or an empty commit) so existing memory files show as Added
