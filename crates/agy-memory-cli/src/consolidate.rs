@@ -5894,11 +5894,16 @@ mod tests {
         .unwrap();
         let app_dir = ctx.brain_dirs[0].parent().unwrap();
         let conn = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
-        conn.execute_batch(&format!(
-            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '', status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false);
-             INSERT INTO conversation_summaries VALUES ('conv-tool', 'Tool', '[\"file://{}\"]', '', 'IDLE', 0);",
-            work.display()
-        ))
+        let ws_uris = serde_json::json!([format!("file://{}", work.display())]).to_string();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '', status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false);",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('conv-tool', 'Tool', ?1, '', 'IDLE', 0)",
+            [&ws_uris],
+        )
         .unwrap();
         drop(conn);
         ctx.now += chrono::Duration::seconds(700);

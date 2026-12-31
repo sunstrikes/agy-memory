@@ -3753,12 +3753,17 @@ else:
         let app_dir = ctx.brain_dirs[0].parent().unwrap();
         fs::create_dir_all(app_dir).unwrap();
         let idx_conn = Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+        let ws_uri = serde_json::json!([format!("file://{}", ws_dir.display())]).to_string();
         idx_conn
-            .execute_batch(&format!(
-                "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '');
-                 INSERT INTO conversation_summaries VALUES ('conv-ws', 'My App', '[\"file://{}\"]', '');",
-                ws_dir.display()
-            ))
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '');",
+            )
+            .unwrap();
+        idx_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES ('conv-ws', 'My App', ?1, '')",
+                [&ws_uri],
+            )
             .unwrap();
         drop(idx_conn);
 

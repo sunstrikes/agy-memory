@@ -450,16 +450,41 @@ pub fn parse_workspace_uris(raw: &str) -> Vec<PathBuf> {
 /// `file:///a%20b` -> `/a b`; plain absolute paths pass through.
 pub fn uri_to_path(s: &str) -> Option<PathBuf> {
     let s = s.trim();
+    let is_win_drive = |r: &str| {
+        let b = r.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    };
     let path = if let Some(rest) = s.strip_prefix("file://") {
-        // Drop an optional authority (`file://localhost/abs`).
-        let rest = if rest.starts_with('/') { rest } else { rest.find('/').map(|i| &rest[i..])? };
-        percent_decode(rest)
+        let rest_norm = rest.replace('\\', "/");
+        if is_win_drive(&rest_norm) {
+            percent_decode(&rest_norm)
+        } else {
+            // Drop an optional authority (`file://localhost/abs`).
+            let rest_path = if rest_norm.starts_with('/') {
+                rest_norm.as_str()
+            } else {
+                let idx = rest_norm.find('/')?;
+                &rest_norm[idx..]
+            };
+            let decoded = percent_decode(rest_path);
+            if let Some(after_slash) = decoded.strip_prefix('/')
+                && is_win_drive(after_slash)
+            {
+                after_slash.to_string()
+            } else {
+                decoded
+            }
+        }
     } else if s.starts_with('/') {
+        s.to_string()
+    } else if is_win_drive(s)
+        && s.as_bytes().get(2).is_some_and(|c| matches!(*c, b'/' | b'\\'))
+    {
         s.to_string()
     } else {
         return None;
     };
-    let trimmed = path.trim_end_matches('/');
+    let trimmed = path.trim_end_matches(['/', '\\']);
     Some(PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed }))
 }
 

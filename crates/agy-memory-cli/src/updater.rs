@@ -2445,6 +2445,8 @@ mod tests {
                 recorded.push(req.clone());
                 let resp = handler(method, path, &req);
                 let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
             recorded
         });

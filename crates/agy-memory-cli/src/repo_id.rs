@@ -556,7 +556,12 @@ pub(crate) mod tests {
     fn missing_dir_still_resolves() {
         let info = resolve_repo(Path::new("/definitely/not/here/../there"));
         assert_eq!(info.slug, "there");
-        assert_eq!(info.hash8, hash8("/definitely/not/there"));
+        let expected = if cfg!(windows) {
+            r"\definitely\not\there"
+        } else {
+            "/definitely/not/there"
+        };
+        assert_eq!(info.hash8, hash8(expected));
     }
 
     #[test]

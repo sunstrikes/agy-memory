@@ -141,7 +141,7 @@ fn rel_to_root(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
-        .to_string()
+        .replace('\\', "/")
 }
 
 fn scope_rollouts_dir(root: &Path, scope: &str) -> PathBuf {

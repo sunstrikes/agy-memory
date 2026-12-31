@@ -1176,16 +1176,24 @@ mod tests {
         ctx.now = DateTime::from_timestamp(mtime + 660, 0).unwrap();
 
         let conn = Connection::open(app.join("conversation_summaries.db")).unwrap();
-        conn.execute_batch(&format!(
+        let uri_a = serde_json::json!([format!("file://{}", repo_a.display())]).to_string();
+        let uri_b = serde_json::json!([format!("file://{}", repo_b.display())]).to_string();
+        conn.execute_batch(
             "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text,
                 workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '',
                 status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false);
-             INSERT INTO conversation_summaries VALUES ('sa', 'A', '[\"file://{}\"]', '', 'IDLE', 0);
-             INSERT INTO conversation_summaries VALUES ('sb', 'B', '[\"file://{}\"]', '', 'IDLE', 0);
              INSERT INTO conversation_summaries VALUES ('snone', 'Global', '[]', '', 'IDLE', 0);",
-            repo_a.display(),
-            repo_b.display()
-        ))
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('sa', 'A', ?1, '', 'IDLE', 0)",
+            [&uri_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('sb', 'B', ?1, '', 'IDLE', 0)",
+            [&uri_b],
+        )
         .unwrap();
         drop(conn);
 
@@ -1223,13 +1231,13 @@ mod tests {
         let claude_proj = tmp.path().join(".claude/projects/-my-app");
         fs::create_dir_all(&claude_proj).unwrap();
         let claude_path = claude_proj.join("cc-1.jsonl");
+        let repo_json = serde_json::to_string(&repo.display().to_string()).unwrap();
         fs::write(
             &claude_path,
             format!(
-                r#"{{"type":"user","sessionId":"cc-1","cwd":"{}","timestamp":"2026-12-20T10:00:00Z","message":{{"role":"user","content":"Tune training pipeline"}}}}
+                r#"{{"type":"user","sessionId":"cc-1","cwd":{repo_json},"timestamp":"2026-12-20T10:00:00Z","message":{{"role":"user","content":"Tune training pipeline"}}}}
 {{"type":"assistant","sessionId":"cc-1","timestamp":"2026-12-20T10:00:05Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Done tuning."}}]}}}}
-"#,
-                repo.display()
+"#
             ),
         )
         .unwrap();
@@ -1273,7 +1281,13 @@ mod tests {
     fn codex_cache_strips_pat_preserves_engram_project_and_aligns_failed_max_pending() {
         let tmp = TempDir::new().unwrap();
         let mut ctx = Ctx::for_home(tmp.path());
-        let codex_day = tmp.path().join(".codex/sessions/2026/12/20");
+        let codex_day = tmp
+            .path()
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("20");
         fs::create_dir_all(&codex_day).unwrap();
 
         // 1. Deleted worktree Codex session with PAT-embedded git remote URL.

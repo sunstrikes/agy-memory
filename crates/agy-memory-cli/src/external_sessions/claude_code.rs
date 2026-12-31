@@ -817,6 +817,7 @@ mod tests {
             r#"{{"type":"custom-title","customTitle":"Fix Cargo build"}}"#
         )
         .unwrap();
+        drop(f);
 
         // Subagent file inside subagents/ must never be discovered.
         fs::write(
